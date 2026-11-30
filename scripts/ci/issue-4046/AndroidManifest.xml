@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.getlantern.ci.profiles"
+    android:versionCode="1"
+    android:versionName="1">
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application
+        android:label="Lantern profile test"
+        android:debuggable="true"
+        android:hasCode="false"
+        android:extractNativeLibs="true"/>
+</manifest>
