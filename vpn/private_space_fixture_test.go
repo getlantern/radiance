@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	box "github.com/getlantern/lantern-box"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
 	"github.com/stretchr/testify/require"
@@ -58,10 +59,9 @@ func TestAndroidPrivateSpaceFixture(t *testing.T) {
 			Outbound: "direct", RawRouteOptionsActionOptions: O.RawRouteOptionsActionOptions{OverridePort: selected.Port()},
 		}},
 	}}
-	// Use the production Android inbounds, omitting the TUN device. Each
-	// selected route has a profile-specific destination to expose cross-wiring.
-	tun := startLocalProxyBox(t, baseInbounds()[1:], append(bypassRoutingRules(), fallback))
-	require.NoError(t, tun.localProxiesStarted(localproxy.InstanceScoped))
+	require.Empty(t, baseInbounds()[1:])
+	tun := startLocalProxyBox(t, box.Context(t.Context()), append(bypassRoutingRules(), fallback))
+	require.NoError(t, tun.startLocalProxies(localproxy.InstanceScoped))
 	endpoints := localproxy.Current()
 	for _, addr := range []netip.AddrPort{endpoints.Bypass, endpoints.Tunnel} {
 		require.Equal(t, netip.MustParseAddr("127.0.0.1"), addr.Addr())

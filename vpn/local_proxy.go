@@ -1,12 +1,15 @@
 package vpn
 
 import (
+	"errors"
 	"fmt"
-	"net"
+	"math/rand/v2"
 	"net/netip"
+	"syscall"
 
-	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/protocol/mixed"
+	C "github.com/sagernet/sing-box/constant"
+	O "github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	"github.com/getlantern/radiance/bypass"
 	"github.com/getlantern/radiance/internal/localproxy"
@@ -16,14 +19,23 @@ const tunnelProxyInboundTag = "tunnel-in"
 
 var localProxyLoopback = netip.MustParseAddr("127.0.0.1")
 
-func (t *tunnel) localProxiesStarted(dynamic bool) error {
+func localProxyInbound(tag string, port uint16) O.Inbound {
+	listen := badoption.Addr(localProxyLoopback)
+	return O.Inbound{
+		Type: C.TypeMixed, Tag: tag,
+		Options: &O.HTTPMixedInboundOptions{ListenOptions: O.ListenOptions{
+			Listen: &listen, ListenPort: port,
+		}},
+	}
+}
+
+func (t *tunnel) startLocalProxies(dynamic bool) error {
 	if dynamic {
-		inbounds := t.boxInstance.Inbound()
-		bypassAddr, err := localProxyAddress(inbounds, bypass.BypassInboundTag)
+		bypassAddr, err := t.bindLocalProxy(bypass.BypassInboundTag)
 		if err != nil {
 			return err
 		}
-		tunnelAddr, err := localProxyAddress(inbounds, tunnelProxyInboundTag)
+		tunnelAddr, err := t.bindLocalProxy(tunnelProxyInboundTag)
 		if err != nil {
 			return err
 		}
@@ -33,18 +45,21 @@ func (t *tunnel) localProxiesStarted(dynamic bool) error {
 	return nil
 }
 
-func localProxyAddress(inbounds adapter.InboundManager, tag string) (netip.AddrPort, error) {
-	inbound, ok := inbounds.Get(tag)
-	if !ok {
-		return netip.AddrPort{}, fmt.Errorf("missing local proxy inbound %q", tag)
+func (t *tunnel) bindLocalProxy(tag string) (netip.AddrPort, error) {
+	const firstDynamicPort = 49152
+	box := t.boxInstance
+	logger := box.LogFactory().NewLogger("inbound/" + C.TypeMixed + "[" + tag + "]")
+	var err error
+	for range 16 {
+		port := uint16(firstDynamicPort + rand.IntN(65536-firstDynamicPort))
+		in := localProxyInbound(tag, port)
+		err = box.Inbound().Create(t.ctx, box.Router(), logger, tag, in.Type, in.Options)
+		if err == nil {
+			return netip.AddrPortFrom(localProxyLoopback, port), nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			break
+		}
 	}
-	listener, ok := inbound.(*mixed.Inbound)
-	if !ok {
-		return netip.AddrPort{}, fmt.Errorf("local proxy inbound %q has no mixed TCP listener", tag)
-	}
-	addr, ok := listener.TCPListenAddr().(*net.TCPAddr)
-	if !ok || addr == nil || addr.Port <= 0 || addr.Port > 65535 || addr.AddrPort().Addr().Unmap() != localProxyLoopback {
-		return netip.AddrPort{}, fmt.Errorf("local proxy inbound %q has no bound IPv4 loopback port", tag)
-	}
-	return netip.AddrPortFrom(localProxyLoopback, uint16(addr.Port)), nil
+	return netip.AddrPort{}, fmt.Errorf("bind local proxy %q: %w", tag, err)
 }

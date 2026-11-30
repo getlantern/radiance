@@ -61,7 +61,11 @@ adb install --user 0 "$tmp/test.apk"
 installed=1
 adb shell cmd package install-existing --user "$profile" "$package"
 
-run_as() { adb shell run-as "$package" --user "$1" "${:2}"; }
+run_as() {
+    local user_id=$1
+    shift
+    adb shell run-as "$package" --user "$user_id" "$@"
+}
 app_path=$(adb shell pm path --user 0 "$package" | tr -d '\r' | sed -n 's|^package:\(.*\)/base.apk$|\1|p')
 [[ -n "$app_path" ]]
 native_dir=$app_path/lib/x86_64

@@ -87,24 +87,15 @@ func baseInbounds() []O.Inbound {
 	}
 
 	inbounds := []O.Inbound{{Type: C.TypeTun, Tag: inboundTag, Options: tunOpts}}
-	return append(inbounds, localProxyInbounds(localproxy.InstanceScoped)...)
-}
-
-func localProxyInbounds(dynamic bool) []O.Inbound {
-	bypassPort, tunnelPort := uint16(bypass.ProxyPort), netip.MustParseAddrPort(common.TunnelProxyAddr).Port()
-	if dynamic {
-		bypassPort, tunnelPort = 0, 0
+	if localproxy.InstanceScoped {
+		// Android binds these inbounds through the running box so each profile
+		// can retry a busy port independently of starting its TUN.
+		return inbounds
 	}
-	listen := badoption.Addr(localProxyLoopback)
-	mixed := func(tag string, port uint16) O.Inbound {
-		return O.Inbound{
-			Type: C.TypeMixed, Tag: tag,
-			Options: &O.HTTPMixedInboundOptions{ListenOptions: O.ListenOptions{
-				Listen: &listen, ListenPort: port,
-			}},
-		}
-	}
-	return []O.Inbound{mixed(bypass.BypassInboundTag, bypassPort), mixed(tunnelProxyInboundTag, tunnelPort)}
+	return append(inbounds,
+		localProxyInbound(bypass.BypassInboundTag, bypass.ProxyPort),
+		localProxyInbound(tunnelProxyInboundTag, netip.MustParseAddrPort(common.TunnelProxyAddr).Port()),
+	)
 }
 
 // bypassRoutingRules routes kindling's bypass-proxy traffic directly, keeping it

@@ -54,7 +54,7 @@ func newFakeResolver(t *testing.T, name string) *fakeResolver {
 	return r
 }
 
-func startLocalProxyBox(t *testing.T, inbounds []O.Inbound, rules []O.Rule) *tunnel {
+func startLocalProxyBox(t *testing.T, ctx context.Context, rules []O.Rule) *tunnel {
 	t.Helper()
 	opts := O.Options{
 		Log: &O.LogOptions{Disabled: true},
@@ -62,7 +62,6 @@ func startLocalProxyBox(t *testing.T, inbounds []O.Inbound, rules []O.Rule) *tun
 			Servers: []O.DNSServerOptions{{Tag: "dns_local", Type: C.DNSTypeLocal, Options: &O.LocalDNSServerOptions{}}},
 			Final:   "dns_local",
 		}},
-		Inbounds: inbounds,
 		Outbounds: []O.Outbound{
 			{Type: C.TypeDirect, Tag: "direct", Options: &O.DirectOutboundOptions{}},
 			{Type: C.TypeBlock, Tag: "block", Options: &O.StubOptions{}},
@@ -72,9 +71,9 @@ func startLocalProxyBox(t *testing.T, inbounds []O.Inbound, rules []O.Rule) *tun
 			RuleSet: splitTunnelRuleSet(t.TempDir()),
 		},
 	}
-	instance, err := sbox.New(sbox.Options{Context: box.Context(context.Background()), Options: opts})
+	instance, err := sbox.New(sbox.Options{Context: ctx, Options: opts})
 	require.NoError(t, err)
-	tun := &tunnel{boxInstance: instance, closers: []io.Closer{instance}}
+	tun := &tunnel{ctx: ctx, boxInstance: instance, closers: []io.Closer{instance}}
 	t.Cleanup(func() {
 		if tun.boxInstance != nil {
 			require.NoError(t, tun.close())
@@ -151,8 +150,8 @@ func TestBypassUDPFollowsProxy(t *testing.T) {
 	// VPN up: the same conn moves into a UDP association, and DNS-shaped
 	// packets reach the resolvers untouched rather than being hijacked.
 	rules := append(baseRoutingRules(), catchAllBlockerRule())
-	instance := startLocalProxyBox(t, localProxyInbounds(true), rules)
-	require.NoError(t, instance.localProxiesStarted(true))
+	instance := startLocalProxyBox(t, box.Context(t.Context()), rules)
+	require.NoError(t, instance.startLocalProxies(true))
 	exchange(t, pc, true, a, b)
 
 	// VPN down: back to a plain socket.
@@ -160,7 +159,7 @@ func TestBypassUDPFollowsProxy(t *testing.T) {
 	exchange(t, pc, false, a, b)
 
 	// And up again.
-	instance = startLocalProxyBox(t, localProxyInbounds(true), rules)
-	require.NoError(t, instance.localProxiesStarted(true))
+	instance = startLocalProxyBox(t, box.Context(t.Context()), rules)
+	require.NoError(t, instance.startLocalProxies(true))
 	exchange(t, pc, true, a, b)
 }

@@ -8,6 +8,31 @@ permissions:
   contents: read
 
 jobs:
+  modules:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Free space for module downloads
+        run: sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: getlantern/lantern
+          ref: b2dfe813d2b92a5ca57cac8ae8193557bc884dc0
+          path: .ci-lantern
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .ci-lantern/go.mod
+          cache: false
+      - name: Verify Radiance module files
+        run: go mod tidy -diff
+      - name: Verify Lantern module files
+        working-directory: .ci-lantern
+        run: go mod tidy -diff
+
   host:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -16,6 +41,7 @@ jobs:
       TAGS: with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme
     steps:
       - name: Free space for Go builds
+        if: runner.environment == 'github-hosted'
         run: sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
@@ -24,8 +50,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Test the pinned sing-box listener
-        run: go test -v -count=1 -run '^TestTCPListenAddrWithEphemeralPort$' github.com/sagernet/sing-box/protocol/mixed
       - name: Test affected Radiance packages
         run: go test -count=1 -tags "$TAGS" ./backend ./issue ./kindling/smart ./kindling/fronted ./kindling/soar ./bypass ./internal/localproxy ./vpn
       - name: Test the no-VPN build
@@ -42,6 +66,7 @@ jobs:
       NDK_VERSION: 28.2.13676358
     steps:
       - name: Free space for the NDK and emulator
+        if: runner.environment == 'github-hosted'
         run: sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
