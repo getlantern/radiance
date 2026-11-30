@@ -19,6 +19,8 @@ const tunnelProxyInboundTag = "tunnel-in"
 
 var localProxyLoopback = netip.MustParseAddr("127.0.0.1")
 
+// localProxyInbound configures a mixed HTTP/SOCKS listener on IPv4 loopback.
+// The tag identifies its connections to the routing rules.
 func localProxyInbound(tag string, port uint16) O.Inbound {
 	listen := badoption.Addr(localProxyLoopback)
 	return O.Inbound{
@@ -29,6 +31,8 @@ func localProxyInbound(tag string, port uint16) O.Inbound {
 	}
 }
 
+// startLocalProxies notifies bypass connections that the box is running.
+// For instance-scoped proxies it binds both listeners before publishing the pair.
 func (t *tunnel) startLocalProxies(dynamic bool) error {
 	if dynamic {
 		bypassAddr, err := t.bindLocalProxy(bypass.BypassInboundTag)
@@ -45,12 +49,17 @@ func (t *tunnel) startLocalProxies(dynamic bool) error {
 	return nil
 }
 
+// bindLocalProxy returns the address of a box-owned listener. It retries busy
+// ports with another candidate from the dynamic port range.
 func (t *tunnel) bindLocalProxy(tag string) (netip.AddrPort, error) {
-	const firstDynamicPort = 49152
+	const (
+		firstDynamicPort = 49152
+		maxBindAttempts  = 16
+	)
 	box := t.boxInstance
 	logger := box.LogFactory().NewLogger("inbound/" + C.TypeMixed + "[" + tag + "]")
 	var err error
-	for range 16 {
+	for range maxBindAttempts {
 		port := uint16(firstDynamicPort + rand.IntN(65536-firstDynamicPort))
 		in := localProxyInbound(tag, port)
 		err = box.Inbound().Create(t.ctx, box.Router(), logger, tag, in.Type, in.Options)
