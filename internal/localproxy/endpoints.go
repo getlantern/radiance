@@ -25,8 +25,8 @@ var legacy = Endpoints{
 	Tunnel: netip.MustParseAddrPort(TunnelAddr),
 }
 
-// Current returns the published endpoints, or the fixed addresses on platforms
-// that use a shared listener address. Instance-scoped builds return zero until publication.
+// Current returns a snapshot of the published endpoints. Without a publication,
+// Android VPN builds return the zero value and other builds return the fixed addresses.
 func Current() Endpoints {
 	if endpoints := active.Load(); endpoints != nil {
 		return *endpoints

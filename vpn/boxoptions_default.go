@@ -51,6 +51,9 @@ var (
 // (setHasGlobalIPv6), so they must not run in parallel.
 var hasGlobalIPv6 = common.HasGlobalIPv6
 
+// baseInbounds configures the TUN and any fixed loopback proxy listeners.
+// Android binds its per-instance proxies after the box starts so a busy port
+// can be retried without restarting the TUN.
 func baseInbounds() []O.Inbound {
 	// ULA-only interfaces don't indicate real public v6, so gate the TUN v6 address
 	// on genuine global v6 connectivity.
@@ -88,8 +91,6 @@ func baseInbounds() []O.Inbound {
 
 	inbounds := []O.Inbound{{Type: C.TypeTun, Tag: inboundTag, Options: tunOpts}}
 	if localproxy.InstanceScoped {
-		// Android binds these inbounds through the running box so each profile
-		// can retry a busy port independently of starting its TUN.
 		return inbounds
 	}
 	return append(inbounds,

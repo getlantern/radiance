@@ -403,6 +403,8 @@ func newMutableGroupManager(
 	return groups.NewMutableGroupManager(logger, oMgr, epMgr, connMgr, mutGroups), nil
 }
 
+// connect starts the initialized box, its local proxies and its network monitors.
+// A failed connect can leave resources open until close runs.
 func (t *tunnel) connect(ctx context.Context) (err error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "tunnel.connect")
 	defer func() {
@@ -422,9 +424,7 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 			err = fmt.Errorf("panic starting libbox service: %v", r)
 		}
 	}()
-	if err := traceSpan(ctx, "libbox.BoxService.Start", func() error {
-		return t.boxInstance.Start()
-	}); err != nil {
+	if err := traceSpan(ctx, "libbox.BoxService.Start", t.boxInstance.Start); err != nil {
 		slog.Error("Failed to start libbox service", "error", err)
 		return fmt.Errorf("starting libbox service: %w", err)
 	}
@@ -844,6 +844,8 @@ func (t *tunnel) createPersonalProxiesLocked(helpers []string) error {
 	return nil
 }
 
+// close withdraws this tunnel's published proxy addresses before closing its
+// resources. It returns their joined errors or a timeout while cleanup continues.
 func (t *tunnel) close() error {
 	releaseLocalProxies := t.releaseLocalProxies
 	if releaseLocalProxies != nil {

@@ -964,6 +964,7 @@ func (r *LocalBackend) ReportIssue(
 	return nil
 }
 
+// newIssueReporter configures tunnel-first delivery with a kindling fallback.
 func newIssueReporter() *issue.IssueReporter {
 	tunnel := &http.Client{
 		// Leaves time for the kindling fallback when the tunnel is up but stalls.
@@ -976,6 +977,8 @@ func newIssueReporter() *issue.IssueReporter {
 	return issue.NewIssueReporter(tunnel, kindling.HTTPClient(), slog.Default().With("service", "issue_reporter"))
 }
 
+// issueTunnelProxy resolves the tunnel endpoint for each request. A missing endpoint
+// must return an error because http.Transport treats a nil proxy URL as a direct route.
 func issueTunnelProxy(*http.Request) (*url.URL, error) {
 	addr := localproxy.Current().Tunnel
 	if !addr.IsValid() {

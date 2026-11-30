@@ -41,20 +41,17 @@ type proxyUnreachable struct{ err error }
 func (e *proxyUnreachable) Error() string { return e.err.Error() }
 func (e *proxyUnreachable) Unwrap() error { return e.err }
 
-// DialContext dials addr through the local SOCKS5 bypass proxy. It falls back to
-// a direct dial only when the proxy itself is unreachable (VPN not running); a
-// handshake or upstream failure propagates so the smart dialer can fail over
-// rather than silently succeeding via a route that skips the proxy.
+// DialContext dials addr through the local SOCKS5 bypass proxy. It dials directly
+// if the proxy is absent or unreachable and propagates handshake and upstream errors.
 func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if endpoint := localproxy.Current().Bypass; endpoint.IsValid() {
-		// SOCKS acknowledges the upstream dial; the mixed inbound acknowledges HTTP CONNECT earlier.
+		// The mixed inbound acknowledges HTTP CONNECT before the upstream dial completes.
 		client := socks.NewClient(proxyDialer{N.SystemDialer}, M.SocksaddrFromNetIP(endpoint), socks.Version5, "", "")
 		conn, err := client.DialContext(ctx, network, M.ParseSocksaddr(addr))
 		if err == nil {
 			return &tunneledConn{conn}, nil
 		}
-		var unreachable *proxyUnreachable
-		if !errors.As(err, &unreachable) {
+		if _, unreachable := errors.AsType[*proxyUnreachable](err); !unreachable {
 			return nil, err
 		}
 	}

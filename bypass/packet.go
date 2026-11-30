@@ -23,9 +23,8 @@ import (
 // know when to re-pick their route.
 var generation atomic.Uint64
 
-// ProxyStateChanged tells packet conns from ListenPacket that the bypass proxy
-// came up or went down. The tunnel calls it after the proxy starts and after it
-// stops; the conns switch route on their next write.
+// ProxyStateChanged signals a bypass proxy start or stop. Packet connections
+// reconsider their route on the next write.
 func ProxyStateChanged() { generation.Add(1) }
 
 const (
@@ -33,9 +32,8 @@ const (
 	// reopenTimeout bounds a replacement association's handshake with the local
 	// proxy, which answers in milliseconds unless it is wedged.
 	reopenTimeout = 5 * time.Second
-	// proxyProbeInterval paces checks, while sending on a plain socket, for a
-	// bypass proxy that came up unannounced: one started by another process
-	// (a mobile VPN extension) never reaches ProxyStateChanged here.
+	// proxyProbeInterval paces checks on direct sockets after a transient refusal
+	// or a proxy start in another process.
 	proxyProbeInterval = 5 * time.Second
 )
 
@@ -132,9 +130,7 @@ func (c *packetConn) switchRoute(old net.PacketConn) {
 	}()
 }
 
-// WriteTo sends on the current conn. After a proxy state change, or when the
-// conn fails, it starts the switch; meanwhile packets go out the old route or
-// fail, which callers see as ordinary loss.
+// WriteTo sends on the current socket without waiting for a pending route switch.
 func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	pc, gen, closed := c.current()
 	if closed {
@@ -142,9 +138,9 @@ func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	if gen != generation.Load() {
 		c.switchRoute(pc)
-	} else if c.probeDue() && localproxy.Current().Bypass.IsValid() {
+	} else if endpoint := c.probeEndpoint(); endpoint.IsValid() {
 		go func() {
-			if proxyListening(c.ctx) {
+			if proxyListening(c.ctx, endpoint) {
 				c.switchRoute(pc)
 			}
 		}()
@@ -160,23 +156,20 @@ func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return n, err
 }
 
-// probeDue reports, at most once per proxyProbeInterval, that a plain socket
-// should check whether the bypass proxy has come up.
-func (c *packetConn) probeDue() bool {
+// probeEndpoint returns a valid address at most once per proxyProbeInterval
+// while writes use a direct socket.
+func (c *packetConn) probeEndpoint() netip.AddrPort {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.direct || c.closed || time.Since(c.lastProbe) < proxyProbeInterval {
-		return false
+		return netip.AddrPort{}
 	}
 	c.lastProbe = time.Now()
-	return true
+	return localproxy.Current().Bypass
 }
 
-func proxyListening(ctx context.Context) bool {
-	endpoint := localproxy.Current().Bypass
-	if !endpoint.IsValid() {
-		return false
-	}
+// proxyListening reports whether endpoint accepts a TCP connection within one second.
+func proxyListening(ctx context.Context, endpoint netip.AddrPort) bool {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", endpoint.String())
@@ -267,16 +260,15 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error {
 	return c.cur.SetWriteDeadline(t)
 }
 
-// openPacket associates through the bypass proxy, or, when the proxy isn't
-// listening (VPN not running), opens a plain socket.
+// openPacket opens a direct UDP socket only when the bypass endpoint is absent
+// or unreachable. Association errors propagate once the proxy accepts TCP.
 func openPacket(ctx context.Context, network, address string) (pc net.PacketConn, proxied bool, err error) {
 	if endpoint := localproxy.Current().Bypass; endpoint.IsValid() {
 		pc, err = associate(ctx, endpoint)
 		if err == nil {
 			return pc, true, nil
 		}
-		var unreachable *proxyUnreachable
-		if !errors.As(err, &unreachable) {
+		if _, unreachable := errors.AsType[*proxyUnreachable](err); !unreachable {
 			return nil, false, err
 		}
 	}
@@ -285,8 +277,8 @@ func openPacket(ctx context.Context, network, address string) (pc net.PacketConn
 	return pc, false, err
 }
 
-// associate opens a SOCKS5 UDP association. Its lifetime is the control TCP
-// conn's, so a watcher closes the UDP side when the proxy hangs up.
+// associate opens a SOCKS5 UDP association at endpoint. Losing the TCP control
+// connection closes the UDP relay socket and wakes blocked reads.
 func associate(ctx context.Context, endpoint netip.AddrPort) (net.PacketConn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
