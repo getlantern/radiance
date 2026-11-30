@@ -86,9 +86,9 @@ start_fixture() {
     control[$which]=$dir
     log[$which]="$tmp/$round-$which.log"
     run_as "${user[$which]}" mkdir -p "$dir"
-    run_as "${user[$which]}" env "TMPDIR=$dir" "LD_LIBRARY_PATH=$native_dir" \
+    run_as "${user[$which]}" env "TMPDIR=$dir" "LD_LIBRARY_PATH=$native_dir" "PATH=$native_dir:/system/bin" \
         "LANTERN_FIXTURE_DIR=$dir" "LANTERN_FIXTURE_PROFILE=$which" "LANTERN_FIXTURE_RESERVE=$reserve" \
-        "$native_dir/libprofiletest.so" '-test.run=^TestAndroidPrivateSpaceFixture$' -test.v \
+        libprofiletest.so -test.v '-test.run=^TestAndroidPrivateSpaceFixture$' \
         >"${log[$which]}" 2>&1 &
     pid[$which]=$!
     children+=("$!")
