@@ -6,11 +6,17 @@ go 1.26.10
 
 replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.3
 
+// v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
+// buffers per ss2022 connection for its whole life, even while idle.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3
+
 // replace github.com/sagernet/wireguard-go => github.com/getlantern/wireguard-go v0.0.1-beta.7.0.20251208214020-d78e69f1eff4
 
 replace github.com/tetratelabs/wazero => github.com/getlantern/wazero v1.11.0-water.1
 
 replace github.com/refraction-networking/water => github.com/getlantern/water v0.7.1-alpha.0.20260309190745-bd547c14b4aa
+
+// replace github.com/getlantern/lantern-box => ../lantern-box
 
 // replace github.com/getlantern/kindling => ../kindling
 
@@ -22,6 +28,21 @@ replace github.com/refraction-networking/water => github.com/getlantern/water v0
 
 // replace github.com/sagernet/wireguard-go => ../wireguard-go
 
+// A replace only applies in the main module, so radiance repeats
+// lantern-box's two outline-sdk replaces. Drop each once an upstream release
+// has its fixes.
+//
+// x/v0.3.0 plus Lantern's fixes: x builds against quic-go >= v0.53
+// (quic.EarlyConnection became *quic.Conn), disorder finds the TCP socket
+// through NetConn, which lantern-box's outline stream wrapper provides, and a
+// strategy probe's connection closes when its test times out.
+replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
+
+// v0.1.0 plus DNS fixes: queries end when their context is cancelled, a failed
+// DNS-over-TLS handshake closes its socket, and idle DNS-over-HTTPS
+// connections close.
+replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-lantern.1
+
 // sing-box/sing-tun/tailscale need gvisor's v0.0.0-20260727.0-sing-box-mod.1
 // API (WritePacketDirect, the new udp.NewForwarder signature). That tag's first
 // pre-release identifier is purely numeric, which semver ranks below the
@@ -31,19 +52,17 @@ replace github.com/sagernet/gvisor => github.com/sagernet/gvisor v0.0.0-20260727
 
 require (
 	github.com/1Password/srp v0.2.0
-	github.com/Jigsaw-Code/outline-sdk v0.0.19
-	github.com/Jigsaw-Code/outline-sdk/x v0.0.2
 	github.com/Microsoft/go-winio v0.6.2
 	github.com/alexflint/go-arg v1.6.1
 	github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c
-	github.com/getlantern/broflake v0.0.0-20261114165054-232f6c59150e
-	github.com/getlantern/common v1.2.1-0.20261110195018-962f63413c3f
+	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
+	github.com/getlantern/common v1.2.1-0.20261125180934-59abaebf5feb
 	github.com/getlantern/domainfront v0.0.0-20261026202828-9727b2f2a34a
-	github.com/getlantern/kindling v0.0.0-20261111193957-924b15fffbf0
-	github.com/getlantern/lantern-box v0.0.231
+	github.com/getlantern/kindling v0.0.0-20261118170249-97dd2fc5eff5
+	github.com/getlantern/lantern-box v0.0.248
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
-	github.com/getlantern/samizdat v0.0.3-0.20261116030739-bafadbec8c68
+	github.com/getlantern/samizdat v0.0.3-0.20261117205503-f66a0285afd9
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
 	github.com/getlantern/soar v0.2.5
 	github.com/goccy/go-yaml v1.19.0
@@ -54,15 +73,21 @@ require (
 	github.com/knadh/koanf/parsers/json v1.0.0
 	github.com/knadh/koanf/providers/rawbytes v1.0.0
 	github.com/knadh/koanf/v2 v2.3.0
+	github.com/pion/transport/v5 v5.1.1
 	github.com/sagernet/sing v0.9.6-0.20260922013354-87c33f17688f
 	github.com/sagernet/sing-box v1.14.2
 	github.com/stretchr/testify v1.12.1
 	github.com/tkuchiki/go-timezone v0.2.0
+	go.opentelemetry.io/contrib/bridges/otelslog v0.20.1
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.70.0
+	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc v0.22.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.46.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.46.0
 	go.opentelemetry.io/otel/sdk v1.46.0
+	go.opentelemetry.io/otel/sdk/log v0.22.0
 	go.opentelemetry.io/otel/sdk/metric v1.46.0
+	golang.getoutline.org/sdk v0.1.0
+	golang.getoutline.org/sdk/x v0.3.0
 	golang.org/x/term v0.46.0
 	golang.org/x/text v0.42.0
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
@@ -197,7 +222,6 @@ require (
 	github.com/pion/sdp/v3 v3.0.20 // indirect
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
-	github.com/pion/transport/v5 v5.1.1 // indirect
 	github.com/pion/turn/v5 v5.1.2 // indirect
 	github.com/pion/webrtc/v4 v4.2.25 // indirect
 	github.com/pires/go-proxyproto v0.8.1 // indirect
@@ -273,14 +297,13 @@ require (
 	gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2 v2.11.0 // indirect
 	go.etcd.io/bbolt v1.4.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
+	go.opentelemetry.io/otel/log v0.22.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.uber.org/mock v0.5.2 // indirect
 	go.uber.org/zap/exp v0.3.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
-	golang.getoutline.org/sdk v0.0.21 // indirect
-	golang.getoutline.org/sdk/x v0.1.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260819154853-08b0e4226688 // indirect

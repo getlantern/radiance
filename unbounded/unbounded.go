@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/getlantern/common"
@@ -41,6 +42,7 @@ import (
 	"github.com/getlantern/broflake/clientcore"
 	"github.com/getlantern/broflake/common"
 	"github.com/getlantern/broflake/common/helperticket"
+	"github.com/sagernet/sing-box/experimental/libbox"
 
 	"github.com/getlantern/radiance/bypass"
 	"github.com/getlantern/radiance/common/sameorigin"
@@ -194,6 +196,17 @@ type unboundedManager struct {
 	// new config arrives.
 	lastCfg       *C.UnboundedConfig
 	lastFeatureOn bool
+	// lastBlocked is the reason noteBlocked last logged, "" while the
+	// widget runs.
+	lastBlocked string
+	// stopping is set once stop has cancelled the worker, until the worker
+	// exits, so a worker still tearing down isn't taken for one starting.
+	stopping bool
+	// noteMu serializes noteBlocked. It's never held with transitionMu
+	// waiting on it, and m.mu is only taken inside it.
+	noteMu sync.Mutex
+	// noteQueued is set while a noteBlockedAsync evaluation is pending.
+	noteQueued atomic.Bool
 
 	// tickets supplies the volunteer tickets for this device's helper
 	// pairings. nil: the widget joins no rooms.
@@ -202,6 +215,11 @@ type unboundedManager struct {
 	// vpnStatus reports the VPN tunnel's state, which the widget sends
 	// freddie with its STUN preflights. nil: it reports none.
 	vpnStatus func() string
+
+	// boxCtx returns the running VPN tunnel's sing-box context, or nil with
+	// none. The widget's WebRTC sockets follow it (see tunnelNet). nil: they
+	// use the host stack.
+	boxCtx func() context.Context
 
 	// runningCfg is the snapshot of UnboundedConfig the live worker
 	// was started with. broflake consumes its discovery/egress
@@ -241,6 +259,20 @@ type unboundedManager struct {
 	usage *helper.Usage
 	// runHook hears each start and stop of the worker, under mu.
 	runHook func(running bool)
+
+	// exitFlag is config-new's direct_exit, debounced.
+	exitFlag exitFlag
+	// exitAllowed reports whether this device may exit users' traffic at
+	// all (SetDirectExitAllowed). nil: never.
+	exitAllowed func() bool
+	// exitPlatform is the platform interface the exit's boxes run on
+	// (SetPlatformInterface). nil: sing-box's own.
+	exitPlatform libbox.PlatformInterface
+	// exitRun is the running widget's direct exit. nil with none.
+	exitRun *exitRun
+	// exitNotBefore is the hold-off lantern-cloud last asked the exit for,
+	// kept across widget runs so a restart can't cut it short.
+	exitNotBefore time.Time
 }
 
 // shouldStart reports whether all three start conditions hold. Caller
@@ -417,6 +449,15 @@ func SetVPNStatus(status func() string) {
 	manager.vpnStatus = status
 }
 
+// SetBoxContext sets where the widget finds the running VPN tunnel's
+// sing-box context, so its WebRTC sockets stay off the tunnel. A widget
+// already running keeps its source until it restarts.
+func SetBoxContext(boxCtx func() context.Context) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	manager.boxCtx = boxCtx
+}
+
 // roomSyncInterval is how often a running widget re-reads its tickets and the
 // serve-pool setting. The source is a cache that renews tickets every 10
 // minutes, so this costs nothing. A variable so tests can shorten it.
@@ -519,6 +560,10 @@ func (m *unboundedManager) syncRooms(ctx context.Context, done chan struct{}, rt
 		}
 		pool := servePool()
 		rtcOpt.SetServePool(pool)
+		if pool != prevPool {
+			// The exit's next registration says whether it serves the pool.
+			m.reregisterExit()
+		}
 		reason := ""
 		if prevPool && !pool {
 			reason = "Unbounded: helping others turned off; restarting the widget to close its sessions"
@@ -606,6 +651,7 @@ func Apply() error {
 	if h := applyHook; h != nil {
 		h()
 	}
+	defer manager.noteBlocked()
 	if !Enabled() {
 		manager.stop()
 		return nil
@@ -613,24 +659,10 @@ func Apply() error {
 	manager.mu.Lock()
 	armed := manager.armed
 	shouldStart := manager.shouldStart()
-	cfg := manager.lastCfg
-	feature := manager.lastFeatureOn
 	running := manager.cancel != nil
 	manager.mu.Unlock()
-	if !armed {
-		return nil
-	}
-	if shouldStart {
-		if !running {
-			manager.start()
-		}
-		return nil
-	}
-	switch {
-	case cfg == nil:
-		slog.Info("Unbounded: enabled locally, waiting for server config")
-	case !feature:
-		slog.Info("Unbounded: enabled locally, but server feature flag is off")
+	if armed && shouldStart && !running {
+		manager.start()
 	}
 	return nil
 }
@@ -663,11 +695,14 @@ func InitSubscription(initial *config.Config) {
 	manager.mu.Unlock()
 	if initial != nil {
 		applyConfig(*initial)
+		return
 	}
+	manager.noteBlocked()
 }
 
 // applyConfig ignores updates after Stop so late events cannot restart the widget.
 func applyConfig(cfg config.Config) {
+	defer manager.noteBlocked()
 	manager.mu.Lock()
 	if !manager.armed {
 		manager.mu.Unlock()
@@ -681,11 +716,22 @@ func applyConfig(cfg config.Config) {
 		manager.lastCfg = &copied
 	}
 	manager.lastFeatureOn = cfg.Features[C.UNBOUNDED]
+	if manager.exitFlag.update(cfg.Features[directExitFeature], time.Now()) {
+		// Identical configs bring no further events, so the off comes from a timer. A stale
+		// one only re-checks.
+		time.AfterFunc(directExitOffDelay, RecheckDirectExit)
+	}
+	run := manager.exitRun
 	shouldRun := manager.shouldStart()
 	running := manager.cancel != nil
 	ucfg := manager.lastCfg
 	cfgChanged := running && !manager.runningCfg.Equal(ucfg)
 	manager.mu.Unlock()
+
+	// The exit turns on and off without restarting the widget.
+	if run != nil {
+		run.sync()
+	}
 
 	switch {
 	case shouldRun && !running:
@@ -766,6 +812,9 @@ func SetApplyHookForTest(h func()) {
 // state is left intact so future transitions see "already running"
 // until the worker clears it.
 func (m *unboundedManager) stopCtx(ctx context.Context, disarm bool) error {
+	// Deferred first so it runs after transitionMu is released: a public
+	// Stop disarms, which nothing else would log.
+	defer m.noteBlocked()
 	m.transitionMu.Lock()
 	defer m.transitionMu.Unlock()
 	return m.stopLocked(ctx, disarm)
@@ -783,9 +832,14 @@ func (m *unboundedManager) stopLocked(ctx context.Context, disarm bool) error {
 	if cancel == nil {
 		return nil
 	}
-	cancel()
+	// Published with the cancel, under one hold of m.mu: a worker that exits
+	// at once can't evaluate the gate while it still reads as running, and a
+	// worker that finishes starting can't set running after this clears it,
+	// since it reads ctx under m.mu. cancel doesn't block or call back in.
 	m.mu.Lock()
 	m.running = false
+	m.stopping = true
+	cancel()
 	m.fireRunLocked(false)
 	m.releaseAllPeers()
 	m.peers = nil
@@ -846,11 +900,13 @@ func (m *unboundedManager) startLocked() {
 	ucfg := m.lastCfg
 	tickets := m.tickets
 	vpnStatus := m.vpnStatus
+	boxCtx := m.boxCtx
 	syncInterval := roomSyncInterval
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	m.cancel = cancel
 	m.done = done
+	m.stopping = false
 	// Retain the immutable config snapshot to detect changes while this worker runs.
 	m.runningCfg = ucfg
 	m.peers = make(map[int]string)
@@ -861,6 +917,9 @@ func (m *unboundedManager) startLocked() {
 
 	go func() {
 		defer close(done)
+		// However the worker ends, say why nothing is running now: a stop that
+		// timed out leaves this as the only evaluation after the worker exits.
+		defer m.noteBlocked()
 		slog.Info("Unbounded: starting broflake widget proxy")
 
 		bfOpt := clientcore.NewDefaultBroflakeOptions()
@@ -933,6 +992,7 @@ func (m *unboundedManager) startLocked() {
 		rtcOpt.HTTPClient = sameorigin.Client(bypassHTTPClient, "unbounded: signaling")
 		rtcOpt.STUNBatch = donorSTUNBatch(nil)
 		rtcOpt.VPNStatus = vpnStatus
+		rtcOpt.Net = newTunnelNet(boxCtx)
 		// freddie counts outcomes for each kind of volunteer, so the apps can be
 		// compared with the browser widget and lantern-box nodes.
 		rtcOpt.VolunteerKind = common.VolunteerKindApp
@@ -963,6 +1023,7 @@ func (m *unboundedManager) startLocked() {
 			// Stopped while waiting: don't build a widget only to tear it down.
 			m.mu.Lock()
 			m.cancel = nil
+			m.stopping = false
 			m.done = nil
 			m.runningCfg = nil
 			m.mu.Unlock()
@@ -970,6 +1031,12 @@ func (m *unboundedManager) startLocked() {
 			return
 		}
 		served := applyRooms(rtcOpt, tickets)
+		// The exit is offered to broflake off, and turned on and off later
+		// with direct_exit: broflake reads WebRTCOptions.Exit only here.
+		exitRun := m.startExit()
+		if exitRun != nil {
+			rtcOpt.Exit = exitRun.e.Options()
+		}
 
 		egOpt := clientcore.NewDefaultEgressOptions()
 		egOpt.HTTPClient = bypassHTTPClient
@@ -985,10 +1052,14 @@ func (m *unboundedManager) startLocked() {
 		ui, err := newWidget(bfOpt, rtcOpt, egOpt)
 		if err != nil {
 			slog.Error("Unbounded: failed to create broflake widget", "error", err)
+			if exitRun != nil {
+				exitRun.close()
+			}
 			cancel()
 			m.mu.Lock()
 			m.fireRunLocked(false)
 			m.cancel = nil
+			m.stopping = false
 			m.done = nil
 			m.runningCfg = nil
 			m.mu.Unlock()
@@ -997,7 +1068,15 @@ func (m *unboundedManager) startLocked() {
 
 		m.mu.Lock()
 		m.running = ctx.Err() == nil
+		m.exitRun = exitRun
 		m.mu.Unlock()
+		// Through noteBlocked, not by clearing lastBlocked here: a reason an
+		// earlier evaluation chose but hasn't logged yet is then logged before
+		// this, so it can't be the last line once the widget runs.
+		m.noteBlocked()
+		if exitRun != nil {
+			exitRun.sync()
+		}
 		slog.Info("Unbounded: broflake widget proxy started")
 		// The worker waits for syncRooms before reporting done, so a stopped
 		// run leaves nothing behind.
@@ -1010,10 +1089,15 @@ func (m *unboundedManager) startLocked() {
 		slog.Info("Unbounded: stopping broflake widget proxy")
 		ui.Stop()
 		<-syncDone
+		if exitRun != nil {
+			exitRun.close()
+		}
 		m.mu.Lock()
 		m.cancel = nil
+		m.stopping = false
 		m.done = nil
 		m.runningCfg = nil
+		m.exitRun = nil
 		m.mu.Unlock()
 		slog.Info("Unbounded: broflake widget proxy stopped")
 	}()

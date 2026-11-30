@@ -65,8 +65,15 @@ const (
 	SplitTunnelKey       _key = "split_tunnel"        // bool
 	SplitTunnelPolicyKey _key = "split_tunnel_policy" // string ("exclude"|"include")
 	AdBlockKey           _key = "ad_block"            // bool
-	AutoConnectKey       _key = "auto_connect"        // bool
-	PeerShareEnabledKey  _key = "peer_share_enabled"  // bool
+	// ProxylessKey lets smart routing reach sites directly, without a proxy,
+	// when they aren't blocked. Unset means true. It applies only with
+	// smart routing and the server's proxyless feature flag.
+	ProxylessKey _key = "proxyless" // bool (unset = true)
+	// SmartRoutingSkipDirectKey drops the server's smart-routing rules that
+	// send sites only direct. It applies only with smart routing on.
+	SmartRoutingSkipDirectKey _key = "smart_routing_skip_direct" // bool
+	AutoConnectKey            _key = "auto_connect"              // bool
+	PeerShareEnabledKey       _key = "peer_share_enabled"        // bool
 	// PeerManualPortKey is the TCP port number the user has manually
 	// forwarded on their router for the peer-proxy inbound (single-
 	// port 1:1 NAT). Valid range is 1..65535; 0 means unset.
@@ -95,6 +102,9 @@ const (
 	ConfigFetchDisabledKey        _key = "config_fetch_disabled"     // bool
 	FeatureOverridesKey           _key = "feature_overrides"         // string
 	AdmissionRejectionDisabledKey _key = "admission_reject_disabled" // bool
+	// SendLogsToSigNozKey enables uploading the redacted log to the telemetry
+	// collector while telemetry runs. Unset means false.
+	SendLogsToSigNozKey _key = "send_logs_to_signoz" // bool
 )
 
 var ErrNotExist = errors.New("key does not exist")
@@ -370,6 +380,12 @@ func GetString(key _key) string {
 
 func GetBool(key _key) bool {
 	return snapshot().Bool(key.String())
+}
+
+// ProxylessEnabled reports the proxyless setting (ProxylessKey), which is on
+// until the user turns it off.
+func ProxylessEnabled() bool {
+	return Get(ProxylessKey) == nil || GetBool(ProxylessKey)
 }
 
 // PeerServesPool reports the "help others too" setting (PeerServePoolKey):

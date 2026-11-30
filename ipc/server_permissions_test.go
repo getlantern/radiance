@@ -45,6 +45,13 @@ func TestOwnerSettingsPermissions(t *testing.T) {
 	require.Equal(t, "Europe/Paris", settings.GetString(settings.TimeZoneKey))
 	require.Equal(t, "debug", settings.GetString(settings.LogLevelKey))
 
+	response = servePeerRequest(api, owner, http.MethodPatch, settingsEndpoint, `{"send_logs_to_signoz":true}`)
+	require.Equal(t, http.StatusOK, response.Code)
+	require.True(t, settings.GetBool(settings.SendLogsToSigNozKey))
+	response = servePeerRequest(api, owner, http.MethodPatch, settingsEndpoint, `{"send_logs_to_signoz":"yes"}`)
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.True(t, settings.GetBool(settings.SendLogsToSigNozKey))
+
 	response = servePeerRequest(api, owner, http.MethodGet, settingsEndpoint, "")
 	require.Equal(t, http.StatusOK, response.Code)
 	require.Contains(t, response.Body.String(), `"locale":"fr-FR"`)
@@ -57,7 +64,8 @@ func TestOwnerCanPatchOrdinaryPreferences(t *testing.T) {
 	preferences := settings.Settings{
 		settings.LocaleKey: "en-US", settings.TimeZoneKey: "UTC", settings.LogLevelKey: "info",
 		settings.TelemetryKey: false, settings.SmartRoutingKey: true, settings.AdBlockKey: false,
-		settings.SplitTunnelKey: false, settings.SplitTunnelPolicyKey: "exclude",
+		settings.SmartRoutingSkipDirectKey: true,
+		settings.SplitTunnelKey:            false, settings.SplitTunnelPolicyKey: "exclude",
 		settings.AutoConnectKey: false, settings.PeerShareEnabledKey: false,
 		settings.PeerManualPortKey: float64(0), settings.PeerServePoolKey: true,
 		settings.UnboundedKey: false,

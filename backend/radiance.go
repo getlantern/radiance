@@ -61,8 +61,11 @@ const tracerName = "github.com/getlantern/radiance/backend"
 //
 // A nil LocalBackend is valid for reporting issues.
 type LocalBackend struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	// proxylessMu orders applyProxyless calls from config updates and
+	// settings changes.
+	proxylessMu sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	confHandler   *config.ConfigHandler
 	issueReporter *issue.IssueReporter
@@ -177,6 +180,9 @@ type LocalBackend struct {
 	helperRelay *helper.Relayer
 	// helperActivity is today's sharing time and bytes, kept on the device.
 	helperActivity *helper.ActivityTracker
+	// usageStats is the bytes the tunnel carried along each path, kept on
+	// the device.
+	usageStats *vpn.UsageStats
 	// helperPairingKeys is the K_pair of each helper pairing, pushed by
 	// lantern-core over IPC.
 	helperPairingKeys *helper.PairingKeys
@@ -326,6 +332,8 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	})
 	backend = r
 	r.helperActivity = helper.NewActivityTracker(filepath.Join(dataDir, "helper-activity.json"), r.sharingCounters)
+	r.usageStats = vpn.NewUsageStats(filepath.Join(dataDir, "usage-stats.json"))
+	vpnClient.SetUsageStats(r.usageStats, r.isPrivateServer)
 	r.sessionHistory = vpn.NewSessionHistory(slog.Default().With("service", "session_history"), r.sessionInfo())
 	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.sessionHistory.Close(); return nil })
 	r.userMessages = loadUserMessageService(opts.UserMessageCapabilities, dataDir)
@@ -439,6 +447,7 @@ func (r *LocalBackend) Start() {
 	r.resumePeerShareIfEnabled()
 	r.syncPairingRoute()
 	go r.helperActivity.Run(r.ctx, time.Minute)
+	go r.usageStats.Run(r.ctx, time.Minute)
 
 	// Wire the broflake / Unbounded widget proxy lifecycle to config
 	// updates. This single subscription handles all three start/stop
@@ -464,10 +473,16 @@ func (r *LocalBackend) Start() {
 		unbounded.SetRunHook(func(running bool) { r.bridgeClient.SetRunning(r.ctx, running) })
 	}
 	// The widget reports the tunnel's state with its STUN preflights, so
-	// freddie can tell whether STUN failures follow the VPN.
+	// freddie can tell whether STUN failures follow the VPN. The widget also
+	// reads the tunnel's sing-box context to keep its WebRTC sockets off the
+	// tunnel.
 	if r.vpnClient != nil {
 		unbounded.SetVPNStatus(func() string { return string(r.vpnClient.Status()) })
+		unbounded.SetBoxContext(r.vpnClient.BoxContext)
+		unbounded.SetPlatformInterface(directExitPlatform(r.vpnClient))
 	}
+	unbounded.SetDirectExitAllowed(r.directExitAllowed)
+	slog.Info("Unbounded: arming the widget", "config_cached", cachedCfg != nil)
 	unbounded.InitSubscription(cachedCfg)
 
 	events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
@@ -510,7 +525,14 @@ func (r *LocalBackend) prewarmOfflineURLTests(source string) {
 	}
 }
 
-// applyConfig updates the runtime server state from a config snapshot.
+// ConfigAppliedEvent is emitted once a config's servers and outbounds are applied to the
+// backend, so reads made on it see that config. [config.NewConfigEvent] can arrive before then.
+type ConfigAppliedEvent struct {
+	events.Event
+}
+
+// applyConfig updates the runtime server state from a config snapshot. The
+// proxyless switch follows the handler's current config, not cfg.
 func (r *LocalBackend) applyConfig(cfg *config.Config, evict bool) {
 	if cfg == nil {
 		return
@@ -536,6 +558,65 @@ func (r *LocalBackend) applyConfig(cfg *config.Config, evict bool) {
 		!errors.Is(err, vpn.ErrTunnelNotConnected) {
 		slog.Error("updating non-selectable outbounds", "error", err)
 	}
+	r.applyProxyless()
+	events.Emit(ConfigAppliedEvent{})
+}
+
+// proxylessFeature is the server-side flag for proxyless access. It is the
+// kill switch: off, no tunnel goes proxyless whatever the user's setting.
+const proxylessFeature = "proxyless"
+
+// proxylessPerSiteSites returns the server's sanitized per-site sites, sorted
+// so a reordered list doesn't rebuild the outbound, or none while the
+// proxyless flag is off.
+func proxylessPerSiteSites(cfg *config.Config) []string {
+	if cfg == nil || !cfg.Features[proxylessFeature] {
+		return nil
+	}
+	if s := cfg.Proxyless.Sanitize(); s != nil {
+		slices.Sort(s.PerSiteSites)
+		return s.PerSiteSites
+	}
+	return nil
+}
+
+// proxylessOn reports whether the proxyless hedge should take new
+// connections: smart routing is on, the server's flag is on, and the user
+// hasn't turned the setting off. Only smart routing builds the hedge, but a
+// tunnel that was connecting when smart routing went off isn't restarted, so
+// it can have one; checking smart routing here keeps that hedge off.
+func proxylessOn(cfg *config.Config) bool {
+	return cfg != nil && cfg.Features[proxylessFeature] &&
+		settings.GetBool(settings.SmartRoutingKey) && settings.ProxylessEnabled()
+}
+
+// proxylessOptions builds the tunnel's proxyless hedge options from the
+// flag, the setting and the server's measurement settings for this client.
+func proxylessOptions(cfg *config.Config) *vpn.ProxylessOptions {
+	p := &vpn.ProxylessOptions{Enabled: proxylessOn(cfg)}
+	if cfg != nil {
+		if s := cfg.Proxyless.Sanitize(); s != nil {
+			p.ExploreRate = s.ExploreRate
+			p.TelemetrySites = s.TelemetrySites
+		}
+	}
+	return p
+}
+
+// applyProxyless switches the running tunnel's proxyless hedge to match the
+// current config's flag and the setting, without a restart. A tunnel without
+// a hedge has nothing to switch.
+func (r *LocalBackend) applyProxyless() {
+	// A config update and a settings change can both get here. Each reads
+	// the current config and setting under the lock, never a copy taken
+	// before it, so whichever applies last applies the newest of both.
+	r.proxylessMu.Lock()
+	defer r.proxylessMu.Unlock()
+	cfg, _ := r.confHandler.GetConfig()
+	if err := r.vpnClient.SetProxylessEnabled(proxylessOn(cfg)); err != nil &&
+		!errors.Is(err, vpn.ErrTunnelNotConnected) {
+		slog.Error("switching proxyless", "error", err)
+	}
 }
 
 // setCountryCodeFromConfig records the API-assigned country for issue reports
@@ -558,10 +639,59 @@ func setCountryCodeFromConfig(cfg *config.Config) bool {
 	return settings.GetString(settings.CountryCodeKey) == cfg.Country
 }
 
+// recheckDirectExit re-checks the widget's direct exit against
+// directExitAllowed. Tests replace it.
+var recheckDirectExit = unbounded.RecheckDirectExit
+
+// directExitNeedsVPN reports whether the widget's direct exit runs only while
+// the VPN is connected: on Android its boxes run on the VPN service's platform
+// interface, whose default interface monitor and socket protection work only
+// then. Tests replace it.
+var directExitNeedsVPN = common.IsAndroid
+
+// boxPlatformer is the part of vpn.VPNClient directExitPlatform reads.
+type boxPlatformer interface {
+	BoxPlatform() libbox.PlatformInterface
+}
+
+// directExitPlatform is the platform interface the widget's direct exit boxes
+// run on: the VPN's, shared, only where directExitNeedsVPN (Android). Elsewhere
+// it is nil, and the exit boxes keep sing-box's own interface monitor, even on
+// macOS, whose network extension has a platform interface too.
+func directExitPlatform(vc boxPlatformer) libbox.PlatformInterface {
+	if !directExitNeedsVPN() {
+		return nil
+	}
+	return vc.BoxPlatform()
+}
+
+// directExitAllowed reports whether the widget may exit users' traffic itself:
+// from a country that is known and not censored, as for the pairings-only
+// route, and where directExitNeedsVPN, on a platform interface while the VPN
+// is connected.
+func (r *LocalBackend) directExitAllowed() bool {
+	if !pairingRouteCountryAllowed() {
+		return false
+	}
+	if !directExitNeedsVPN() {
+		return true
+	}
+	return r.vpnClient != nil && directExitVPNReady(r.vpnClient.BoxPlatform() != nil, r.vpnClient.Status())
+}
+
+// directExitVPNReady is directExitAllowed's VPN check where directExitNeedsVPN.
+func directExitVPNReady(hasPlatform bool, status vpn.VPNStatus) bool {
+	return hasPlatform && status == vpn.Connected
+}
+
 // CountryCodeChanged reconciles what depends on this device's country after
-// it changes: the pairings-only route runs only where it is allowed.
+// it changes: the pairings-only route and the widget's direct exit run only
+// where it is allowed. The exit stops at once when the country becomes
+// unknown or censored, rather than at the next config, so this can wait for
+// the exit to tear down.
 func (r *LocalBackend) CountryCodeChanged() {
 	r.syncPairingRoute()
+	recheckDirectExit()
 }
 
 // serverListFromConfig converts config outbounds and endpoints into managed
@@ -594,6 +724,7 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		Servers:           srvs,
 		URLOverrides:      cfg.BanditURLOverrides,
 		AutoSelectOptions: vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions),
+		SmartRouting:      vpn.SmartRoutingMembers(cfg.SmartRouting),
 	}
 }
 
@@ -615,6 +746,10 @@ func nonSelectableOutboundsFromConfig(cfg *config.Config) servers.ServerList {
 		if _, ok := nonSelectable[out.Tag]; !ok {
 			continue
 		}
+		// The proxyless outbound keeps the defaults the tunnel was built
+		// with, or replacing it would turn off proxyless QUIC, or change
+		// its per-site searches.
+		out = vpn.WithProxylessDefaults(out, proxylessPerSiteSites(cfg))
 		srvs = append(srvs, &servers.Server{Tag: out.Tag, Type: out.Type, IsLantern: true, Options: out})
 	}
 	return servers.ServerList{Servers: srvs}
@@ -634,6 +769,10 @@ func (r *LocalBackend) Close() {
 		if r.helperActivity != nil {
 			r.helperActivity.Stop()
 			r.helperActivity.Flush()
+		}
+		if r.usageStats != nil {
+			r.usageStats.Stop()
+			r.usageStats.Flush()
 		}
 		r.closePeerClient()
 		r.stopReverse()
@@ -692,6 +831,18 @@ func (r *LocalBackend) startVPNStatusListeners() {
 		}
 	})
 	r.startSelectionFallbackListener()
+	r.startDirectExitVPNListener()
+}
+
+// startDirectExitVPNListener re-checks the widget's direct exit on each VPN
+// status change where it follows the VPN (directExitNeedsVPN).
+func (r *LocalBackend) startDirectExitVPNListener() {
+	if !directExitNeedsVPN() {
+		return
+	}
+	events.SubscribeContext(r.ctx, func(vpn.StatusUpdateEvent) {
+		recheckDirectExit()
+	})
 }
 
 func (r *LocalBackend) startSelectionFallbackListener() {
@@ -900,6 +1051,16 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 				settings.SplitTunnelPolicyKey, vpn.SplitTunnelPolicyExclude, vpn.SplitTunnelPolicyInclude, v)
 		}
 	}
+	if v, ok := diff[settings.SendLogsToSigNozKey]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("invalid %s: want a bool, got %T", settings.SendLogsToSigNozKey, v)
+		}
+	}
+	if v, ok := diff[settings.SmartRoutingSkipDirectKey]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("invalid %s: want a bool, got %T", settings.SmartRoutingSkipDirectKey, v)
+		}
+	}
 	// An explicit peer toggle is applied whether or not it changes the stored
 	// value, and before any other handler: the stored value can lag the
 	// runtime (a peer that stopped itself, or an "on" still starting), and
@@ -923,9 +1084,23 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	if len(diff) > 0 {
 		patchErr = r.saveSettings(diff)
 	}
-	// A failed save still applies the live value, which the route follows.
+	// A failed save still applies the live value, so the country route, the
+	// proxyless hedge and log upload follow it before the error returns: a
+	// retry would be an empty diff.
 	if _, ok := diff[settings.CountryCodeKey]; ok {
 		r.CountryCodeChanged()
+	}
+	_, logUploadChanged := diff[settings.SendLogsToSigNozKey]
+	if _, consentChanged := diff[settings.TelemetryKey]; logUploadChanged || consentChanged {
+		if err := telemetry.UpdateLogUpload(); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	// The proxyless and smart routing settings switch the running hedge,
+	// without a restart.
+	_, proxylessChanged := diff[settings.ProxylessKey]
+	if _, smartChanged := diff[settings.SmartRoutingKey]; proxylessChanged || smartChanged {
+		r.applyProxyless()
 	}
 	if peerRequested {
 		registered, err := r.applyPeerShareRegistered(peerOn)
@@ -1003,18 +1178,21 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	return errs
 }
 
-// maybeRestartVPN restarts the VPN connection if either the ad block or smart routing settings
-// were changed and the VPN is currently connected. Returns an error if the VPN restart fails;
-// otherwise returns nil.
+// maybeRestartVPN restarts the VPN connection if the ad block or smart routing setting changed,
+// or the skip-direct setting changed with smart routing on, and the VPN is currently connected.
+// Returns an error if the VPN restart fails; otherwise returns nil.
 func (r *LocalBackend) maybeRestartVPN(updates settings.Settings) error {
 	_, adBlockChanged := updates[settings.AdBlockKey]
 	_, smartRoutingChanged := updates[settings.SmartRoutingKey]
-	if (adBlockChanged || smartRoutingChanged) && r.vpnClient.Status() == vpn.Connected {
-		slog.Info("Restarting VPN to apply new settings", "ad_block_changed", adBlockChanged, "smart_routing_changed", smartRoutingChanged)
+	_, skipDirectChanged := updates[settings.SmartRoutingSkipDirectKey]
+	skipDirectChanged = skipDirectChanged && settings.GetBool(settings.SmartRoutingKey)
+	if (adBlockChanged || smartRoutingChanged || skipDirectChanged) && r.vpnClient.Status() == vpn.Connected {
+		slog.Info("Restarting VPN to apply new settings", "ad_block_changed", adBlockChanged,
+			"smart_routing_changed", smartRoutingChanged, "skip_direct_changed", skipDirectChanged)
 		if err := r.RestartVPN(); err != nil {
 			return fmt.Errorf(
-				"failed to restart VPN (ad_block_changed=%v, smart_routing_changed=%v): %w",
-				adBlockChanged, smartRoutingChanged, err,
+				"failed to restart VPN (ad_block_changed=%v, smart_routing_changed=%v, skip_direct_changed=%v): %w",
+				adBlockChanged, smartRoutingChanged, skipDirectChanged, err,
 			)
 		}
 	}
@@ -1282,6 +1460,7 @@ func (r *LocalBackend) RevokePrivateServerInvite(ip string, port int, accessToke
 type liveTunnel interface {
 	Connect(ctx context.Context, boxOptions vpn.BoxOptions) error
 	CurrentAutoSelectedServer() (string, error)
+	AnnouncedAutoSelectedServer() string
 	CurrentSelectedServer() (string, error)
 	ManualSelection() (string, bool)
 	SelectedPersonalProxy() string
@@ -1401,11 +1580,8 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 	}
 	// updateOutbounds evicts any outbound absent from the list; include all
 	// servers so user-added outbounds aren't removed on a Lantern config update.
-	allList := servers.ServerList{
-		Servers:           r.srvManager.AllServers(),
-		URLOverrides:      list.URLOverrides,
-		AutoSelectOptions: list.AutoSelectOptions,
-	}
+	allList := list
+	allList.Servers = r.srvManager.AllServers()
 	// An evicted selection falls back to auto-select before the update removes
 	// it from the tunnel: the manual selector would otherwise pick an
 	// arbitrary member meanwhile.
@@ -1964,8 +2140,18 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 		bOptions.NonSelectableOutbounds = cfg.NonSelectableOutbounds
 		bOptions.BanditURLOverrides = cfg.BanditURLOverrides
 		bOptions.AutoSelectOptions = vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions)
+		// Set whether or not smart routing builds the hedge, as a config
+		// update does, so the two agree and don't rebuild the outbound.
+		bOptions.ProxylessPerSiteSites = proxylessPerSiteSites(cfg)
 		if settings.GetBool(settings.SmartRoutingKey) {
 			bOptions.SmartRouting = cfg.SmartRouting
+			if settings.GetBool(settings.SmartRoutingSkipDirectKey) {
+				bOptions.SmartRouting = withoutDirectRules(cfg.SmartRouting)
+			}
+			// Full tunnel sends everything through the proxy, so only smart
+			// routing builds the proxyless hedge; the flag and the setting
+			// switch it.
+			bOptions.Proxyless = proxylessOptions(cfg)
 		}
 		if settings.GetBool(settings.AdBlockKey) {
 			bOptions.AdBlock = cfg.AdBlock
@@ -2285,6 +2471,12 @@ func (r *LocalBackend) CurrentAutoSelectedServer() (string, error) {
 	return r.liveTunnel().CurrentAutoSelectedServer()
 }
 
+// AnnouncedAutoSelectedServer returns the auto selection the running tunnel's change listener
+// last announced, or "" when there is none.
+func (r *LocalBackend) AnnouncedAutoSelectedServer() string {
+	return r.liveTunnel().AnnouncedAutoSelectedServer()
+}
+
 func (r *LocalBackend) startSessionAutoSelectListener() {
 	events.SubscribeContext(r.ctx, func(evt vpn.AutoSelectedEvent) {
 		if evt.Selected == "" || r.vpnClient.Status() != vpn.Connected {
@@ -2458,6 +2650,36 @@ func (r *LocalBackend) HelperActivity() helper.Activity {
 	return r.helperActivity.Today()
 }
 
+// isPrivateServer reports whether tag is a server the user added.
+func (r *LocalBackend) isPrivateServer(tag string) bool {
+	srv, ok := r.srvManager.GetServerByTag(tag)
+	return ok && !srv.IsLantern
+}
+
+// UsageStats is the bytes the tunnel carried along each path, for the app's
+// usage stats screen. It returns vpn.ErrUsageBusy if other work on the stats
+// held them past its wait.
+func (r *LocalBackend) UsageStats() (vpn.Usage, error) {
+	if r.usageStats == nil {
+		return vpn.Usage{}, nil
+	}
+	return r.usageStats.Usage()
+}
+
+// ResetUsageStats clears the usage stats.
+func (r *LocalBackend) ResetUsageStats() error {
+	if r.usageStats == nil {
+		return nil
+	}
+	return r.usageStats.Reset()
+}
+
+// UseUsageStatsForTest sets the store UsageStats reads, for tests of the IPC
+// route, which cannot build a full backend.
+func (r *LocalBackend) UseUsageStatsForTest(s *vpn.UsageStats) {
+	r.usageStats = s
+}
+
 // HelperLive is whether each helper pairing's friend is connected to this
 // volunteer now.
 func (r *LocalBackend) HelperLive() helper.LiveSnapshot {
@@ -2486,6 +2708,12 @@ func (r *LocalBackend) UseHelperPairingKeysForTest(p *helper.PairingKeys) {
 // IPC route, which cannot build a full backend.
 func (r *LocalBackend) SetHelperRelayForTest(rl *helper.Relayer) {
 	r.helperRelay = rl
+}
+
+// SetLiveTunnelForTest replaces the tunnel every backend tunnel call goes to,
+// for tests of the IPC route, which cannot build a full backend.
+func (r *LocalBackend) SetLiveTunnelForTest(t liveTunnel) {
+	r.live = t
 }
 
 //////////////////

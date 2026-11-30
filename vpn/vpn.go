@@ -35,6 +35,7 @@ import (
 	lbO "github.com/getlantern/lantern-box/option"
 	"github.com/getlantern/lantern-box/protocol/samizdatreverse"
 
+	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal/hostaccess"
 	"github.com/getlantern/radiance/internal/redact"
@@ -72,9 +73,20 @@ func (s *VPNStatus) String() string {
 // VPNClient manages the lifecycle of the VPN tunnel.
 type VPNClient struct {
 	tunnel *tunnel
+	// boxCtx is tunnel's sing-box context, read lock-free so the Unbounded
+	// widget's sockets never wait out a connect.
+	boxCtx atomic.Pointer[context.Context]
+	// currentTunnel is tunnel, read lock-free so an SSE frame never waits out a connect or
+	// restart.
+	currentTunnel atomic.Pointer[tunnel]
 
 	platformIfce PlatformInterface
-	logger       *slog.Logger
+	// boxPlatform is the platform the tunnel's box runs on: platformIfce, or on Android shared.
+	boxPlatform libbox.PlatformInterface
+	// shared is platformIfce with its default interface monitor shared, for the tunnel's box and
+	// the Unbounded direct exit's. Only Android has one, as only its exit runs on the platform.
+	shared *sharedPlatform
+	logger *slog.Logger
 
 	offlineTestCancel context.CancelFunc
 	offlineTestDone   chan struct{}
@@ -88,6 +100,8 @@ type VPNClient struct {
 	// inviterTickets, if set, gives each tunnel's Unbounded consumer this
 	// device's helper inviter tickets. Guarded by mu.
 	inviterTickets InviterTickets
+	// usage, if set, counts each tunnel's bytes by path. Guarded by mu.
+	usage *usageSink
 
 	// reversePortal, reverseMasquerade and reverseTags are the reverse direct
 	// state each tunnel is given when it comes up. Written under mu;
@@ -95,6 +109,17 @@ type VPNClient struct {
 	reversePortal     *samizdatreverse.PortalConfig
 	reverseMasquerade string
 	reverseTags       atomic.Pointer[[]string]
+	// proxyless is the last state SetProxylessEnabled asked for, applied to
+	// each tunnel as it starts; nil until the backend first sets it.
+	proxyless atomic.Pointer[bool]
+	// proxylessApplyMu orders applying the proxyless state to the tunnel.
+	// Callers hold mu only for reading, which doesn't order them, so a
+	// stale apply could otherwise land after a newer one.
+	proxylessApplyMu sync.Mutex
+
+	// staleSource is the stale source restart state, shared across tunnels
+	// so a restart's rate limit and outcome outlive the tunnel it replaced.
+	staleSource staleSourceGuard
 
 	mu sync.RWMutex
 }
@@ -120,6 +145,19 @@ func (c *VPNClient) SetInviterTickets(src InviterTickets) {
 	c.inviterTickets = src
 }
 
+// SetUsageStats makes tunnels started from now on count their bytes by path
+// into stats. isPrivate reports whether an outbound tag is a server the user
+// added rather than one of Lantern's.
+func (c *VPNClient) SetUsageStats(stats *UsageStats, isPrivate func(tag string) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stats == nil {
+		c.usage = nil
+		return
+	}
+	c.usage = &usageSink{stats: stats, isPrivate: isPrivate}
+}
+
 // newTunnel returns an unstarted tunnel for boxOptions. Caller holds c.mu.
 func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel {
 	t := &tunnel{
@@ -131,7 +169,10 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		portalMasquerade:     boxOptions.reverseMasquerade,
 		connObserver:         c.connObserver,
 		inviterTickets:       c.inviterTickets,
+		usage:                c.usage,
+		staleSource:          &c.staleSource,
 	}
+	t.restartForStaleSource = c.staleSourceRestart(t)
 	if friend, ok := ParsePersonalProxySelection(boxOptions.InitialServer); ok {
 		t.personalProxy.Store(&friend)
 	}
@@ -195,6 +236,13 @@ func NewVPNClient(dataPath string, logger *slog.Logger, platformIfce PlatformInt
 		offlineTestCancel: func() {},
 		offlineTestDone:   done,
 	}
+	if platformIfce != nil {
+		c.boxPlatform = platformIfce
+		if sharePlatformMonitor() {
+			c.shared = newSharedPlatform(platformIfce)
+			c.boxPlatform = c.shared
+		}
+	}
 	c.status.Store(Disconnected)
 	return c
 }
@@ -227,7 +275,7 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 			return fmt.Errorf("tunnel is currently %s", status)
 		case Disconnected, ErrorStatus:
 			// Clean up the stale tunnel so we can reconnect.
-			c.tunnel = nil
+			c.setTunnelLocked(nil)
 		default:
 			return fmt.Errorf("tunnel is in unexpected state: %s", status)
 		}
@@ -271,12 +319,15 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 	c.setStatus(Connecting, nil)
 	for attempt := 1; ; attempt++ {
 		t := c.newTunnel(boxOptions, initialMode)
-		err := t.start(ctx, options, c.platformIfce, isRestart)
+		err := t.start(ctx, options, c.boxPlatform, isRestart)
 		if err == nil {
-			c.tunnel = t
+			c.setTunnelLocked(t)
 			if err := c.restoreReverseLocked(); err != nil {
 				// The error can name a reverse tag or the portal's port.
 				c.logger.Warn("Failed to restore reverse direct state on the new tunnel")
+			}
+			if err := c.restoreProxylessLocked(boxOptions.Proxyless); err != nil {
+				c.logger.Warn("Failed to restore the proxyless state on the new tunnel", "error", err)
 			}
 			c.setStatus(Connected, nil)
 			c.logger.Debug("Tunnel started")
@@ -300,7 +351,7 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 
 func (c *VPNClient) close() error {
 	t := c.tunnel
-	c.tunnel = nil
+	c.setTunnelLocked(nil)
 
 	c.logger.Debug("Closing tunnel")
 	c.setStatus(Disconnecting, nil)
@@ -320,11 +371,17 @@ func (c *VPNClient) close() error {
 // Restart closes and restarts the tunnel if it is currently running. Returns an error if the tunnel
 // is not running or restart fails.
 func (c *VPNClient) Restart(boxOptions BoxOptions) error {
+	return c.restart(boxOptions, nil)
+}
+
+// restart is Restart, limited to only when only is non-nil: a restart asked for by a tunnel that
+// has since been replaced must not take down its replacement.
+func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 	ctx, span := otel.Tracer(tracerName).Start(context.Background(), "VPNClient.Restart")
 	defer span.End()
 
 	c.mu.Lock()
-	if c.tunnel == nil || c.Status() != Connected {
+	if c.tunnel == nil || c.Status() != Connected || only != nil && c.tunnel != only {
 		c.mu.Unlock()
 		return ErrTunnelNotConnected
 	}
@@ -366,17 +423,20 @@ func (c *VPNClient) Restart(boxOptions BoxOptions) error {
 }
 
 // ResetNetwork drops the tunnel's connections and re-seeds its interface state,
-// for a platform to call on a network change. No-op if the tunnel is not running.
+// for a platform to call on a network change, and starts the tunnel's stale
+// source checks over. No-op if the tunnel is not running.
 func (c *VPNClient) ResetNetwork() {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.tunnel != nil {
 		c.tunnel.resetNetwork()
+		c.tunnel.restartStaleSourceSchedule()
 	}
 }
 
-// ResetNetworkForMonitor resets connections only if listener belongs to the current tunnel.
-// Nil or stale listeners are ignored.
+// ResetNetworkForMonitor resets connections, and starts the stale source checks
+// over, only if listener belongs to the current tunnel. Nil or stale listeners
+// are ignored.
 func (c *VPNClient) ResetNetworkForMonitor(listener libbox.InterfaceUpdateListener) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -385,10 +445,15 @@ func (c *VPNClient) ResetNetworkForMonitor(listener libbox.InterfaceUpdateListen
 	}
 	network := c.tunnel.boxInstance.Network()
 	current, ok := network.InterfaceMonitor().(libbox.InterfaceUpdateListener)
-	if !ok || current != listener {
+	if !ok {
+		return
+	}
+	// A shared platform holds its forwarder, not the tunnel's monitor.
+	if current != listener && (c.shared == nil || !c.shared.forwardsTo(listener, current)) {
 		return
 	}
 	network.ResetNetwork(c.tunnel.ctx)
+	c.tunnel.restartStaleSourceSchedule()
 }
 
 // Pause pauses the tunnel for a device sleep. No-op if the tunnel is not running.
@@ -651,6 +716,42 @@ func (c *VPNClient) PhysicalInterfaceControl() control.Func {
 	return nm.AutoDetectInterfaceFunc()
 }
 
+// BoxContext returns the running tunnel's sing-box context, or nil with no
+// tunnel running. Code that opens sockets in this process for itself reads the
+// tunnel's network and DNS services from it.
+func (c *VPNClient) BoxContext() context.Context {
+	if ctx := c.boxCtx.Load(); ctx != nil {
+		return *ctx
+	}
+	return nil
+}
+
+// sharePlatformMonitor reports whether the tunnel's platform is shared with the Unbounded direct
+// exit's boxes: on Android, whose exit runs on it. Tests replace it.
+var sharePlatformMonitor = common.IsAndroid
+
+// BoxPlatform returns the platform interface the tunnel's sing-box runs on, its default
+// interface monitor shared so another box in this process can run on it too. It is nil except
+// on Android.
+func (c *VPNClient) BoxPlatform() libbox.PlatformInterface {
+	if c.shared == nil {
+		return nil
+	}
+	return c.shared
+}
+
+// setTunnelLocked makes t the running tunnel. The caller must hold c.mu.
+func (c *VPNClient) setTunnelLocked(t *tunnel) {
+	c.tunnel = t
+	c.currentTunnel.Store(t)
+	if t == nil {
+		c.boxCtx.Store(nil)
+		return
+	}
+	ctx := t.ctx
+	c.boxCtx.Store(&ctx)
+}
+
 // restoreReverseLocked gives the tunnel the kept reverse direct state. The
 // caller must hold c.mu.
 func (c *VPNClient) restoreReverseLocked() error {
@@ -805,20 +906,45 @@ type URLTestCompleteEvent struct {
 }
 
 func (c *VPNClient) CurrentAutoSelectedServer() (string, error) {
+	_, tag, err := c.currentAutoSelected()
+	return tag, err
+}
+
+// currentAutoSelected also returns the tunnel the selection was read from, nil when the tunnel
+// is not running.
+func (c *VPNClient) currentAutoSelected() (*tunnel, string, error) {
 	if !c.isOpen() {
 		c.logger.Log(nil, log.LevelTrace, "Tunnel not running, cannot get auto selections")
-		return "", nil
+		return nil, "", nil
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.tunnel == nil {
-		return "", ErrTunnelNotConnected
+		return nil, "", ErrTunnelNotConnected
 	}
 	outbound, loaded := c.tunnel.outboundMgr.Outbound(AutoSelectTag)
 	if !loaded {
-		return "", fmt.Errorf("auto select group not found")
+		return nil, "", fmt.Errorf("auto select group not found")
 	}
-	return outbound.(adapter.OutboundGroup).Now(), nil
+	return c.tunnel, outbound.(adapter.OutboundGroup).Now(), nil
+}
+
+// AnnouncedAutoSelectedServer returns the auto selection [VPNClient.AutoSelectedChangeListener]
+// last announced for the running tunnel, or "" when the tunnel is not running or nothing has
+// been announced for it. It can lag [VPNClient.CurrentAutoSelectedServer] by one poll, but a
+// change it does not show is always followed by an event.
+func (c *VPNClient) AnnouncedAutoSelectedServer() string {
+	if !c.isOpen() {
+		return ""
+	}
+	t := c.currentTunnel.Load()
+	if t == nil {
+		return ""
+	}
+	if tag := t.announcedAuto.Load(); tag != nil {
+		return *tag
+	}
+	return ""
 }
 
 // CurrentSelectedServer returns the tag of the currently selected outbound in
@@ -865,10 +991,21 @@ const (
 	steadyPollInterval = 10 * time.Second
 )
 
+// announceAutoSelected records tag on t, the tunnel it was read from, so a listener still
+// running after a reconnect can't attach an earlier tunnel's selection to the new one.
+func announceAutoSelected(t *tunnel, tag string) {
+	if t != nil {
+		t.announcedAuto.Store(&tag)
+	}
+	events.Emit(AutoSelectedEvent{Selected: tag})
+}
+
 // AutoSelectedChangeListener polls for auto-selection changes and emits an
 // AutoSelectedEvent whenever the selection differs from the previous value.
 // It performs an initial rapid poll to catch the first selection soon after
-// tunnel connect, then settles into a slower steady-state interval.
+// tunnel connect, then settles into a slower steady-state interval. Each emitted
+// selection is what [VPNClient.AnnouncedAutoSelectedServer] returns for the tunnel
+// it was read from until the next one.
 func (c *VPNClient) AutoSelectedChangeListener(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
@@ -890,14 +1027,14 @@ func (c *VPNClient) AutoSelectedChangeListener(ctx context.Context) <-chan struc
 			case <-initialDeadline.C:
 				break initial
 			case <-tick.C:
-				curr, err := c.CurrentAutoSelectedServer()
+				t, curr, err := c.currentAutoSelected()
 				if err != nil {
 					tick.Reset(rapidPollInterval)
 					continue
 				}
 				if curr != prev {
 					prev = curr
-					events.Emit(AutoSelectedEvent{Selected: curr})
+					announceAutoSelected(t, curr)
 					if curr != "" {
 						break initial
 					}
@@ -921,14 +1058,14 @@ func (c *VPNClient) AutoSelectedChangeListener(ctx context.Context) <-chan struc
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				curr, err := c.CurrentAutoSelectedServer()
+				t, curr, err := c.currentAutoSelected()
 				if err != nil {
 					tick.Reset(steadyPollInterval)
 					continue
 				}
 				if curr != prev {
 					prev = curr
-					events.Emit(AutoSelectedEvent{Selected: curr})
+					announceAutoSelected(t, curr)
 				}
 				tick.Reset(steadyPollInterval)
 			}

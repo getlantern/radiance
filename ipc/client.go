@@ -186,6 +186,20 @@ func (c *Client) VPNSessions(ctx context.Context, limit int) ([]vpn.Session, err
 	return sessions, err
 }
 
+// VPNUsage returns the bytes the tunnel carried along each path (see
+// vpn.Usage).
+func (c *Client) VPNUsage(ctx context.Context) (vpn.Usage, error) {
+	var u vpn.Usage
+	err := c.doJSON(ctx, http.MethodGet, vpnUsageEndpoint, nil, &u)
+	return u, err
+}
+
+// ResetVPNUsage clears the usage stats.
+func (c *Client) ResetVPNUsage(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodPost, vpnUsageResetEndpoint, nil)
+	return err
+}
+
 // ClearTunnelCache removes the tunnel cache. If the tunnel is connected, the
 // backend restarts it to apply the removal, since the cache cannot be deleted
 // while in use.
@@ -467,6 +481,13 @@ func (c *Client) SetLogLevel(ctx context.Context, level string) error {
 		return err
 	}
 	_, err := c.PatchSettings(ctx, settings.Settings{settings.LogLevelKey: level})
+	return err
+}
+
+// SetSendLogsToSigNoz turns uploading the daemon's log to the telemetry
+// collector on or off.
+func (c *Client) SetSendLogsToSigNoz(ctx context.Context, enable bool) error {
+	_, err := c.PatchSettings(ctx, settings.Settings{settings.SendLogsToSigNozKey: enable})
 	return err
 }
 
@@ -809,13 +830,22 @@ func (c *Client) ReportIssue(ctx context.Context, issueType issue.IssueType, des
 // streams //
 /////////////
 
+// sseStableAfter is how long an accepted stream must stay open before its end resets the retry
+// backoff. Resetting on every accepted stream would let a server that accepts and then
+// immediately closes drive a tight loop.
+const sseStableAfter = time.Second
+
 // sseRetryLoop runs sseStream in a retry loop until ctx is cancelled.
 func (c *Client) sseRetryLoop(ctx context.Context, endpoint string, handler func([]byte)) error {
 	bo := common.NewBackoff(0, 30*time.Second)
 	for ctx.Err() == nil {
-		err := c.sseStream(ctx, endpoint, handler)
+		var opened time.Time
+		err := c.sseStream(ctx, endpoint, handler, func(at time.Time) { opened = at })
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if !opened.IsZero() && time.Since(opened) >= sseStableAfter {
+			bo.Reset()
 		}
 		// silently ignore IPC not running errors, since they are expected when the daemon is not running.
 		// prevent spamming the logs with errors until the daemon starts.

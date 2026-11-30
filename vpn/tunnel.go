@@ -61,6 +61,10 @@ type tunnel struct {
 	selectionHistorySeed map[string]lbA.TagHistory
 	logFactory           sblog.ObservableFactory
 
+	// announcedAuto is the auto selection AutoSelectedChangeListener last emitted for this tunnel.
+	// It is stored before the emit, so a reader woken by the event sees that selection or a newer one.
+	announcedAuto atomic.Pointer[string]
+
 	dataPath string
 
 	// optsMap is a map of current outbound/endpoint options JSON, used to deduplicate when adding
@@ -93,6 +97,11 @@ type tunnel struct {
 	// inviterTickets, if non-nil, supplies the Unbounded consumer's helper
 	// inviter tickets.
 	inviterTickets InviterTickets
+	// usage, if non-nil, is where connTracker counts bytes by path.
+	usage *usageSink
+	// hedgeReports passes the hedges' reports to connTracker, which the box
+	// is built before.
+	hedgeReports hedgeReports
 	// personalProxy is the friend tag the rooms consumer's tickets are
 	// narrowed to, while the personal proxy group exists. Written under
 	// outboundMu; read lock-free on the signaling path.
@@ -128,6 +137,15 @@ type tunnel struct {
 	// endPauseTimer force-wakes an iOS device pause; see devicePause. Guarded by pauseMu.
 	endPauseTimer *time.Timer
 	pauseMu       sync.Mutex
+
+	// staleSource is the stale source restart state the client's tunnels
+	// share, and restartForStaleSource starts a restart of this tunnel for
+	// one; nil when the client has no restart path.
+	staleSource           *staleSourceGuard
+	restartForStaleSource func(failed func(started bool))
+	// staleSourceUpdate starts the stale source check schedule over; nil
+	// without a checker. Set before the tunnel is published.
+	staleSourceUpdate func()
 }
 
 func (t *tunnel) start(ctx context.Context, options O.Options, platformIfce libbox.PlatformInterface, isRestart bool) error {
@@ -211,7 +229,7 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 		libbox.Setup(&libbox.SetupOptions{FixAndroidStack: true})
 	}
 
-	boxCtx := hostaccess.Context(t.ctx)
+	boxCtx := hostaccess.ContextWithDNSTransport(t.ctx, platformIfce)
 	if platformIfce != nil {
 		boxCtx = service.ContextWith[adapter.PlatformInterface](boxCtx, libbox.NewPlatformInterfaceWrapper(platformIfce))
 	}
@@ -242,6 +260,8 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	}
 	service.MustRegister[lbA.AutoSelectHistoryStorage](t.ctx, t.selectionHistory)
 	t.closers = append(t.closers, t.selectionHistory)
+	// The hedges look the observer up when sbox.New builds them.
+	service.MustRegister[lbA.HedgeObserver](t.ctx, &t.hedgeReports)
 
 	// Must install before sbox.New, which creates the outbounds.
 	// Non-selectable outbounds are infrastructure, never user traffic, so they
@@ -275,6 +295,10 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 		return fmt.Errorf("create clash mode manager: %w", err)
 	}
 	t.connTracker = startConnTracker(t.ctx, instance.Outbound())
+	if t.usage != nil {
+		t.connTracker.usage, t.connTracker.isPrivate = t.usage.stats, t.usage.isPrivate
+	}
+	t.hedgeReports.tracker.Store(t.connTracker)
 	instance.Router().AppendTracker(t.connTracker)
 	t.closers = append(t.closers, t.connTracker)
 
@@ -443,6 +467,11 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 		}))
 	}
 
+	if checker := t.startStaleSourceChecker(); checker != nil {
+		// Prepend: it resets the box's network, so it stops before the box closes.
+		t.closers = append([]io.Closer{checker}, t.closers...)
+	}
+
 	if common.IsIOS() {
 		// Only iOS enforces a hard memory cap, so only it gets reclaim and
 		// admission control. Android runs the monitor for visibility only.
@@ -565,7 +594,11 @@ func (t *tunnel) selectMode(mode string) error {
 	}
 	if prev != mode {
 		// Flows matched to the outgoing mode keep its server until closed.
+		// Auto mode routes to the proxyless hedge when it's built.
 		t.connTracker.closeMatchedTo(prev)
+		if prev == AutoSelectTag {
+			t.connTracker.closeMatchedTo(ProxylessHedgeTag)
+		}
 		go func() {
 			time.Sleep(time.Second)
 			runtimeDebug.FreeOSMemory()
@@ -833,6 +866,12 @@ func (t *tunnel) close() error {
 			errs = append(errs, closer.Close())
 		}
 		err := errors.Join(errs...)
+		// Closing the connections settled their held bytes. Save them here,
+		// once every closer has finished, even if close timed out: the
+		// backend's saver may already have stopped.
+		if t.usage != nil {
+			t.usage.stats.Flush()
+		}
 		bypass.ProxyStateChanged()
 		done <- err
 		slog.Log(nil, rlog.LevelTrace, "Tunnel closers finished", "error", err)
@@ -1182,10 +1221,7 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 				continue // skip nested groups
 			}
 		}
-		err := mutGrpMgr.RemoveFromGroup(ManualSelectTag, tag)
-		if err == nil {
-			err = mutGrpMgr.RemoveFromGroup(AutoSelectTag, tag)
-		}
+		err := t.leaveGroupsLocked(tag)
 		if errors.Is(err, groups.ErrIsClosed) {
 			return errLibboxClosed
 		}
@@ -1201,6 +1237,64 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 	}
 	slog.Debug("Removed servers", "removed", len(removed))
 	return errors.Join(errs...)
+}
+
+// leaveGroupsLocked removes tag from every managed group and then queues its
+// outbound's teardown. Mutable groups don't depend on their members, so a
+// teardown queued while one still held tag would leave it holding a closed
+// outbound. The caller must hold t.outboundMu.
+func (t *tunnel) leaveGroupsLocked(tag string) error {
+	for _, group := range t.mutGrpMgr.OutboundGroups() {
+		n, err := group.Remove(tag)
+		if err != nil && !errors.Is(err, lbA.ErrGroupClosed) {
+			return fmt.Errorf("remove %s from %s: %w", loggableTag(tag), group.Tag(), err)
+		}
+		if n > 0 && len(group.All()) == 0 {
+			slog.Warn("Group has no members left", "group", group.Tag())
+		}
+	}
+	// tag is no longer a member, so this only queues the teardown.
+	return t.mutGrpMgr.RemoveFromGroup(AutoSelectTag, tag)
+}
+
+// addToSmartRoutingGroupsLocked adds to each group that members names those
+// of its members that can join it, other than those in leaving. A member
+// leaves a group only when it leaves the tunnel (leaveGroupsLocked): a config
+// lists only the servers it offers, so one it omits may be a retained server
+// that still belongs to the group. The caller must hold t.outboundMu.
+func (t *tunnel) addToSmartRoutingGroupsLocked(members map[string][]string, leaving []string) error {
+	var errs []error
+	for groupTag, tags := range members {
+		group, ok := t.mutGrpMgr.OutboundGroup(groupTag)
+		if !ok {
+			continue
+		}
+		tags = slices.DeleteFunc(slices.Clone(tags), func(tag string) bool {
+			return slices.Contains(leaving, tag) || !t.canJoinSmartRoutingGroup(tag)
+		})
+		if len(tags) == 0 {
+			continue
+		}
+		if _, err := group.Add(tags...); err != nil {
+			errs = append(errs, fmt.Errorf("add to %s: %w", group.Tag(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// canJoinSmartRoutingGroup reports whether tag names an outbound or endpoint
+// the tunnel holds, other than a group. A removed server stays registered
+// until its queued teardown runs, but leaves t.optsMap at once.
+func (t *tunnel) canJoinSmartRoutingGroup(tag string) bool {
+	if _, tracked := t.optsMap.Load(tag); !tracked {
+		return false
+	}
+	out := t.liveOutbound(tag)
+	if out == nil {
+		return false
+	}
+	_, isGroup := out.(adapter.OutboundGroup)
+	return !isGroup
 }
 
 func (t *tunnel) updateOutbounds(list servers.ServerList) error {
@@ -1260,6 +1354,12 @@ func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 	}
 
 	if hasNewOutbound {
+		// Before the removal, so a group whose members all leave gets its new ones first.
+		if err := t.addToSmartRoutingGroupsLocked(list.SmartRouting, toRemove); errors.Is(err, lbA.ErrGroupClosed) {
+			return errLibboxClosed
+		} else if err != nil {
+			errs = append(errs, err)
+		}
 		if err := t.removeOutboundsLocked(toRemove); errors.Is(err, errLibboxClosed) {
 			return err
 		} else if err != nil {
@@ -1292,11 +1392,8 @@ func removeDuplicates(ctx context.Context, curr *lsync.TypedMap[string, []byte],
 	if len(dropped) > 0 {
 		slog.Debug("Dropped duplicate outbounds/endpoints", "tags", loggableTags(dropped))
 	}
-	return servers.ServerList{
-		Servers:           deduped,
-		URLOverrides:      list.URLOverrides,
-		AutoSelectOptions: list.AutoSelectOptions,
-	}
+	list.Servers = deduped
+	return list
 }
 
 func makeOutboundOptsMap(ctx context.Context, options O.Options) *lsync.TypedMap[string, []byte] {

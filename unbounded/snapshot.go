@@ -22,10 +22,13 @@ const peerRetention = 60 * time.Second
 // Snapshot describes the current widget state, including peers missed by event subscribers.
 // Byte counts are cumulative since Epoch, like Arrivals.
 type Snapshot struct {
-	Epoch     string      `json:"epoch"`
-	Arrivals  uint64      `json:"arrivals"`
-	Enabled   bool        `json:"enabled"`
-	Running   bool        `json:"running"`
+	Epoch    string `json:"epoch"`
+	Arrivals uint64 `json:"arrivals"`
+	Enabled  bool   `json:"enabled"`
+	Running  bool   `json:"running"`
+	// Blocked is why the widget isn't running (one of the Blocked*
+	// constants), or "" when it is running or starting.
+	Blocked   string      `json:"blocked,omitempty"`
 	Peers     []string    `json:"peers"`
 	BytesDown uint64      `json:"bytesDown"`
 	BytesUp   uint64      `json:"bytesUp"`
@@ -120,6 +123,9 @@ func chunkCounter(slots *slotTable, down bool) clientcore.ChunkFunc {
 
 // CurrentSnapshot returns an independent copy of the live widget state.
 func CurrentSnapshot() Snapshot {
+	// The app polls this, so a backend that never armed the widget, and so
+	// never evaluates the gate itself, still logs why it isn't running.
+	manager.noteBlockedAsync()
 	return manager.snapshot()
 }
 
@@ -127,11 +133,13 @@ func (m *unboundedManager) snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prunePeerBytes()
+	enabled := Enabled()
 	s := Snapshot{
 		Epoch:     snapshotEpoch,
 		Arrivals:  m.arrivals,
-		Enabled:   Enabled(),
+		Enabled:   enabled,
 		Running:   m.running,
+		Blocked:   m.blockedLocked(enabled),
 		Peers:     []string{},
 		BytesDown: m.bytesDown,
 		BytesUp:   m.bytesUp,
