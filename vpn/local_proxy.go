@@ -46,11 +46,14 @@ func (t *tunnel) startLocalProxies(dynamic bool) error {
 }
 
 func (t *tunnel) bindLocalProxy(tag string) (netip.AddrPort, error) {
-	const firstDynamicPort = 49152
+	const (
+		firstDynamicPort = 49152
+		maxBindAttempts  = 16
+	)
 	box := t.boxInstance
 	logger := box.LogFactory().NewLogger("inbound/" + C.TypeMixed + "[" + tag + "]")
 	var err error
-	for range 16 {
+	for range maxBindAttempts {
 		port := uint16(firstDynamicPort + rand.IntN(65536-firstDynamicPort))
 		in := localProxyInbound(tag, port)
 		err = box.Inbound().Create(t.ctx, box.Router(), logger, tag, in.Type, in.Options)
