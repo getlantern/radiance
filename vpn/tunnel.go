@@ -429,7 +429,7 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 		return fmt.Errorf("starting libbox service: %w", err)
 	}
 	slog.Debug("Libbox service started")
-	if err := t.localProxiesStarted(localproxy.InstanceScoped); err != nil {
+	if err := t.startLocalProxies(localproxy.InstanceScoped); err != nil {
 		return err
 	}
 
