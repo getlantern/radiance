@@ -4,7 +4,7 @@ go 1.26.10
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.3
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.3.0.20261130094757-fbd8987f531e
 
 // v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
 // buffers per ss2022 connection for its whole life, even while idle.

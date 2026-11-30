@@ -40,6 +40,7 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal/hostaccess"
+	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/kindling"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
@@ -55,6 +56,7 @@ const devicePauseTimeout = time.Minute
 type tunnel struct {
 	ctx                  context.Context
 	boxInstance          *sbox.Box
+	releaseLocalProxies  func()
 	clashModeManager     *clashModeManager
 	connTracker          *connTracker
 	selectionHistory     lbA.AutoSelectHistoryStorage
@@ -427,7 +429,9 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 		return fmt.Errorf("starting libbox service: %w", err)
 	}
 	slog.Debug("Libbox service started")
-	bypass.ProxyStateChanged()
+	if err := t.localProxiesStarted(localproxy.InstanceScoped); err != nil {
+		return err
+	}
 
 	t.outboundMgr = service.FromContext[adapter.OutboundManager](t.ctx)
 	t.connTracker.SetObserver(t.connObserver)
@@ -841,6 +845,12 @@ func (t *tunnel) createPersonalProxiesLocked(helpers []string) error {
 }
 
 func (t *tunnel) close() error {
+	releaseLocalProxies := t.releaseLocalProxies
+	if releaseLocalProxies != nil {
+		releaseLocalProxies()
+		t.releaseLocalProxies = nil
+		bypass.ProxyStateChanged()
+	}
 	if t.cancel != nil {
 		t.cancel()
 	}
@@ -872,7 +882,9 @@ func (t *tunnel) close() error {
 		if t.usage != nil {
 			t.usage.stats.Flush()
 		}
-		bypass.ProxyStateChanged()
+		if releaseLocalProxies == nil && !localproxy.InstanceScoped {
+			bypass.ProxyStateChanged()
+		}
 		done <- err
 		slog.Log(nil, rlog.LevelTrace, "Tunnel closers finished", "error", err)
 	}()

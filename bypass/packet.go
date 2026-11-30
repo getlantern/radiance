@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/getlantern/radiance/internal/localproxy"
 
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks"
@@ -140,7 +142,7 @@ func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	if gen != generation.Load() {
 		c.switchRoute(pc)
-	} else if c.probeDue() {
+	} else if c.probeDue() && localproxy.Current().Bypass.IsValid() {
 		go func() {
 			if proxyListening(c.ctx) {
 				c.switchRoute(pc)
@@ -171,9 +173,13 @@ func (c *packetConn) probeDue() bool {
 }
 
 func proxyListening(ctx context.Context) bool {
+	endpoint := localproxy.Current().Bypass
+	if !endpoint.IsValid() {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort)))
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", endpoint.String())
 	if err != nil {
 		return false
 	}
@@ -264,13 +270,15 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error {
 // openPacket associates through the bypass proxy, or, when the proxy isn't
 // listening (VPN not running), opens a plain socket.
 func openPacket(ctx context.Context, network, address string) (pc net.PacketConn, proxied bool, err error) {
-	pc, err = associate(ctx)
-	if err == nil {
-		return pc, true, nil
-	}
-	var unreachable *proxyUnreachable
-	if !errors.As(err, &unreachable) {
-		return nil, false, err
+	if endpoint := localproxy.Current().Bypass; endpoint.IsValid() {
+		pc, err = associate(ctx, endpoint)
+		if err == nil {
+			return pc, true, nil
+		}
+		var unreachable *proxyUnreachable
+		if !errors.As(err, &unreachable) {
+			return nil, false, err
+		}
 	}
 	var lc net.ListenConfig
 	pc, err = lc.ListenPacket(ctx, network, address)
@@ -279,11 +287,10 @@ func openPacket(ctx context.Context, network, address string) (pc net.PacketConn
 
 // associate opens a SOCKS5 UDP association. Its lifetime is the control TCP
 // conn's, so a watcher closes the UDP side when the proxy hangs up.
-func associate(ctx context.Context) (net.PacketConn, error) {
+func associate(ctx context.Context, endpoint netip.AddrPort) (net.PacketConn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	server := M.ParseSocksaddrHostPort("127.0.0.1", uint16(ProxyPort))
-	tcp, err := (&net.Dialer{}).DialContext(ctx, "tcp", server.String())
+	tcp, err := (&net.Dialer{}).DialContext(ctx, "tcp", endpoint.String())
 	if err != nil {
 		return nil, &proxyUnreachable{err}
 	}
@@ -303,7 +310,7 @@ func associate(ctx context.Context) (net.PacketConn, error) {
 	tcp.SetDeadline(time.Time{})
 	bind := resp.Bind
 	if !bind.Addr.IsValid() || bind.Addr.IsUnspecified() {
-		bind.Addr = server.Addr
+		bind.Addr = endpoint.Addr()
 	}
 	udp, err := (&net.Dialer{}).DialContext(ctx, "udp", bind.String())
 	if err != nil {
