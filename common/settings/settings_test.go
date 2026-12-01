@@ -868,9 +868,22 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 		require.NoError(t, os.Chmod(dir, 0o500))
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 		require.Error(t, ResetTelemetryConsentOnce())
+		require.False(t, GetBool(TelemetryKey))
 		require.NoError(t, os.Chmod(dir, 0o700))
 
-		// Another process saves the user's choice; this process's next write must keep it.
+		// The file still says unsettled and on: a later write keeps the reset and persists it.
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.False(t, GetBool(TelemetryKey))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"telemetry_consent_settled":true`)
+
+		// After another failed reset, another process saves the user's choice; this
+		// process's next write must keep it.
+		require.NoError(t, os.WriteFile(path, []byte(`{"telemetry_enabled": true}`), 0644))
+		require.NoError(t, os.Chmod(dir, 0o500))
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
 		require.NoError(t, os.WriteFile(path,
 			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
 		require.NoError(t, Set(LocaleKey, "fa-IR"))

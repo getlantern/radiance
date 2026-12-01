@@ -131,6 +131,10 @@ type settings struct {
 	// of it until one persists, so a later write cannot resurrect the state
 	// they replaced. Guarded by mu.
 	pending map[string]pendingWrite
+	// resetOwed marks a telemetry consent reset that hasn't reached the file. Each write
+	// re-decides it against the file, so it neither undoes a choice saved since nor lets the
+	// file's unsettled value come back in this process. Guarded by mu.
+	resetOwed bool
 }
 
 // pendingWrite is one unpersisted write; deleted marks a tombstone.
@@ -447,12 +451,11 @@ func Exists(key _key) bool {
 // next snapshot is published even when persisting fails, so the new value is
 // visible in this process.
 func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) error {
-	return mutateWith(produce, true)
+	return mutateWith(produce, false)
 }
 
-// mutateWith is mutate; with journal false, writes that fail to persist are not replayed by
-// later writes, for a conditional write that a replay could apply against a newer file.
-func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error), journal bool) error {
+// mutateWith is mutate; resetTelemetry also owes a telemetry consent reset (resetOwed).
+func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error), resetTelemetry bool) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	unlock := lockSettingsFile(k.filePath)
@@ -474,10 +477,27 @@ func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)
 	if err != nil {
 		return err
 	}
+	if resetTelemetry {
+		k.resetOwed = true
+	}
+	var resetWrites map[string]pendingWrite
+	if k.resetOwed {
+		if _, choosing := updates[TelemetryConsentSettledKey.String()]; choosing || next.Bool(TelemetryConsentSettledKey.String()) {
+			k.resetOwed = false
+		} else {
+			resetWrites = map[string]pendingWrite{
+				TelemetryKey.String():               {value: false},
+				TelemetryConsentSettledKey.String(): {value: true},
+			}
+		}
+	}
 	if err := applyWrites(next, updates); err != nil {
 		return err
 	}
-	if len(updates) == 0 && len(k.pending) == 0 && baseErr == nil {
+	if err := applyWrites(next, resetWrites); err != nil {
+		return err
+	}
+	if len(updates) == 0 && len(resetWrites) == 0 && len(k.pending) == 0 && baseErr == nil {
 		k.k.Store(next)
 		return nil
 	}
@@ -485,15 +505,17 @@ func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)
 	if saveErr == nil {
 		saveErr = save(next)
 	}
-	if saveErr != nil && journal {
+	if saveErr != nil {
+		// An owed reset isn't journaled: resetOwed re-decides it on each write instead.
 		if k.pending == nil {
 			k.pending = make(map[string]pendingWrite)
 		}
 		for key, w := range updates {
 			k.pending[key] = w
 		}
-	} else if saveErr == nil {
+	} else {
 		k.pending = nil
+		k.resetOwed = false
 	}
 	k.k.Store(next)
 	return saveErr
@@ -607,18 +629,10 @@ func ReplaceString(key _key, from, to string) error {
 
 // ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
 // settles it. It decides against the file's state under the settings write lock, so a choice
-// another process saved first is kept. A reset that fails to persist isn't replayed by later
-// writes, which could undo a choice saved since; the next start retries it.
+// another process saved first is kept. A reset that fails to persist is re-decided against the
+// file by each later write in this process, until one persists it or finds consent settled.
 func ResetTelemetryConsentOnce() error {
-	return mutateWith(func(next *koanf.Koanf) (map[string]pendingWrite, error) {
-		if next.Bool(TelemetryConsentSettledKey.String()) {
-			return nil, nil
-		}
-		return map[string]pendingWrite{
-			TelemetryKey.String():               {value: false},
-			TelemetryConsentSettledKey.String(): {value: true},
-		}, nil
-	}, false)
+	return mutateWith(func(*koanf.Koanf) (map[string]pendingWrite, error) { return nil, nil }, true)
 }
 
 func Clear(keys ..._key) error {
@@ -699,6 +713,7 @@ func Reset() {
 	defer k.mu.Unlock()
 	k.k.Store(koanf.New("."))
 	k.pending = nil
+	k.resetOwed = false
 	k.initialized = false
 }
 
