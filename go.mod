@@ -50,8 +50,9 @@ replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-la
 // pluriconfig pulls in), so MVS can never select it on its own. Force it.
 replace github.com/sagernet/gvisor => github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1
 
-// lantern-box v0.0.252 builds against this fork (UoT batching, lantern-box#476). Replaces
-// aren't inherited, so without it lantern-box silently falls back to unbatched UDP.
+// lantern-box v0.0.252 builds against this fork, which changes sing's UDP batching
+// (recvmmsg, UoT, canceler, udpnat2) for all of sing-box. Replaces aren't inherited:
+// without it lantern-box silently falls back to unbatched UDP (lantern-box#476).
 replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
 
 require (
