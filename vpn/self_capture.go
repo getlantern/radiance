@@ -55,7 +55,7 @@ func newSelfCaptureDiagnostics(ctx context.Context) *selfCaptureDiagnostics {
 	return &selfCaptureDiagnostics{
 		now: time.Now,
 		report: func(metadata A.InboundContext, blocked int) {
-			reportSelfCapture(network, metadata, blocked)
+			reportSelfCapture(slog.Default(), network, metadata, blocked)
 		},
 	}
 }
@@ -111,7 +111,7 @@ func isTUNSource(addr netip.Addr) bool {
 	return tunPrefix4.Masked().Contains(addr) || tunPrefix6.Masked().Contains(addr)
 }
 
-func reportSelfCapture(network A.NetworkManager, metadata A.InboundContext, blocked int) {
+func reportSelfCapture(logger *slog.Logger, network A.NetworkManager, metadata A.InboundContext, blocked int) {
 	attrs := []any{
 		"network", metadata.Network,
 		"destination_port", metadata.Destination.Port,
@@ -135,8 +135,8 @@ func reportSelfCapture(network A.NetworkManager, metadata A.InboundContext, bloc
 			}
 		}
 	}
-	slog.Warn("Tunnel blocked a connection from a source outside the TUN", attrs...)
-	go logNetworkSnapshot(snapshotIndexes)
+	logger.Warn("Tunnel blocked a connection from a source outside the TUN", attrs...)
+	go logNetworkSnapshot(logger, snapshotIndexes)
 }
 
 func connectionOwner(network string, source netip.AddrPort) string {

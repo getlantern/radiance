@@ -191,13 +191,11 @@ func (b *lockedBuffer) String() string {
 
 func TestReportSelfCapture(t *testing.T) {
 	var out lockedBuffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logger := slog.New(slog.NewTextHandler(&out, nil))
 
 	report := func(source string) string {
 		start := len(out.String())
-		reportSelfCapture(nil, A.InboundContext{
+		reportSelfCapture(logger, nil, A.InboundContext{
 			Network:     N.NetworkTCP,
 			Source:      M.ParseSocksaddr(source),
 			Destination: M.ParseSocksaddr("203.0.113.7:443"),
