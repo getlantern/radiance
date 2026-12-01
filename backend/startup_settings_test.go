@@ -142,3 +142,24 @@ func TestApplyStartupSettingsResetsTelemetryOnce(t *testing.T) {
 	applyStartupSettings(opts)
 	assert.True(t, settings.GetBool(settings.TelemetryKey), "only once")
 }
+
+func TestTelemetryChoiceAfterFailedResetIsKept(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions")
+	}
+	dir := t.TempDir()
+	r := proxylessBackend(t, dir, cachedConfig())
+	t.Cleanup(r.stopTelemetry)
+	require.NoError(t, settings.Set(settings.TelemetryKey, true))
+
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	require.Error(t, settings.ResetTelemetryConsentOnce())
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.True(t, settings.GetBool(settings.TelemetryConsentSettledKey), "the snapshot reads settled")
+
+	require.NoError(t, r.PatchSettings(settings.Settings{settings.TelemetryKey: true}))
+	settings.Reset()
+	require.NoError(t, settings.InitSettings(dir))
+	assert.True(t, settings.GetBool(settings.TelemetryKey), "the choice wins over the owed reset")
+}

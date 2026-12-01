@@ -1078,10 +1078,11 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	}
 	// A telemetry choice settles consent even when it matches the saved value, so a pending
 	// one-time reset (ResetTelemetryConsentOnce) can't undo it. It is written with the
-	// choice, so no reset can land between the two.
+	// choice, so no reset can land between the two, and whatever this process's snapshot
+	// says: after a reset that failed to save, it reads settled while the file doesn't.
 	// Only diff drives the handlers below, so an unchanged value doesn't restart telemetry.
 	writes := diff
-	if _, ok := updates[settings.TelemetryKey]; ok && !settings.GetBool(settings.TelemetryConsentSettledKey) {
+	if _, ok := updates[settings.TelemetryKey]; ok {
 		writes = maps.Clone(diff)
 		writes[settings.TelemetryConsentSettledKey] = true
 		writes[settings.TelemetryKey] = updates[settings.TelemetryKey]

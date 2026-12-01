@@ -890,6 +890,34 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 		assert.True(t, GetBool(TelemetryKey))
 	})
 
+	t.Run("an owed reset survives reloads and unreadable reads", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file permissions")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		require.NoError(t, Reload())
+		assert.False(t, GetBool(TelemetryKey), "a reload keeps the owed reset")
+
+		// A write that can't read the file decides against the snapshot, whose settled
+		// marker is the unsaved reset's own; it must not end the reset.
+		require.NoError(t, os.Chmod(path, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+		require.Error(t, Set(LocaleKey, "fa-IR"))
+		require.NoError(t, os.Chmod(path, 0o644))
+
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.False(t, GetBool(TelemetryKey))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"telemetry_enabled":false`)
+	})
+
 	t.Run("spares a choice another process saved", func(t *testing.T) {
 		path := initAt(t, `{"telemetry_enabled": false}`)
 		require.NoError(t, os.WriteFile(path,

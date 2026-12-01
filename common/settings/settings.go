@@ -480,16 +480,14 @@ func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)
 	if resetTelemetry {
 		k.resetOwed = true
 	}
+	// An owed reset ends only with an explicit choice or a save. A base that says settled
+	// may be this process's snapshot, carrying the unsaved reset itself, so it only skips
+	// the reset for this write.
 	var resetWrites map[string]pendingWrite
-	if k.resetOwed {
-		if _, choosing := updates[TelemetryConsentSettledKey.String()]; choosing || next.Bool(TelemetryConsentSettledKey.String()) {
-			k.resetOwed = false
-		} else {
-			resetWrites = map[string]pendingWrite{
-				TelemetryKey.String():               {value: false},
-				TelemetryConsentSettledKey.String(): {value: true},
-			}
-		}
+	if _, choosing := updates[TelemetryConsentSettledKey.String()]; choosing {
+		k.resetOwed = false
+	} else if k.resetOwed {
+		resetWrites = owedResetWrites(next)
 	}
 	if err := applyWrites(next, updates); err != nil {
 		return err
@@ -627,6 +625,18 @@ func ReplaceString(key _key, from, to string) error {
 	})
 }
 
+// owedResetWrites returns the writes an owed telemetry consent reset makes over base: none
+// once base has consent settled.
+func owedResetWrites(base *koanf.Koanf) map[string]pendingWrite {
+	if base.Bool(TelemetryConsentSettledKey.String()) {
+		return nil
+	}
+	return map[string]pendingWrite{
+		TelemetryKey.String():               {value: false},
+		TelemetryConsentSettledKey.String(): {value: true},
+	}
+}
+
 // ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
 // settles it. It decides against the file's state under the settings write lock, so a choice
 // another process saved first is kept. A reset that fails to persist is re-decided against the
@@ -739,6 +749,11 @@ func Reload() error {
 	}
 	if err := applyWrites(next, k.pending); err != nil {
 		return err
+	}
+	if k.resetOwed {
+		if err := applyWrites(next, owedResetWrites(next)); err != nil {
+			return err
+		}
 	}
 	k.k.Store(next)
 	return nil
