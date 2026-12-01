@@ -165,7 +165,13 @@ func TestTelemetryChoiceAfterFailedResetIsKept(t *testing.T) {
 }
 
 func TestTelemetryChoiceMustBeBool(t *testing.T) {
-	r := proxylessBackend(t, t.TempDir(), cachedConfig())
+	dir := t.TempDir()
+	r := proxylessBackend(t, dir, cachedConfig())
+	require.NoError(t, settings.Set(settings.TelemetryKey, true))
 	require.Error(t, r.PatchSettings(settings.Settings{settings.TelemetryKey: "yes"}))
-	assert.False(t, settings.GetBool(settings.TelemetryConsentSettledKey))
+
+	settings.Reset()
+	require.NoError(t, settings.InitSettings(dir))
+	assert.Equal(t, true, settings.Get(settings.TelemetryKey))
+	assert.False(t, settings.Exists(settings.TelemetryConsentSettledKey))
 }

@@ -918,6 +918,25 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 		assert.Contains(t, string(raw), `"telemetry_enabled":false`)
 	})
 
+	t.Run("a reload of a settled file ends an owed reset", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+		require.NoError(t, Reload())
+		require.NoError(t, os.WriteFile(path, []byte(`{"telemetry_enabled": true}`), 0644))
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.True(t, GetBool(TelemetryKey), "the reset ended with the settled reload")
+	})
+
 	t.Run("spares a choice another process saved", func(t *testing.T) {
 		path := initAt(t, `{"telemetry_enabled": false}`)
 		require.NoError(t, os.WriteFile(path,

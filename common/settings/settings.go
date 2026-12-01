@@ -481,9 +481,8 @@ func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)
 	if resetTelemetry {
 		k.resetOwed = true
 	}
-	// An owed reset ends only with an explicit choice or a save. A base that says settled
-	// may be this process's snapshot, carrying the unsaved reset itself, so it only skips
-	// the reset for this write.
+	// A base that says settled may be this process's snapshot, carrying the unsaved reset
+	// itself, so it skips the owed reset for this write without ending it (resetOwed).
 	var resetWrites map[string]pendingWrite
 	if _, choosing := updates[TelemetryConsentSettledKey.String()]; choosing {
 		k.resetOwed = false
