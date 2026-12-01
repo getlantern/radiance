@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -202,6 +203,21 @@ func TestDestinationPlaceholder(t *testing.T) {
 		require.True(t, ok, host)
 		assert.Equal(t, want, destinationPlaceholder(h, addr), host)
 	}
+}
+
+func TestRedactAddr(t *testing.T) {
+	for addr, want := range map[string]string{
+		"192.168.3.24":      "192.168.3.24",
+		"::ffff:10.10.1.1":  "10.10.1.1",
+		"0.0.0.0":           "0.0.0.0",
+		"203.0.113.7":       "[ipv4]",
+		"240e:38a::1":       "[ipv6]",
+		"fdfe:dcba:9876::1": "[ipv6]",
+		"::":                "::",
+	} {
+		assert.Equal(t, want, RedactAddr(netip.MustParseAddr(addr)), addr)
+	}
+	assert.Empty(t, RedactAddr(netip.Addr{}))
 }
 
 func TestRedactJSONInStrings(t *testing.T) {

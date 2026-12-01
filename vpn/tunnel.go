@@ -301,6 +301,7 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	t.hedgeReports.tracker.Store(t.connTracker)
 	instance.Router().AppendTracker(t.connTracker)
 	t.closers = append(t.closers, t.connTracker)
+	attachSelfCaptureDiagnostics(t)
 
 	slog.Info("Tunnel initialized")
 	return nil
