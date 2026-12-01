@@ -162,6 +162,45 @@ func tunSelfRoutingRules() []O.Rule {
 	}
 }
 
+func tunForeignSourceRules() []O.Rule {
+	if !common.IsWindows() {
+		return nil
+	}
+	return []O.Rule{tunForeignSourceRule()}
+}
+
+// tunForeignSourceRule blocks TUN flows whose source is outside the TUN's subnet:
+// sockets that the host should have sent out a physical interface, often the
+// tunnel's own dials. Routing one onward dials it straight back into the TUN, a
+// loop that exhausts the host's local ports. It also blocks traffic the host
+// forwards for other machines without translating its source. It routes to the
+// block outbound rather than rejecting, because sing-box calls connection
+// trackers only for routed flows, and selfCaptureDiagnostics reports these; the
+// cost is a local TCP handshake and two log lines per blocked flow.
+func tunForeignSourceRule() O.Rule {
+	return O.Rule{
+		Type: C.RuleTypeLogical,
+		LogicalOptions: O.LogicalRule{
+			RawLogicalRule: O.RawLogicalRule{
+				Mode: C.LogicalTypeAnd,
+				Rules: []O.Rule{
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultRule{RawDefaultRule: O.RawDefaultRule{
+						Inbound: []string{inboundTag},
+					}}},
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultRule{RawDefaultRule: O.RawDefaultRule{
+						SourceIPCIDR: []string{tunPrefix4.Masked().String(), tunPrefix6.Masked().String()},
+						Invert:       true,
+					}}},
+				},
+			},
+			RuleAction: O.RuleAction{
+				Action:       C.RuleActionTypeRoute,
+				RouteOptions: O.RouteActionOptions{Outbound: blockOutboundTag},
+			},
+		},
+	}
+}
+
 // splitTunnelRuleSet has the side effect of creating the rule file on disk if absent.
 func splitTunnelRuleSet(basePath string) []O.RuleSet {
 	splitTunnelPath := newSplitTunnel(basePath, slog.Default()).ruleFile

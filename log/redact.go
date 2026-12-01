@@ -379,6 +379,19 @@ func redactProcessRuleItems(s string) string {
 	}
 }
 
+// RedactAddr returns addr, or the placeholder RedactConnectionInfo writes in its
+// place, so addresses logged as attributes follow the same policy as connection
+// messages. It returns "" for the zero Addr.
+func RedactAddr(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	if placeholder := destinationPlaceholder("", addr); placeholder != "" {
+		return placeholder
+	}
+	return addr.Unmap().String()
+}
+
 type connectionInfoHandler struct {
 	slog.Handler
 }
