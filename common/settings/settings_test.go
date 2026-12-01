@@ -836,6 +836,118 @@ func TestConditionalWritesDecideAgainstFile(t *testing.T) {
 	})
 }
 
+func TestResetTelemetryConsentOnce(t *testing.T) {
+	initAt := func(t *testing.T, contents string) string {
+		t.Helper()
+		Reset()
+		t.Cleanup(Reset)
+		dir := t.TempDir()
+		path := filepath.Join(dir, settingsFileName)
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0644))
+		require.NoError(t, InitSettings(dir))
+		return path
+	}
+
+	t.Run("turns telemetry off once", func(t *testing.T) {
+		initAt(t, `{"telemetry_enabled": true}`)
+		require.NoError(t, ResetTelemetryConsentOnce())
+		assert.False(t, GetBool(TelemetryKey))
+		assert.True(t, GetBool(TelemetryConsentSettledKey))
+
+		require.NoError(t, Set(TelemetryKey, true))
+		require.NoError(t, ResetTelemetryConsentOnce())
+		assert.True(t, GetBool(TelemetryKey), "a settled value survives later resets")
+	})
+
+	t.Run("a reset that fails to persist isn't replayed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.False(t, GetBool(TelemetryKey))
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		// The file still says unsettled and on: a later write keeps the reset and persists it.
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.False(t, GetBool(TelemetryKey))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"telemetry_consent_settled":true`)
+
+		// After another failed reset, another process saves the user's choice; this
+		// process's next write must keep it.
+		require.NoError(t, os.WriteFile(path, []byte(`{"telemetry_enabled": true}`), 0644))
+		require.NoError(t, os.Chmod(dir, 0o500))
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+		require.NoError(t, Set(LocaleKey, "fa-IR"))
+		assert.True(t, GetBool(TelemetryKey))
+	})
+
+	t.Run("an owed reset survives reloads and unreadable reads", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		require.NoError(t, Reload())
+		assert.False(t, GetBool(TelemetryKey), "a reload keeps the owed reset")
+
+		// A write that can't read the file decides against the snapshot, whose settled
+		// marker is the unsaved reset's own; it must not end the reset.
+		require.NoError(t, os.Chmod(path, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+		require.Error(t, Set(LocaleKey, "fa-IR"))
+		require.NoError(t, os.Chmod(path, 0o644))
+
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.False(t, GetBool(TelemetryKey))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"telemetry_enabled":false`)
+	})
+
+	t.Run("a reload of a settled file ends an owed reset", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+		require.NoError(t, Reload())
+		require.NoError(t, os.WriteFile(path, []byte(`{"telemetry_enabled": true}`), 0644))
+		require.NoError(t, Set(LogLevelKey, "debug"))
+		assert.True(t, GetBool(TelemetryKey), "the reset ended with the settled reload")
+	})
+
+	t.Run("spares a choice another process saved", func(t *testing.T) {
+		path := initAt(t, `{"telemetry_enabled": false}`)
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+
+		require.NoError(t, ResetTelemetryConsentOnce())
+
+		assert.True(t, GetBool(TelemetryKey))
+	})
+}
+
 func TestUnreadableFileStillAppliesWritesLocally(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses file permissions to force read failures")
