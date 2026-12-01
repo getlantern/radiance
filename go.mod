@@ -50,6 +50,11 @@ replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-la
 // pluriconfig pulls in), so MVS can never select it on its own. Force it.
 replace github.com/sagernet/gvisor => github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1
 
+// lantern-box v0.0.252 builds against this fork, which changes sing's UDP batching
+// (recvmmsg, UoT, canceler, udpnat2) for all of sing-box. Replaces aren't inherited:
+// without it lantern-box silently falls back to unbatched UDP (lantern-box#476).
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
+
 require (
 	github.com/1Password/srp v0.2.0
 	github.com/Microsoft/go-winio v0.6.2
@@ -58,13 +63,13 @@ require (
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
 	github.com/getlantern/common v1.2.1-0.20261125180934-59abaebf5feb
 	github.com/getlantern/domainfront v0.0.0-20261026202828-9727b2f2a34a
-	github.com/getlantern/kindling v0.0.0-20261118170249-97dd2fc5eff5
-	github.com/getlantern/lantern-box v0.0.249
+	github.com/getlantern/kindling v0.0.0-20261201172636-e032f50cc7f5
+	github.com/getlantern/lantern-box v0.0.252
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
-	github.com/getlantern/samizdat v0.0.3-0.20261117205503-f66a0285afd9
+	github.com/getlantern/samizdat v0.0.3-0.20261130141800-94be735a52bf
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
-	github.com/getlantern/soar v0.2.5
+	github.com/getlantern/soar v0.2.6
 	github.com/goccy/go-yaml v1.19.0
 	github.com/gofrs/flock v0.13.1
 	github.com/golang-jwt/jwt/v5 v5.3.0
@@ -74,7 +79,7 @@ require (
 	github.com/knadh/koanf/providers/rawbytes v1.0.0
 	github.com/knadh/koanf/v2 v2.3.0
 	github.com/pion/transport/v5 v5.1.1
-	github.com/sagernet/sing v0.9.6-0.20260922013354-87c33f17688f
+	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/stretchr/testify v1.12.1
 	github.com/tkuchiki/go-timezone v0.2.0
