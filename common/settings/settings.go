@@ -131,9 +131,10 @@ type settings struct {
 	// of it until one persists, so a later write cannot resurrect the state
 	// they replaced. Guarded by mu.
 	pending map[string]pendingWrite
-	// resetOwed marks a telemetry consent reset that hasn't reached the file. Each write
-	// re-decides it against the file, so it neither undoes a choice saved since nor lets the
-	// file's unsettled value come back in this process. Guarded by mu.
+	// resetOwed marks a telemetry consent reset that hasn't reached the file. Each write and
+	// Reload reapplies it over a base without consent settled, so it neither undoes a choice
+	// saved since nor lets the file's unsettled value come back in this process. A choice, a
+	// successful save, or a Reload of a settled file ends it. Guarded by mu.
 	resetOwed bool
 }
 
@@ -639,8 +640,7 @@ func owedResetWrites(base *koanf.Koanf) map[string]pendingWrite {
 
 // ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
 // settles it. It decides against the file's state under the settings write lock, so a choice
-// another process saved first is kept. A reset that fails to persist is re-decided against the
-// file by each later write in this process, until one persists it or finds consent settled.
+// another process saved first is kept. A reset that fails to persist stays owed (resetOwed).
 func ResetTelemetryConsentOnce() error {
 	return mutateWith(func(*koanf.Koanf) (map[string]pendingWrite, error) { return nil, nil }, true)
 }
@@ -751,7 +751,9 @@ func Reload() error {
 		return err
 	}
 	if k.resetOwed {
-		if err := applyWrites(next, owedResetWrites(next)); err != nil {
+		if next.Bool(TelemetryConsentSettledKey.String()) {
+			k.resetOwed = false
+		} else if err := applyWrites(next, owedResetWrites(next)); err != nil {
 			return err
 		}
 	}

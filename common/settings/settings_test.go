@@ -860,8 +860,8 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 	})
 
 	t.Run("a reset that fails to persist isn't replayed", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("directory permissions")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
 		}
 		path := initAt(t, `{"telemetry_enabled": true}`)
 		dir := filepath.Dir(path)
@@ -891,8 +891,8 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 	})
 
 	t.Run("an owed reset survives reloads and unreadable reads", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("file permissions")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs permissions that bind the test process")
 		}
 		path := initAt(t, `{"telemetry_enabled": true}`)
 		dir := filepath.Dir(path)

@@ -1050,6 +1050,11 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 				settings.SplitTunnelPolicyKey, vpn.SplitTunnelPolicyExclude, vpn.SplitTunnelPolicyInclude, v)
 		}
 	}
+	if v, ok := updates[settings.TelemetryKey]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("invalid %s: want a bool, got %T", settings.TelemetryKey, v)
+		}
+	}
 	if v, ok := diff[settings.SendLogsToSigNozKey]; ok {
 		if _, ok := v.(bool); !ok {
 			return fmt.Errorf("invalid %s: want a bool, got %T", settings.SendLogsToSigNozKey, v)
@@ -1076,10 +1081,8 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 		diff = maps.Clone(diff)
 		delete(diff, settings.PeerShareEnabledKey)
 	}
-	// A telemetry choice settles consent even when it matches the saved value, so a pending
-	// one-time reset (ResetTelemetryConsentOnce) can't undo it. It is written with the
-	// choice, so no reset can land between the two, and whatever this process's snapshot
-	// says: after a reset that failed to save, it reads settled while the file doesn't.
+	// A telemetry choice is always written with telemetry_consent_settled, even when it
+	// matches the saved value, so the one-time reset (ResetTelemetryConsentOnce) can't undo it.
 	// Only diff drives the handlers below, so an unchanged value doesn't restart telemetry.
 	writes := diff
 	if _, ok := updates[settings.TelemetryKey]; ok {

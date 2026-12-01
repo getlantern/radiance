@@ -144,8 +144,8 @@ func TestApplyStartupSettingsResetsTelemetryOnce(t *testing.T) {
 }
 
 func TestTelemetryChoiceAfterFailedResetIsKept(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("directory permissions")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs permissions that bind the test process")
 	}
 	dir := t.TempDir()
 	r := proxylessBackend(t, dir, cachedConfig())
@@ -162,4 +162,10 @@ func TestTelemetryChoiceAfterFailedResetIsKept(t *testing.T) {
 	settings.Reset()
 	require.NoError(t, settings.InitSettings(dir))
 	assert.True(t, settings.GetBool(settings.TelemetryKey), "the choice wins over the owed reset")
+}
+
+func TestTelemetryChoiceMustBeBool(t *testing.T) {
+	r := proxylessBackend(t, t.TempDir(), cachedConfig())
+	require.Error(t, r.PatchSettings(settings.Settings{settings.TelemetryKey: "yes"}))
+	assert.False(t, settings.GetBool(settings.TelemetryConsentSettledKey))
 }
