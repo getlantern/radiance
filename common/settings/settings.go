@@ -447,6 +447,12 @@ func Exists(key _key) bool {
 // next snapshot is published even when persisting fails, so the new value is
 // visible in this process.
 func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) error {
+	return mutateWith(produce, true)
+}
+
+// mutateWith is mutate; with journal false, writes that fail to persist are not replayed by
+// later writes, for a conditional write that a replay could apply against a newer file.
+func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error), journal bool) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	unlock := lockSettingsFile(k.filePath)
@@ -471,18 +477,22 @@ func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) er
 	if err := applyWrites(next, updates); err != nil {
 		return err
 	}
+	if len(updates) == 0 && len(k.pending) == 0 && baseErr == nil {
+		k.k.Store(next)
+		return nil
+	}
 	saveErr := baseErr
 	if saveErr == nil {
 		saveErr = save(next)
 	}
-	if saveErr != nil {
+	if saveErr != nil && journal {
 		if k.pending == nil {
 			k.pending = make(map[string]pendingWrite)
 		}
 		for key, w := range updates {
 			k.pending[key] = w
 		}
-	} else {
+	} else if saveErr == nil {
 		k.pending = nil
 	}
 	k.k.Store(next)
@@ -597,9 +607,10 @@ func ReplaceString(key _key, from, to string) error {
 
 // ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
 // settles it. It decides against the file's state under the settings write lock, so a choice
-// another process saved first is kept.
+// another process saved first is kept. A reset that fails to persist isn't replayed by later
+// writes, which could undo a choice saved since; the next start retries it.
 func ResetTelemetryConsentOnce() error {
-	return mutate(func(next *koanf.Koanf) (map[string]pendingWrite, error) {
+	return mutateWith(func(next *koanf.Koanf) (map[string]pendingWrite, error) {
 		if next.Bool(TelemetryConsentSettledKey.String()) {
 			return nil, nil
 		}
@@ -607,7 +618,7 @@ func ResetTelemetryConsentOnce() error {
 			TelemetryKey.String():               {value: false},
 			TelemetryConsentSettledKey.String(): {value: true},
 		}, nil
-	})
+	}, false)
 }
 
 func Clear(keys ..._key) error {

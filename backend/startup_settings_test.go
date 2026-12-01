@@ -115,12 +115,30 @@ func TestTelemetryChoiceSettlesConsent(t *testing.T) {
 
 			// A choice that matches the saved value still settles it.
 			require.NoError(t, r.PatchSettings(settings.Settings{settings.TelemetryKey: consent}))
-			require.NoError(t, settings.ResetTelemetryConsentOnce())
-
 			settings.Reset()
 			require.NoError(t, settings.InitSettings(dir))
-			assert.Equal(t, consent, settings.GetBool(settings.TelemetryKey))
 			assert.True(t, settings.GetBool(settings.TelemetryConsentSettledKey))
+
+			applyStartupSettings(Options{PreserveTelemetryConsent: true, ResetTelemetryConsentOnce: true})
+			assert.Equal(t, consent, settings.GetBool(settings.TelemetryKey))
 		})
 	}
+}
+
+func TestApplyStartupSettingsResetsTelemetryOnce(t *testing.T) {
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.InitSettings(t.TempDir()))
+	require.NoError(t, settings.Set(settings.TelemetryKey, true))
+
+	applyStartupSettings(Options{PreserveTelemetryConsent: true})
+	assert.True(t, settings.GetBool(settings.TelemetryKey), "no reset unless asked")
+
+	opts := Options{PreserveTelemetryConsent: true, ResetTelemetryConsentOnce: true}
+	applyStartupSettings(opts)
+	assert.False(t, settings.GetBool(settings.TelemetryKey))
+
+	require.NoError(t, settings.Set(settings.TelemetryKey, true))
+	applyStartupSettings(opts)
+	assert.True(t, settings.GetBool(settings.TelemetryKey), "only once")
 }

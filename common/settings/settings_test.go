@@ -859,6 +859,24 @@ func TestResetTelemetryConsentOnce(t *testing.T) {
 		assert.True(t, GetBool(TelemetryKey), "a settled value survives later resets")
 	})
 
+	t.Run("a reset that fails to persist isn't replayed", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("directory permissions")
+		}
+		path := initAt(t, `{"telemetry_enabled": true}`)
+		dir := filepath.Dir(path)
+		require.NoError(t, os.Chmod(dir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		require.Error(t, ResetTelemetryConsentOnce())
+		require.NoError(t, os.Chmod(dir, 0o700))
+
+		// Another process saves the user's choice; this process's next write must keep it.
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+		require.NoError(t, Set(LocaleKey, "fa-IR"))
+		assert.True(t, GetBool(TelemetryKey))
+	})
+
 	t.Run("spares a choice another process saved", func(t *testing.T) {
 		path := initAt(t, `{"telemetry_enabled": false}`)
 		require.NoError(t, os.WriteFile(path,
