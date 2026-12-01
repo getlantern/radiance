@@ -48,6 +48,9 @@ const (
 
 	// Application behavior related keys.
 	TelemetryKey _key = "telemetry_enabled" // bool
+	// TelemetryConsentSettledKey records that telemetry_enabled holds the user's choice, or the
+	// value a one-time reset left there (see ResetTelemetryConsentOnce), so the reset won't run.
+	TelemetryConsentSettledKey _key = "telemetry_consent_settled" // bool
 
 	// User account related keys.
 	EmailKey         _key = "email"          // string
@@ -589,6 +592,21 @@ func ReplaceString(key _key, from, to string) error {
 			return nil, nil
 		}
 		return map[string]pendingWrite{key.String(): {value: to}}, nil
+	})
+}
+
+// ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
+// settles it. It decides against the file's state under the settings write lock, so a choice
+// another process saved first is kept.
+func ResetTelemetryConsentOnce() error {
+	return mutate(func(next *koanf.Koanf) (map[string]pendingWrite, error) {
+		if next.Bool(TelemetryConsentSettledKey.String()) {
+			return nil, nil
+		}
+		return map[string]pendingWrite{
+			TelemetryKey.String():               {value: false},
+			TelemetryConsentSettledKey.String(): {value: true},
+		}, nil
 	})
 }
 

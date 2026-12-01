@@ -103,3 +103,24 @@ func TestStartupSettingsGeneratesMissingDesktopDeviceID(t *testing.T) {
 	require.NoError(t, settings.Patch(startupSettings(Options{DeviceID: "ignored-desktop-option"})))
 	assert.Equal(t, deviceID, settings.GetString(settings.DeviceIDKey))
 }
+
+func TestTelemetryChoiceSettlesConsent(t *testing.T) {
+	for _, consent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "disabled", true: "enabled"}[consent], func(t *testing.T) {
+			dir := t.TempDir()
+			r := proxylessBackend(t, dir, cachedConfig())
+			t.Cleanup(r.stopTelemetry)
+			require.NoError(t, settings.Set(settings.TelemetryKey, consent))
+			require.False(t, settings.GetBool(settings.TelemetryConsentSettledKey))
+
+			// A choice that matches the saved value still settles it.
+			require.NoError(t, r.PatchSettings(settings.Settings{settings.TelemetryKey: consent}))
+			require.NoError(t, settings.ResetTelemetryConsentOnce())
+
+			settings.Reset()
+			require.NoError(t, settings.InitSettings(dir))
+			assert.Equal(t, consent, settings.GetBool(settings.TelemetryKey))
+			assert.True(t, settings.GetBool(settings.TelemetryConsentSettledKey))
+		})
+	}
+}

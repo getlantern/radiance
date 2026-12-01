@@ -836,6 +836,40 @@ func TestConditionalWritesDecideAgainstFile(t *testing.T) {
 	})
 }
 
+func TestResetTelemetryConsentOnce(t *testing.T) {
+	initAt := func(t *testing.T, contents string) string {
+		t.Helper()
+		Reset()
+		t.Cleanup(Reset)
+		dir := t.TempDir()
+		path := filepath.Join(dir, settingsFileName)
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0644))
+		require.NoError(t, InitSettings(dir))
+		return path
+	}
+
+	t.Run("turns telemetry off once", func(t *testing.T) {
+		initAt(t, `{"telemetry_enabled": true}`)
+		require.NoError(t, ResetTelemetryConsentOnce())
+		assert.False(t, GetBool(TelemetryKey))
+		assert.True(t, GetBool(TelemetryConsentSettledKey))
+
+		require.NoError(t, Set(TelemetryKey, true))
+		require.NoError(t, ResetTelemetryConsentOnce())
+		assert.True(t, GetBool(TelemetryKey), "a settled value survives later resets")
+	})
+
+	t.Run("spares a choice another process saved", func(t *testing.T) {
+		path := initAt(t, `{"telemetry_enabled": false}`)
+		require.NoError(t, os.WriteFile(path,
+			[]byte(`{"telemetry_enabled": true, "telemetry_consent_settled": true}`), 0644))
+
+		require.NoError(t, ResetTelemetryConsentOnce())
+
+		assert.True(t, GetBool(TelemetryKey))
+	})
+}
+
 func TestUnreadableFileStillAppliesWritesLocally(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses file permissions to force read failures")

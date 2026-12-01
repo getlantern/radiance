@@ -212,8 +212,12 @@ type Options struct {
 	TelemetryConsent bool
 	// PreserveTelemetryConsent leaves the stored telemetry preference unchanged at startup.
 	PreserveTelemetryConsent bool
-	PlatformInterface        vpn.PlatformInterface
-	UserMessageCapabilities  wire.ClientCapabilities
+	// ResetTelemetryConsentOnce turns telemetry off at startup, once per settings file, unless
+	// the user has already chosen through PatchSettings. It applies after TelemetryConsent, so
+	// combine it with PreserveTelemetryConsent.
+	ResetTelemetryConsentOnce bool
+	PlatformInterface         vpn.PlatformInterface
+	UserMessageCapabilities   wire.ClientCapabilities
 	// EnvOverrides are applied via os.Setenv before common.Init so sandboxed
 	// system extensions (macOS/iOS), which don't inherit shell env, still see
 	// RADIANCE_* vars from the host process. Entries are set verbatim — no
@@ -243,6 +247,11 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	dataDir := settings.GetString(settings.DataPathKey)
 	if err := settings.Patch(startupSettings(opts)); err != nil {
 		slog.Warn("Persisting startup settings", "error", err)
+	}
+	if opts.ResetTelemetryConsentOnce {
+		if err := settings.ResetTelemetryConsentOnce(); err != nil {
+			slog.Warn("Persisting the telemetry consent reset", "error", err)
+		}
 	}
 	platformDeviceID := settings.GetString(settings.DeviceIDKey)
 
@@ -1062,6 +1071,16 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 		peerOn = on
 		diff = maps.Clone(diff)
 		delete(diff, settings.PeerShareEnabledKey)
+	}
+	// A telemetry choice settles consent even when it matches the saved value, so a pending
+	// one-time reset (ResetTelemetryConsentOnce) can't undo it. It is written with the
+	// choice, so no reset can land between the two.
+	if _, ok := updates[settings.TelemetryKey]; ok && !settings.GetBool(settings.TelemetryConsentSettledKey) {
+		diff = maps.Clone(diff)
+		diff[settings.TelemetryConsentSettledKey] = true
+		if _, changed := diff[settings.TelemetryKey]; !changed {
+			diff[settings.TelemetryKey] = updates[settings.TelemetryKey]
+		}
 	}
 	// The rest of the patch is persisted before the toggle applies, so a
 	// peer it starts registers with this patch's peer settings, such as
