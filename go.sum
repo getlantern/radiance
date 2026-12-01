@@ -299,8 +299,8 @@ github.com/getlantern/sing-box-minimal v1.14.2-lantern.3 h1:CrMSBbhyQxUAk9+8TWIJ
 github.com/getlantern/sing-box-minimal v1.14.2-lantern.3/go.mod h1:O4q0spxb+xwV/p9HYR+Es1cMjK3bBvYl6k08V9rSpwU=
 github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3 h1:1tD2K5v6rowxNa5nZWzjsG9f8XCWHdPM+rIWouOGMS8=
 github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3/go.mod h1:lo7TWEMDcN5/h5B8S0ew+r78ZODn6SwVaFhvB6H+PTI=
-github.com/getlantern/soar v0.2.5 h1:3p7+Z5r98K+Y6h8e1a6MzuBhEPx5Nekj4XUZg8TTRYE=
-github.com/getlantern/soar v0.2.5/go.mod h1:6T2+Kbx0GVqYIHqfEaUqlYI5ZRRVZYYhuoMWcxHC+xA=
+github.com/getlantern/soar v0.2.6 h1:+6yHefUB72VcdbOpKRbP9l8qVV+Wn5tH4ceiG2PYHjU=
+github.com/getlantern/soar v0.2.6/go.mod h1:6T2+Kbx0GVqYIHqfEaUqlYI5ZRRVZYYhuoMWcxHC+xA=
 github.com/getlantern/twiddle v0.0.0-20260914204124-f698a0d67d2f h1:8WL/o8hKl27jpHunB4nO5dJZKSTfyMwvS7J72ix6vqQ=
 github.com/getlantern/twiddle v0.0.0-20260914204124-f698a0d67d2f/go.mod h1:aU9c2/kcZhCxXCOZMN/Vulc+baDNHecqlvgLXOIeyOY=
 github.com/getlantern/water v0.7.1-alpha.0.20260309190745-bd547c14b4aa h1:goZee1cURbWPiqX1xyjfwLB/zByQ50hEwonnnyLmcJQ=
