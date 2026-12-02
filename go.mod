@@ -55,6 +55,13 @@ replace github.com/sagernet/gvisor => github.com/sagernet/gvisor v0.0.0-20260727
 // without it lantern-box silently falls back to unbatched UDP (lantern-box#476).
 replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
 
+// Fork of upstream ddaa4ca (v0.9.6) with two upstream Windows fixes,
+// 4faef97726ed (weak host send makes Windows ignore interface binding) and
+// c6ca69ef841f (the TUN's default route with RAS connections), and a relisten
+// when Android destroys the system stack's TCP forwarder listener. Rebase it
+// when the required sing-tun moves past ddaa4ca.
+replace github.com/sagernet/sing-tun => github.com/getlantern/sing-tun v0.9.6-lantern
+
 require (
 	github.com/1Password/srp v0.2.0
 	github.com/Microsoft/go-winio v0.6.2
