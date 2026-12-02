@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/peer"
 	"github.com/getlantern/radiance/servers"
@@ -35,6 +37,19 @@ import (
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 )
+
+func TestIssueTunnelProxyFollowsReconnect(t *testing.T) {
+	for _, endpoint := range []string{"127.0.0.1:30001", "127.0.0.1:30002"} {
+		t.Cleanup(localproxy.Publish(localproxy.Endpoints{Tunnel: netip.MustParseAddrPort(endpoint)}))
+		proxy, err := issueTunnelProxy(nil)
+		require.NoError(t, err)
+		require.Equal(t, "socks5://"+endpoint, proxy.String())
+	}
+
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{}))
+	_, err := issueTunnelProxy(nil)
+	require.Error(t, err)
+}
 
 // newCachedConfigBackend returns a backend loading its config and servers
 // from dataDir, as at startup.

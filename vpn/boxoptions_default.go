@@ -16,6 +16,7 @@ import (
 
 	"github.com/getlantern/radiance/bypass"
 	"github.com/getlantern/radiance/common"
+	"github.com/getlantern/radiance/internal/localproxy"
 )
 
 const (
@@ -26,8 +27,6 @@ const (
 	minAndroidSystemStackKernel = "5.10"
 
 	inboundTag = "tun-in"
-
-	tunnelProxyInboundTag = "tunnel-in"
 
 	systemDNSTag = "dns_system"
 
@@ -52,12 +51,10 @@ var (
 // (setHasGlobalIPv6), so they must not run in parallel.
 var hasGlobalIPv6 = common.HasGlobalIPv6
 
-// baseInbounds returns the tunnel-build inbounds: the TUN device (per-platform
-// stack/routing applied here) plus the loopback bypass proxy that carries
-// kindling's bootstrap traffic outside the tunnel.
+// baseInbounds configures the TUN and any fixed loopback proxy listeners.
+// Android binds its per-instance proxies after the box starts so a busy port
+// can be retried without restarting the TUN.
 func baseInbounds() []O.Inbound {
-	loopbackAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
-
 	// ULA-only interfaces don't indicate real public v6, so gate the TUN v6 address
 	// on genuine global v6 connectivity.
 	tunAddress := []netip.Prefix{tunPrefix4}
@@ -92,33 +89,14 @@ func baseInbounds() []O.Inbound {
 		tunOpts.AutoRedirect = true
 	}
 
-	return []O.Inbound{
-		{
-			Type:    "tun",
-			Tag:     inboundTag,
-			Options: tunOpts,
-		},
-		{
-			Type: C.TypeMixed,
-			Tag:  bypass.BypassInboundTag,
-			Options: &O.HTTPMixedInboundOptions{
-				ListenOptions: O.ListenOptions{
-					Listen:     &loopbackAddr,
-					ListenPort: bypass.ProxyPort,
-				},
-			},
-		},
-		{
-			Type: C.TypeMixed,
-			Tag:  tunnelProxyInboundTag,
-			Options: &O.HTTPMixedInboundOptions{
-				ListenOptions: O.ListenOptions{
-					Listen:     &loopbackAddr,
-					ListenPort: netip.MustParseAddrPort(common.TunnelProxyAddr).Port(),
-				},
-			},
-		},
+	inbounds := []O.Inbound{{Type: C.TypeTun, Tag: inboundTag, Options: tunOpts}}
+	if localproxy.InstanceScoped {
+		return inbounds
 	}
+	return append(inbounds,
+		localProxyInbound(bypass.BypassInboundTag, bypass.ProxyPort),
+		localProxyInbound(tunnelProxyInboundTag, netip.MustParseAddrPort(common.TunnelProxyAddr).Port()),
+	)
 }
 
 // bypassRoutingRules routes kindling's bypass-proxy traffic directly, keeping it

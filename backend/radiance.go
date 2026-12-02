@@ -37,6 +37,7 @@ import (
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/issue"
 	"github.com/getlantern/radiance/kindling"
 	"github.com/getlantern/radiance/log"
@@ -976,16 +977,27 @@ func (r *LocalBackend) ReportIssue(
 	return nil
 }
 
+// newIssueReporter configures tunnel-first delivery with a kindling fallback.
 func newIssueReporter() *issue.IssueReporter {
 	tunnel := &http.Client{
 		// Leaves time for the kindling fallback when the tunnel is up but stalls.
 		Timeout: 2 * time.Minute,
 		Transport: traces.NewRoundTripper(&http.Transport{
-			Proxy:           http.ProxyURL(&url.URL{Scheme: "socks5", Host: common.TunnelProxyAddr}),
+			Proxy:           issueTunnelProxy,
 			IdleConnTimeout: 30 * time.Second,
 		}),
 	}
 	return issue.NewIssueReporter(tunnel, kindling.HTTPClient(), slog.Default().With("service", "issue_reporter"))
+}
+
+// issueTunnelProxy resolves the tunnel endpoint for each request. A missing endpoint
+// must return an error because http.Transport treats a nil proxy URL as a direct route.
+func issueTunnelProxy(*http.Request) (*url.URL, error) {
+	addr := localproxy.Current().Tunnel
+	if !addr.IsValid() {
+		return nil, errors.New("tunnel proxy is not running")
+	}
+	return &url.URL{Scheme: "socks5", Host: addr.String()}, nil
 }
 
 // baseIssueAttachments returns a list of file paths to include as attachments in every issue report
