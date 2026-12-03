@@ -169,10 +169,10 @@ func TestGoMemLimitClampNeverInert(t *testing.T) {
 	cfg.PredictHorizon = time.Nanosecond
 	c := NewDecisionEngine(cfg)
 	assert.LessOrEqual(t, c.effectiveSoftEnter(testCap), c.cfg.HardEnter, "soft-enter capped at hard-enter")
-	// The monitor still reacts: a saturated footprint enters Soft then Hard.
-	acts := drive(c, 2*time.Second, 0.99, 0.99)
-	assert.Equal(t, LevelSoft, acts[0].Level, "saturated footprint enters Soft")
-	assert.Equal(t, LevelHard, acts[1].Level, "and escalates to Hard")
+	// The monitor still reacts: a saturated footprint reclaims.
+	acts := drive(c, 2*time.Second, 0.99)
+	assert.Equal(t, LevelHard, acts[0].Level, "saturated footprint enters Hard")
+	assert.True(t, acts[0].CloseAllConnections, "and reclaims")
 }
 
 func TestProductionDefaultsTolerateRestingFootprint(t *testing.T) {
@@ -209,7 +209,7 @@ func TestSettlePausesEviction(t *testing.T) {
 	// settle window the freed memory is not yet visible, so a flat reading must
 	// neither evict again nor escalate to Hard; once settle expires the same
 	// reading escalates.
-	acts := drive(c, time.Second, 0.93, 0.93, 0.93)
+	acts := drive(c, time.Second, 0.919, 0.92, 0.92)
 	assert.Equal(t, LevelSoft, acts[0].Level, "first crossing enters Soft")
 	assert.True(t, acts[0].EvictOldestBatch, "Soft entry evicts")
 	assert.Equal(t, LevelSoft, acts[1].Level, "flat footprint in settle does not escalate")
@@ -245,4 +245,50 @@ func TestSnapshotIncludesLevelHistory(t *testing.T) {
 		{Timestamp: time.Unix(0, 0).UTC(), From: LevelNormal, To: LevelSoft, Reason: reasonSoftEnter},
 		{Timestamp: time.Unix(2, 0).UTC(), From: LevelSoft, To: LevelHard, Reason: reasonHardEnter},
 	}, last.Snapshot.Levels)
+}
+
+func TestNormalJumpsToHardAtHardEnter(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	acts := drive(c, time.Second, 0.50, 0.95)
+	jump := acts[1]
+	assert.Equal(t, LevelHard, jump.Level, "a reading at/above hardEnter skips Soft")
+	assert.Equal(t, reasonHardEnter, jump.Reason)
+	assert.True(t, jump.CloseAllConnections, "entering Hard from Normal reclaims")
+	assert.True(t, jump.WriteDump, "entering Hard from Normal dumps")
+	assert.False(t, jump.EvictOldestBatch)
+}
+
+func TestOffScheduleSpikeDoesNotPredictHard(t *testing.T) {
+	const capB = 50_000_000
+	for _, stepBytes := range []uint64{205_000, 1_000_000} {
+		c := NewDecisionEngine(Config{})
+		t0 := time.Unix(0, 0).UTC()
+		base := uint64(0.885 * capB)
+		at := func(d time.Duration, fp uint64) Sample { return Sample{Footprint: fp, Cap: capB, Timestamp: t0.Add(d)} }
+
+		c.Decide(at(0, base))
+		c.Decide(at(500*time.Millisecond, base))
+		require.Equal(t, LevelSoft, c.Level())
+
+		// Wake ticks 25ms apart see a step that reverts two samples later.
+		start := 500 * time.Millisecond
+		for i, fp := range []uint64{base, base + stepBytes, base + stepBytes, base, base} {
+			d := c.decide(at(start+time.Duration(i+1)*25*time.Millisecond, fp), false)
+			assert.NotEqual(t, LevelHard, d.Level, "a %d-byte spike between scheduled ticks must not escalate", stepBytes)
+		}
+	}
+}
+
+func TestOffScheduleNoiseKeepsSettle(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.919))
+	c.Decide(sampleAt(t0, time.Second, 0.92))
+	require.Equal(t, LevelSoft, c.Level(), "flat footprint in settle holds Soft")
+
+	d := c.decide(sampleAt(t0, time.Second+25*time.Millisecond, 0.9201), false)
+	assert.Equal(t, LevelSoft, d.Level, "an off-schedule reading within noise of the last scheduled one does not end settle")
+
+	d = c.decide(sampleAt(t0, time.Second+50*time.Millisecond, 0.95), false)
+	assert.Equal(t, LevelHard, d.Level, "a real climb off schedule still escalates during settle")
 }

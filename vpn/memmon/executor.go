@@ -62,7 +62,7 @@ func (e *executor) Apply(decision Decision, now time.Time) {
 		e.lastLevel = decision.Level
 	}
 	if e.gate != nil {
-		e.gate.Observe(decision.Level, decision.PressureRatio, now)
+		e.gate.Observe(decision.PressureRatio, now)
 	}
 }
 

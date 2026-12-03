@@ -14,6 +14,11 @@ const (
 
 	predictMinTicks = 2 // consecutive rising ticks before prediction may fire
 
+	// offScheduleRiseMargin is how far an off-schedule reading must sit from the
+	// last scheduled one to count as rising or falling, so footprint noise cannot
+	// end the post-eviction settle early.
+	offScheduleRiseMargin = 0.005
+
 	ringLen = 8
 )
 
@@ -79,13 +84,28 @@ func (c *DecisionEngine) Level() PressureLevel { return c.level }
 
 // Decide consumes one Sample and returns the Decision for this tick.
 func (c *DecisionEngine) Decide(s Sample) Decision {
+	return c.decide(s, true)
+}
+
+// decide is Decide for a sample taken on the tick schedule (scheduled) or off it.
+// The slope estimate is tuned for the scheduled cadence, so an off-schedule
+// sample, taken milliseconds after the last, would read a brief spike as a steep
+// climb and fire a predicted Hard. It leaves the slope alone and judges rising
+// or falling against the last scheduled reading instead.
+func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 	p := s.PressureRatio()
-	c.updateSlope(p, s.Timestamp)
+	var rising, falling bool
+	if scheduled {
+		c.updateSlope(p, s.Timestamp)
+		rising = c.slope > slopeRiseEps
+		falling = c.slope < -slopeRiseEps
+	} else {
+		rising = p > c.prevP+offScheduleRiseMargin
+		falling = p < c.prevP-offScheduleRiseMargin
+	}
 	c.pushRing(s)
 
 	inSettle := s.Timestamp.Before(c.settleUntil)
-	rising := c.slope > slopeRiseEps
-	falling := c.slope < -slopeRiseEps
 
 	softEnter := c.effectiveSoftEnter(s.Cap)
 	predicted := c.predictsCliff(p)
@@ -169,7 +189,13 @@ func (c *DecisionEngine) predictsCliff(p float64) bool {
 func (c *DecisionEngine) nextLevel(p, softEnter float64, predicted, inSettle, rising bool) PressureLevel {
 	switch c.level {
 	case LevelNormal:
-		if p >= softEnter {
+		// A burst can climb past HardEnter between ticks, and iOS kills the
+		// extension soon after, so skip the Soft tick and its partial eviction.
+		switch {
+		case p >= c.cfg.HardEnter:
+			c.downDwell = 0
+			return LevelHard
+		case p >= softEnter:
 			c.downDwell = 0
 			return LevelSoft
 		}
