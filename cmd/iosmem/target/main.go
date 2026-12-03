@@ -19,11 +19,11 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/getlantern/radiance/backend"
 	"github.com/getlantern/radiance/common/env"
+	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/ipc"
 	"github.com/getlantern/radiance/vpn"
 )
@@ -89,6 +89,11 @@ func run() error {
 		return err
 	}
 	defer lb.Close()
+	// Lantern's onboarding selects smart routing; without it the backend
+	// leaves the template's smart-routing rule sets out of the tunnel.
+	if err := lb.PatchSettings(settings.Settings{settings.SmartRoutingKey: true}); err != nil {
+		return err
+	}
 	// As lantern's startIPCServer: the IPC server first, then Start detached.
 	srv := ipc.NewServer(lb, false)
 	if err := srv.Start(); err != nil {
@@ -158,25 +163,4 @@ func writeHeap(path string) error {
 	}
 	defer f.Close()
 	return pprof.Lookup("heap").WriteTo(f, 0)
-}
-
-// receiveTUN reads the utun descriptor cmd/iosmem passes on connect.
-func receiveTUN(c *net.UnixConn) (int, error) {
-	buf := make([]byte, 64)
-	oob := make([]byte, syscall.CmsgSpace(4))
-	_, oobn, _, _, err := c.ReadMsgUnix(buf, oob)
-	if err != nil {
-		return -1, err
-	}
-	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
-	if err != nil {
-		return -1, err
-	}
-	for _, m := range msgs {
-		fds, err := syscall.ParseUnixRights(&m)
-		if err == nil && len(fds) == 1 {
-			return fds[0], nil
-		}
-	}
-	return -1, errors.New("no descriptor in the first message")
 }

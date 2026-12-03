@@ -16,7 +16,8 @@ Each run follows the pattern of a jetsam kill seen in the field:
 1. connect and settle;
 2. warm up with bulk downloads;
 3. idle;
-4. a burst of 52 connections to one domain within 130 ms;
+4. a burst of 52 connections to one domain within 130 ms, each held open for
+   5 s;
 5. drain.
 
 ## Setup (macOS, once)
@@ -28,14 +29,18 @@ back. Install the helper and allow it to run with `sudo` without a password:
 
 ```sh
 go build -o /tmp/iosmem-tund ./cmd/iosmem/tund
-sudo install -o root -g wheel -m 0755 /tmp/iosmem-tund /usr/local/libexec/iosmem-tund
-echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/iosmem-tund \"\"" | sudo tee /etc/sudoers.d/iosmem-tund
+sudo install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
+sudo install -o root -g wheel -m 0755 /tmp/iosmem-tund /Library/PrivilegedHelperTools/iosmem-tund
+echo "$USER ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/iosmem-tund \"\"" | sudo tee /etc/sudoers.d/iosmem-tund
 sudo visudo -cf /etc/sudoers.d/iosmem-tund
 ```
 
 The rule lets any process running as you get a utun without a password, and
 with it write IP packets into the host's network stack and read traffic sent
 to 198.18.0.0/15. Install it only on a machine where that is acceptable.
+Every directory above the helper must be owned by root and not writable by
+you, or replacing the helper would let you run anything as root. That rules
+out `/usr/local` on an Intel Mac with Homebrew.
 
 The helper refuses to run if IP forwarding is on or if anything already uses
 10.10.1.1 or 10.10.1.2. A connected Lantern VPN uses them, so disconnect it
@@ -58,8 +63,8 @@ git worktree add ../radiance-main main
 B regresses when the whole 95% bootstrap interval of B−A is above the
 threshold for any of these metrics. With five runs a side the interval is
 narrower than its nominal 95%. The threshold absorbs that: across 400
-resampled A/A comparisons of 15 identical runs on an Apple silicon Mac, about
-2% or fewer were flagged. A shared CI runner may be noisier.
+resampled A/A comparisons of five runs a side, drawn from 12 identical runs on
+an Apple silicon Mac, 1% were flagged. A shared CI runner may be noisier.
 
 | metric | threshold flag | default |
 |---|---|---|
@@ -67,15 +72,16 @@ resampled A/A comparisons of 15 identical runs on an Apple silicon Mac, about
 | burst peak | `-threshold-mib` | 1 MiB |
 | burst rise | `-threshold-mib` | 1 MiB |
 | run peak | `-threshold-mib` | 1 MiB |
-| failed burst connections | `-threshold-conns` | 5 |
+| burst connections failed before their payload | `-threshold-conns` | 5 |
+| burst connections closed during their 5 s hold | `-threshold-conns` | 5 |
 
 B also regresses when B's runs cross the 50 MiB limit significantly more often
 than A's (one-sided Fisher exact test, p < 0.05). With five runs a side, that
 means B has at least four more runs over than A.
 
-Failed connections count because memmon defends the limit by refusing them.
-A build that uses more memory can therefore show a *lower* burst peak and
-serve fewer of the burst's connections.
+Connections count because memmon defends the limit by refusing new ones and
+closing open ones. A build that uses more memory can therefore show a *lower*
+burst peak and serve fewer of the burst's connections.
 
 To measure one build, use `iosmem run -target FILE`.
 
@@ -89,6 +95,9 @@ against the changed module with `go build -modfile`. Then pass that binary as
   the comparison between builds, not the absolute numbers.
 - The servers are samizdat only. A device's config also has other protocols
   and dozens of retained servers.
+- Smart routing is on, as lantern's onboarding selects it. Ad blocking is
+  off. Smart routing downloads its rule set from GitHub on each run, so the
+  Mac needs internet access.
 - Telemetry export is off.
 - Config fetches are disabled; the config is `config_template.json` with
   generated outbounds.

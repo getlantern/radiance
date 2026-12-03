@@ -36,7 +36,7 @@ func runFlags(fs *flag.FlagSet) (*runConfig, *string) {
 	rc := &runConfig{scenario: defaultScenario}
 	self, _ := os.Executable()
 	fs.StringVar(&rc.serversBin, "servers-bin", self, "iosmem binary whose servers subcommand runs the samizdat servers")
-	fs.StringVar(&rc.tund, "tund", "/usr/local/libexec/iosmem-tund", "installed iosmem-tund")
+	fs.StringVar(&rc.tund, "tund", "/Library/PrivilegedHelperTools/iosmem-tund", "installed iosmem-tund")
 	fs.IntVar(&rc.servers, "servers", 6, "samizdat servers in the config")
 	fs.Uint64Var(&rc.limitMiB, "limit-mib", 50, "jetsam limit, in MiB of phys_footprint")
 	fs.StringVar(&rc.logLevel, "log-level", "info", "radiance log level")
@@ -75,6 +75,10 @@ func cmdRun(args []string) error {
 // rc.outDir.
 func measure(rc runConfig) (res runResult, err error) {
 	if err := os.MkdirAll(rc.outDir, 0o755); err != nil {
+		return res, err
+	}
+	// simctl spawn doesn't resolve a relative path against our working directory.
+	if rc.target, err = filepath.Abs(rc.target); err != nil {
 		return res, err
 	}
 	// Short, because the IPC socket inside it must fit in sun_path.
@@ -197,6 +201,9 @@ func measure(rc runConfig) (res runResult, err error) {
 	case <-exited:
 	case <-time.After(30 * time.Second):
 		return res, errors.New("target did not exit within 30s of quit")
+	}
+	if spawnErr != nil {
+		return res, fmt.Errorf("target exited after quit: %w", spawnErr)
 	}
 
 	f, err := os.Open(samplesPath)

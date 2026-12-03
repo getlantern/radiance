@@ -70,8 +70,8 @@ func buildTarget(src, out, tags string) error {
 	cmd.Dir = src
 	cmd.Env = append(os.Environ(),
 		"CGO_ENABLED=1", "GOOS=ios", "GOARCH=arm64",
-		"CC="+clang+" -isysroot "+sdk+" -target "+simTarget,
-		"CXX="+clangxx+" -isysroot "+sdk+" -target "+simTarget,
+		"CC="+goQuote(clang)+" -isysroot "+goQuote(sdk)+" -target "+simTarget,
+		"CXX="+goQuote(clangxx)+" -isysroot "+goQuote(sdk)+" -target "+simTarget,
 		"CGO_CFLAGS=-target "+simTarget,
 		"CGO_CXXFLAGS=-target "+simTarget,
 		"CGO_LDFLAGS=-target "+simTarget,
@@ -81,6 +81,16 @@ func buildTarget(src, out, tags string) error {
 		return fmt.Errorf("building target in %s: %w", src, err)
 	}
 	return nil
+}
+
+// goQuote quotes s as one argument of a variable Go splits into arguments,
+// such as CC. Go strips the quotes and has no escapes, so s must not contain
+// both quote characters.
+func goQuote(s string) string {
+	if strings.ContainsRune(s, '\'') {
+		return `"` + s + `"`
+	}
+	return "'" + s + "'"
 }
 
 func xcrun(args ...string) (string, error) {

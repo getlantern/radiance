@@ -37,11 +37,13 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || inputs.head }}
           path: head
+          persist-credentials: false
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha || inputs.base }}
           path: base
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -57,7 +59,8 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
           go build -o "$RUNNER_TEMP/iosmem-tund" ./cmd/iosmem/tund
-          sudo install -o root -g wheel -m 0755 "$RUNNER_TEMP/iosmem-tund" /usr/local/libexec/iosmem-tund
+          sudo install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
+          sudo install -o root -g wheel -m 0755 "$RUNNER_TEMP/iosmem-tund" /Library/PrivilegedHelperTools/iosmem-tund
 
       - name: Build simulator targets
         run: |

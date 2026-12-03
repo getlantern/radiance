@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -78,6 +77,7 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 	if err != nil {
 		return st, err
 	}
+	sinkAddr := net.JoinHostPort(ip, "443")
 	if err := phase("warmup"); err != nil {
 		return st, err
 	}
@@ -88,7 +88,7 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 		go func() {
 			defer wg.Done()
 			for wctx.Err() == nil {
-				if err := fetch(wctx, ip, s.warmBytes, 0); err != nil {
+				if err := fetch(wctx, sinkAddr, s.warmBytes, 0); err != nil {
 					if wctx.Err() == nil {
 						atomic.AddInt64(&st.WarmFailed, 1)
 						fail(err)
@@ -118,8 +118,14 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := fetch(ctx, ip, s.burstBytes, s.burstHold); err != nil {
+			err := fetch(ctx, sinkAddr, s.burstBytes, s.burstHold)
+			switch {
+			case errors.Is(err, errDropped):
+				atomic.AddInt64(&st.BurstDropped, 1)
+			case err != nil:
 				atomic.AddInt64(&st.BurstFailed, 1)
+			}
+			if err != nil {
 				fail(err)
 				return
 			}
@@ -178,24 +184,4 @@ func resolveSink(ctx context.Context) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s resolved to %v, not a fake IP", sinkDomain, addrs)
-}
-
-// fetch asks the sink for n bytes over a new connection through the tunnel,
-// reads them, and keeps the connection open for hold.
-func fetch(ctx context.Context, ip string, n int, hold time.Duration) error {
-	d := net.Dialer{Timeout: 10 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(30*time.Second + hold))
-	if _, err := fmt.Fprintf(conn, "%d\n", n); err != nil {
-		return err
-	}
-	if _, err := io.CopyN(io.Discard, conn, int64(n)); err != nil {
-		return err
-	}
-	waitCtx(ctx, hold)
-	return nil
 }

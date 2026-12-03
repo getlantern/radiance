@@ -22,15 +22,16 @@ type metric struct {
 
 func mib(b uint64) float64 { return float64(b) / (1 << 20) }
 
-// gatedMetrics include failed burst connections because memmon defends the
-// limit by refusing connections: a build that uses more memory can show a
-// lower burst peak and serve fewer connections.
+// gatedMetrics include failed and dropped burst connections because memmon
+// defends the limit by refusing and closing connections: a build that uses
+// more memory can show a lower burst peak and serve fewer connections.
 var gatedMetrics = []metric{
 	{name: "burst peak", unit: "MiB", get: func(r runResult) float64 { return mib(r.BurstPeak) }},
 	{name: "burst rise", unit: "MiB", get: func(r runResult) float64 { return float64(r.BurstRise) / (1 << 20) }},
 	{name: "idle footprint", unit: "MiB", get: func(r runResult) float64 { return mib(r.IdleMedian) }},
 	{name: "run peak", unit: "MiB", get: func(r runResult) float64 { return mib(r.Peak) }},
 	{name: "burst failed", unit: "conns", get: func(r runResult) float64 { return float64(r.Load.BurstFailed) }, conns: true},
+	{name: "burst dropped", unit: "conns", get: func(r runResult) float64 { return float64(r.Load.BurstDropped) }, conns: true},
 }
 
 // compareResults reports each gated metric's B-A difference with its 95%

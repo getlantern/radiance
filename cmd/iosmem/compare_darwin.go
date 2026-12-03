@@ -17,11 +17,14 @@ func cmdCompare(args []string) error {
 	bServers := fs.String("b-servers-bin", "", "iosmem binary running B's servers (default -servers-bin)")
 	runs := fs.Int("runs", 5, "runs of each build; they alternate A, B, A, B, ...")
 	threshold := fs.Float64("threshold-mib", 1, "regression when the whole 95% interval of B-A is above this many MiB")
-	thresholdConns := fs.Float64("threshold-conns", 5, "regression when the whole 95% interval of B-A failed burst connections is above this")
+	thresholdConns := fs.Float64("threshold-conns", 5, "regression when the whole 95% interval of B-A failed, or of B-A dropped, burst connections is above this")
 	out := fs.String("out", "iosmem-out", "results directory")
 	fs.Parse(args)
 	if *a == "" || *b == "" {
 		return errors.New("-a and -b are required")
+	}
+	if *runs < 2 {
+		return errors.New("-runs must be at least 2 to estimate an interval")
 	}
 	dev, err := bootDevice(*device)
 	if err != nil {

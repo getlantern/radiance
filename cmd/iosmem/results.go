@@ -24,16 +24,20 @@ type runResult struct {
 
 func (r runResult) line() string {
 	mb := func(b uint64) string { return strconv.FormatFloat(float64(b)/(1<<20), 'f', 2, 64) }
-	return fmt.Sprintf("idle %s MiB, burst peak %s MiB (+%s), run peak %s MiB of %s, over limit: %v, burst conns ok %d/%d",
+	return fmt.Sprintf("idle %s MiB, burst peak %s MiB (+%s), run peak %s MiB of %s, over limit: %v, burst conns ok %d, failed %d, dropped %d",
 		mb(r.IdleMedian), mb(r.BurstPeak), mb(uint64(max(r.BurstRise, 0))), mb(r.Peak), mb(r.Limit), r.OverLimit,
-		r.Load.BurstOK, r.Load.BurstOK+r.Load.BurstFailed)
+		r.Load.BurstOK, r.Load.BurstFailed, r.Load.BurstDropped)
 }
 
 type loadStats struct {
-	WarmOK      int64 `json:"warm_ok"`
-	WarmFailed  int64 `json:"warm_failed"`
-	BurstOK     int64 `json:"burst_ok"`
+	WarmOK     int64 `json:"warm_ok"`
+	WarmFailed int64 `json:"warm_failed"`
+	BurstOK    int64 `json:"burst_ok"`
+	// BurstFailed counts burst connections that failed before their payload
+	// arrived.
 	BurstFailed int64 `json:"burst_failed"`
+	// BurstDropped counts burst connections closed during the hold.
+	BurstDropped int64 `json:"burst_dropped"`
 	// FirstError is the first load error seen, for diagnosis.
 	FirstError string `json:"first_error,omitempty"`
 }

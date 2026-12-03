@@ -69,3 +69,15 @@ func TestCompareResultsFlagsRefusedBurst(t *testing.T) {
 	assert.True(t, rep.regressed, "a lower burst peak bought by refusing connections is a regression:\n%s", rep.text)
 	assert.Contains(t, rep.text, "burst failed")
 }
+
+func TestCompareResultsFlagsDroppedBurst(t *testing.T) {
+	a := []runResult{runAt(42.0, 50.1, true), runAt(42.1, 50.4, true), runAt(42.0, 50.0, true)}
+	b := []runResult{runAt(42.0, 50.0, true), runAt(42.1, 50.2, true), runAt(42.0, 50.1, true)}
+	for i := range a {
+		a[i].Load.BurstDropped = 2
+		b[i].Load.BurstDropped = 28
+	}
+	rep := compareResults(a, b, 1, 5)
+	assert.True(t, rep.regressed, "closing served connections is a regression:\n%s", rep.text)
+	assert.Contains(t, rep.text, "burst dropped")
+}
