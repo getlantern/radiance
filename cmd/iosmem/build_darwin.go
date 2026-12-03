@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -24,6 +25,9 @@ func cmdBuild(args []string) error {
 	fs.Parse(args)
 	if *out == "" {
 		return fmt.Errorf("-o is required")
+	}
+	if runtime.GOARCH != "arm64" {
+		return fmt.Errorf("building for the arm64 iOS simulator needs an Apple silicon Mac and an arm64 iosmem (this iosmem is %s)", runtime.GOARCH)
 	}
 	return buildTarget(*src, *out, *tags)
 }

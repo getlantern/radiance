@@ -22,7 +22,7 @@ Each run follows the pattern of a jetsam kill seen in the field:
 
 ## Setup (macOS, once)
 
-You need Xcode with an iOS simulator runtime and Go.
+You need an Apple silicon Mac with Xcode, an iOS simulator runtime and Go.
 
 Creating a utun needs root, so a small helper does it and hands the descriptor
 back. Install the helper and allow it to run with `sudo` without a password:
