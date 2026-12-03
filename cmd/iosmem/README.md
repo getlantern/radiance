@@ -101,3 +101,10 @@ against the changed module with `go build -modfile`. Then pass that binary as
 - Telemetry export is off.
 - Config fetches are disabled; the config is `config_template.json` with
   generated outbounds.
+
+## TODO
+
+- Support the other protocols a device's config carries. Each needs its own
+  local server, credentials and outbound options in `iosmem servers`, routed
+  to the sink as samizdat's are. They are deferred to follow-up PRs to keep
+  the first version to one protocol.
