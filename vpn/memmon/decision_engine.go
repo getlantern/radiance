@@ -14,10 +14,10 @@ const (
 
 	predictMinTicks = 2 // consecutive rising ticks before prediction may fire
 
-	// offScheduleRiseMargin is how far an off-schedule reading must sit from
-	// offScheduleBase to count as rising or falling, so footprint noise cannot end
-	// the post-eviction settle early.
-	offScheduleRiseMargin = 0.005
+	// noiseMargin is how far a reading compared directly with another, rather
+	// than through the slope, must move to count as rising or falling, so
+	// footprint noise cannot read as a rise or a fall.
+	noiseMargin = 0.005
 
 	ringLen = 8
 )
@@ -51,17 +51,14 @@ type DecisionEngine struct {
 	havePrev    bool
 	risingTicks int
 
-	// offScheduleBase is the latest scheduled reading or the reading that
-	// started the latest settle, whichever came last.
-	offScheduleBase float64
-
 	// downgrade hysteresis: consecutive ticks below the exit threshold
 	downDwell int
 
 	// post-eviction settling: until this time soft eviction is paused and
-	// Soft→Hard threshold escalation requires a sustained rise rather than a
-	// flat-but-still-high footprint.
+	// Soft→Hard threshold escalation requires a climb of noiseMargin past
+	// settleLow, the lowest reading since the settle began.
 	settleUntil time.Time
+	settleLow   float64
 
 	// edge-triggered hard reclaim: force-close fires on entry to Hard and then
 	// no more often than hardCooldown.
@@ -95,22 +92,31 @@ func (c *DecisionEngine) Decide(s Sample) Decision {
 // The slope estimate is tuned for the scheduled cadence, so an off-schedule
 // sample, taken milliseconds after the last, would read a brief spike as a steep
 // climb and fire a predicted Hard. It leaves the slope alone and judges rising
-// or falling against offScheduleBase instead.
+// or falling against the last scheduled reading instead.
+//
+// During a settle, every sample counts as rising only once it climbs
+// noiseMargin past the lowest reading since the reclaim: the slope still carries
+// the climb that triggered the reclaim, and would read a flat footprint as
+// rising.
 func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 	p := s.PressureRatio()
-	var rising, falling bool
+	inSettle := s.Timestamp.Before(c.settleUntil)
 	if scheduled {
 		c.updateSlope(p, s.Timestamp)
-		c.offScheduleBase = p
+	}
+	var rising, falling bool
+	switch {
+	case inSettle:
+		c.settleLow = min(c.settleLow, p)
+		rising = p > c.settleLow+noiseMargin
+	case scheduled:
 		rising = c.slope > slopeRiseEps
 		falling = c.slope < -slopeRiseEps
-	} else {
-		rising = p > c.offScheduleBase+offScheduleRiseMargin
-		falling = p < c.offScheduleBase-offScheduleRiseMargin
+	default:
+		rising = p > c.prevP+noiseMargin
+		falling = p < c.prevP-noiseMargin
 	}
 	c.pushRing(s)
-
-	inSettle := s.Timestamp.Before(c.settleUntil)
 
 	softEnter := c.effectiveSoftEnter(s.Cap)
 	predicted := c.predictsCliff(p)
@@ -143,7 +149,7 @@ func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 	if a.WriteDump {
 		a.Snapshot = c.snapshot()
 	}
-	a.NextInterval = c.intervalFor(next, predicted)
+	a.NextInterval = c.intervalFor(next, p, predicted)
 
 	if next == LevelNormal {
 		c.resetEpisode()
@@ -154,7 +160,7 @@ func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 
 func (c *DecisionEngine) startSettle(at time.Time, p float64) {
 	c.settleUntil = at.Add(settleWindow)
-	c.offScheduleBase = p
+	c.settleLow = p
 }
 
 func (c *DecisionEngine) updateSlope(p float64, at time.Time) {
@@ -280,9 +286,11 @@ func (c *DecisionEngine) resetEpisode() {
 	c.haveHardFire = false
 }
 
-func (c *DecisionEngine) intervalFor(level PressureLevel, predicted bool) time.Duration {
+func (c *DecisionEngine) intervalFor(level PressureLevel, p float64, predicted bool) time.Duration {
 	switch {
-	case level == LevelHard || predicted:
+	// Soft at or above HardEnter means the settle is holding escalation back,
+	// and only a sample can tell a real climb from a slow reclaim.
+	case level == LevelHard || predicted || p >= c.cfg.HardEnter:
 		return hardPredictedInterval
 	case level == LevelSoft:
 		return softInterval

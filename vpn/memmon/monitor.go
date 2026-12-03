@@ -157,15 +157,14 @@ func (m *Monitor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-timer.C:
-			interval := m.intervalAfter(m.Step(now))
-			due = now.Add(interval)
-			timer.Reset(interval)
+			due = now.Add(m.intervalAfter(m.Step(now)))
+			timer.Reset(time.Until(due))
 		case <-m.wake:
 			now := time.Now()
 			interval := m.intervalAfter(m.step(now, false))
 			if next := now.Add(interval); next.Before(due) {
 				due = next
-				timer.Reset(interval)
+				timer.Reset(time.Until(due))
 			}
 		}
 	}

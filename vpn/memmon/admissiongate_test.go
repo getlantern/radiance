@@ -185,3 +185,14 @@ func TestConcurrentAdmitObserve(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLiftDropsLatchingRead(t *testing.T) {
+	g, fs, rl, _ := newTestGate(AdmissionConfig{}, 0.95)
+	g.RecordDial(gateBase)
+	require.Equal(t, []bool{true}, rl.snapshot())
+
+	fs.setPressure(0.80)
+	g.Observe(0.80, gateBase.Add(10*time.Millisecond))
+	g.RecordDial(gateBase.Add(20 * time.Millisecond))
+	assert.Equal(t, []bool{true, false}, rl.snapshot(), "a dial after the lift reads current pressure")
+}

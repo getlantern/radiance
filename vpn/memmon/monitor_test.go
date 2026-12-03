@@ -134,3 +134,36 @@ func TestWakeIntoSoftBringsTickForward(t *testing.T) {
 			"a wake into Soft schedules the next tick at Soft's interval")
 	})
 }
+
+type slowExecutor struct{ d time.Duration }
+
+func (e slowExecutor) Apply(Decision, time.Time) { time.Sleep(e.d) }
+
+func TestSlowStepKeepsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := &fakeSampler{pressure: 0.1}
+		mon := New(Config{BaseInterval: time.Second}, fs, slowExecutor{d: 50 * time.Millisecond})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			<-done
+		}()
+		start := time.Now()
+		go func() {
+			defer close(done)
+			mon.Run(ctx)
+		}()
+		synctest.Wait()
+
+		time.Sleep(100 * time.Millisecond)
+		fs.setPressure(0.90)
+		mon.Wake()
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		times := fs.sampleTimes()
+		require.Contains(t, times, start.Add(600*time.Millisecond), "a woken tick's step time does not delay the next tick")
+		require.Contains(t, times, start.Add(1100*time.Millisecond), "a scheduled tick's step time does not delay the next tick")
+	})
+}

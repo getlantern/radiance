@@ -325,3 +325,42 @@ func TestOffScheduleClimbAfterHardReclaimEscalates(t *testing.T) {
 	d = c.decide(sampleAt(t0, 1350*time.Millisecond, 0.95), false)
 	assert.Equal(t, LevelHard, d.Level, "a climb past HardEnter since the last scheduled reading escalates")
 }
+
+func TestScheduledTickAfterWakeEvictionKeepsSettle(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.70))
+	d := c.decide(sampleAt(t0, 975*time.Millisecond, 0.919), false)
+	require.Equal(t, LevelSoft, d.Level)
+	require.True(t, d.EvictOldestBatch)
+
+	d = c.Decide(sampleAt(t0, time.Second, 0.9201))
+	assert.Equal(t, LevelSoft, d.Level, "the slope from before the eviction does not end settle")
+	assert.False(t, d.CloseAllConnections)
+}
+
+func TestSettleCreepEscalates(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.70))
+	d := c.decide(sampleAt(t0, 975*time.Millisecond, 0.919), false)
+	require.True(t, d.EvictOldestBatch)
+
+	for i, p := range []float64{0.921, 0.923} {
+		d = c.Decide(sampleAt(t0, time.Second+time.Duration(i)*100*time.Millisecond, p))
+		require.Equal(t, LevelSoft, d.Level)
+	}
+	d = c.Decide(sampleAt(t0, 1200*time.Millisecond, 0.925))
+	assert.Equal(t, LevelHard, d.Level, "steps each within noise still add up to a rise since the reclaim")
+}
+
+func TestSettleHeldAtHardEnterRechecksSoon(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.70))
+	c.decide(sampleAt(t0, 75*time.Millisecond, 0.919), false)
+
+	d := c.decide(sampleAt(t0, 100*time.Millisecond, 0.922), false)
+	require.Equal(t, LevelSoft, d.Level, "settle holds Soft on a reading within noise of the eviction")
+	assert.Equal(t, hardPredictedInterval, d.NextInterval, "held at HardEnter, the next sample comes at Hard's cadence")
+}

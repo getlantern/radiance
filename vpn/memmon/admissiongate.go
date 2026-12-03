@@ -124,6 +124,8 @@ func (g *AdmissionGate) Observe(pressure float64, now time.Time) {
 	defer g.mu.Unlock()
 	if g.rejecting && (pressure < g.cfg.StopRejectingPressure || now.Sub(g.rejectSince) >= g.cfg.MaxRejectDuration) {
 		g.rejecting = false
+		// A dial reusing the read that latched would re-latch without a wake.
+		g.haveCached = false
 		g.setReject(false)
 		reason := "recovered"
 		if pressure >= g.cfg.StopRejectingPressure {
