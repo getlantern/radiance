@@ -117,10 +117,14 @@ func command(path string, args ...string) error {
 // interface already reaches, or would let packets written to it be forwarded
 // off the host.
 func checkHost() error {
-	if fwd, err := unix.SysctlUint32("net.inet.ip.forwarding"); err != nil {
-		return fmt.Errorf("reading net.inet.ip.forwarding: %w", err)
-	} else if fwd != 0 {
-		return fmt.Errorf("IP forwarding is on; turn it off first")
+	for _, name := range []string{"net.inet.ip.forwarding", "net.inet6.ip6.forwarding"} {
+		fwd, err := unix.SysctlUint32(name)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", name, err)
+		}
+		if fwd != 0 {
+			return fmt.Errorf("%s is on; turn it off first", name)
+		}
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {

@@ -42,9 +42,9 @@ Every directory above the helper must be owned by root and not writable by
 you, or replacing the helper would let you run anything as root. That rules
 out `/usr/local` on an Intel Mac with Homebrew.
 
-The helper refuses to run if IP forwarding is on or if anything already uses
-10.10.1.1 or 10.10.1.2. A connected Lantern VPN uses them, so disconnect it
-first.
+The helper refuses to run if IPv4 or IPv6 forwarding is on, or if anything
+already uses 10.10.1.1 or 10.10.1.2. A connected Lantern VPN uses them, so
+disconnect it first.
 
 ## Comparing two builds
 
