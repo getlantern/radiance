@@ -14,9 +14,9 @@ const (
 
 	predictMinTicks = 2 // consecutive rising ticks before prediction may fire
 
-	// offScheduleRiseMargin is how far an off-schedule reading must sit from the
-	// last scheduled one to count as rising or falling, so footprint noise cannot
-	// end the post-eviction settle early.
+	// offScheduleRiseMargin is how far an off-schedule reading must sit from
+	// offScheduleBase to count as rising or falling, so footprint noise cannot end
+	// the post-eviction settle early.
 	offScheduleRiseMargin = 0.005
 
 	ringLen = 8
@@ -50,6 +50,10 @@ type DecisionEngine struct {
 	prevAt      time.Time
 	havePrev    bool
 	risingTicks int
+
+	// offScheduleBase is the latest scheduled reading or the reading that
+	// started the latest settle, whichever came last.
+	offScheduleBase float64
 
 	// downgrade hysteresis: consecutive ticks below the exit threshold
 	downDwell int
@@ -91,17 +95,18 @@ func (c *DecisionEngine) Decide(s Sample) Decision {
 // The slope estimate is tuned for the scheduled cadence, so an off-schedule
 // sample, taken milliseconds after the last, would read a brief spike as a steep
 // climb and fire a predicted Hard. It leaves the slope alone and judges rising
-// or falling against the last scheduled reading instead.
+// or falling against offScheduleBase instead.
 func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 	p := s.PressureRatio()
 	var rising, falling bool
 	if scheduled {
 		c.updateSlope(p, s.Timestamp)
+		c.offScheduleBase = p
 		rising = c.slope > slopeRiseEps
 		falling = c.slope < -slopeRiseEps
 	} else {
-		rising = p > c.prevP+offScheduleRiseMargin
-		falling = p < c.prevP-offScheduleRiseMargin
+		rising = p > c.offScheduleBase+offScheduleRiseMargin
+		falling = p < c.offScheduleBase-offScheduleRiseMargin
 	}
 	c.pushRing(s)
 
@@ -121,12 +126,12 @@ func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 		// teardown; settle likewise pauses eviction until a prior close is visible.
 		if !inSettle && !falling {
 			a.EvictOldestBatch = true
-			c.settleUntil = s.Timestamp.Add(settleWindow)
+			c.startSettle(s.Timestamp, p)
 		}
 	case LevelHard:
 		a.CloseAllConnections = c.hardReclaim(s.Timestamp)
 		if a.CloseAllConnections {
-			c.settleUntil = s.Timestamp.Add(settleWindow)
+			c.startSettle(s.Timestamp, p)
 		}
 	}
 
@@ -145,6 +150,11 @@ func (c *DecisionEngine) decide(s Sample, scheduled bool) Decision {
 	}
 	c.level = next
 	return a
+}
+
+func (c *DecisionEngine) startSettle(at time.Time, p float64) {
+	c.settleUntil = at.Add(settleWindow)
+	c.offScheduleBase = p
 }
 
 func (c *DecisionEngine) updateSlope(p float64, at time.Time) {

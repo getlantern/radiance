@@ -292,3 +292,36 @@ func TestOffScheduleNoiseKeepsSettle(t *testing.T) {
 	d = c.decide(sampleAt(t0, time.Second+50*time.Millisecond, 0.95), false)
 	assert.Equal(t, LevelHard, d.Level, "a real climb off schedule still escalates during settle")
 }
+
+func TestOffScheduleSoftEntryKeepsSettle(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.70))
+	require.Equal(t, LevelNormal, c.Level())
+
+	d := c.decide(sampleAt(t0, 300*time.Millisecond, 0.919), false)
+	require.Equal(t, LevelSoft, d.Level)
+	require.True(t, d.EvictOldestBatch)
+
+	d = c.decide(sampleAt(t0, 325*time.Millisecond, 0.9201), false)
+	assert.Equal(t, LevelSoft, d.Level, "noise above the eviction reading does not end settle")
+
+	d = c.decide(sampleAt(t0, 350*time.Millisecond, 0.95), false)
+	assert.Equal(t, LevelHard, d.Level, "a real climb since the eviction still escalates during settle")
+}
+
+func TestOffScheduleClimbAfterHardReclaimEscalates(t *testing.T) {
+	c := NewDecisionEngine(noPredict())
+	t0 := time.Unix(0, 0).UTC()
+	c.Decide(sampleAt(t0, 0, 0.70))
+	d := c.Decide(sampleAt(t0, time.Second, 0.99))
+	require.Equal(t, LevelHard, d.Level)
+	require.True(t, d.CloseAllConnections)
+	for i := 1; i <= 3; i++ {
+		c.Decide(sampleAt(t0, time.Second+time.Duration(i)*100*time.Millisecond, 0.80))
+	}
+	require.Equal(t, LevelSoft, c.Level(), "recovered to Soft inside the Hard reclaim's settle")
+
+	d = c.decide(sampleAt(t0, 1350*time.Millisecond, 0.95), false)
+	assert.Equal(t, LevelHard, d.Level, "a climb past HardEnter since the last scheduled reading escalates")
+}
