@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	sblog "github.com/sagernet/sing-box/log"
@@ -1204,14 +1205,15 @@ func TestDefaultBuildBoxService_DeniesHostAccess(t *testing.T) {
 
 type recordingBoxPlatform struct {
 	libbox.PlatformInterface
+	dns            libbox.LocalDNSTransport
 	starts, closes atomic.Int32
 }
 
-func (*recordingBoxPlatform) LocalDNSTransport() libbox.LocalDNSTransport { return nil }
-func (*recordingBoxPlatform) UseProcFS() bool                             { return false }
-func (*recordingBoxPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
-func (*recordingBoxPlatform) UnderNetworkExtension() bool                 { return false }
-func (*recordingBoxPlatform) IncludeAllNetworks() bool                    { return false }
+func (p *recordingBoxPlatform) LocalDNSTransport() libbox.LocalDNSTransport { return p.dns }
+func (*recordingBoxPlatform) UseProcFS() bool                               { return false }
+func (*recordingBoxPlatform) UsePlatformAutoDetectInterfaceControl() bool   { return true }
+func (*recordingBoxPlatform) UnderNetworkExtension() bool                   { return false }
+func (*recordingBoxPlatform) IncludeAllNetworks() bool                      { return false }
 func (*recordingBoxPlatform) GetInterfaces() (libbox.NetworkInterfaceIterator, error) {
 	return nil, errors.New("no interfaces")
 }
@@ -1238,6 +1240,31 @@ func TestPeerBoxesUsePlatformMonitor(t *testing.T) {
 	}
 	assert.Equal(t, int32(2), platform.starts.Load())
 	assert.Equal(t, int32(2), platform.closes.Load())
+}
+
+type peerDNSStub struct{ exchangeErr error }
+
+func (peerDNSStub) Raw() bool { return true }
+func (peerDNSStub) Lookup(*libbox.ExchangeContext, string, string) error {
+	return errors.New("unexpected DNS lookup")
+}
+func (d peerDNSStub) Exchange(*libbox.ExchangeContext, []byte) error { return d.exchangeErr }
+
+func TestPeerBoxUsesPlatformDNS(t *testing.T) {
+	platformErr := errors.New("platform DNS exchange")
+	platform := &recordingBoxPlatform{dns: peerDNSStub{exchangeErr: platformErr}}
+	ctx := service.ContextWithDefaultRegistry(t.Context())
+	b, err := defaultBuildBoxService(ctx, `{"dns":{"servers":[{"type":"local","tag":"system"}]}}`, platform)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+
+	manager := service.FromContext[adapter.DNSTransportManager](ctx)
+	require.NotNil(t, manager)
+	transport, found := manager.Transport("system")
+	require.True(t, found)
+	require.Equal(t, "*libbox.platformTransport", fmt.Sprintf("%T", transport), "never query host DNS in this test")
+	_, err = transport.Exchange(ctx, new(dns.Msg).SetQuestion("peer.test.", dns.TypeA))
+	require.ErrorIs(t, err, platformErr)
 }
 
 func TestPeerBoxCannotOpenPlatformTun(t *testing.T) {
