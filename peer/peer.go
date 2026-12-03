@@ -2315,6 +2315,8 @@ func (peerPlatform) OpenTun(libbox.TunOptions) (int32, error) {
 	return -1, fmt.Errorf("%w: peer box cannot open a TUN", hostaccess.ErrDenied)
 }
 
+// newPeerBoxContext supplies the protocol registries sing-box needs to decode
+// Samizdat inbounds from /peer/register and routes peer box logs through Radiance's logger.
 func newPeerBoxContext(ctx context.Context, platform libbox.PlatformInterface) context.Context {
 	return newBoxContextLoggingTo(ctx, slog.Default().Handler(), platform)
 }
