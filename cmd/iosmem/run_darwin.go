@@ -153,6 +153,21 @@ func measure(rc runConfig) (res runResult, err error) {
 		spawnErr = spawn.Wait()
 		close(exited)
 	}()
+	// Killing simctl spawn may not take the target with it, and a target left
+	// holding the TUN blocks every later run's iosmem-tund.
+	var pid int
+	defer func() {
+		select {
+		case <-exited:
+		case <-time.After(30 * time.Second):
+			if pid > 0 {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			spawn.Process.Kill()
+			<-exited
+		}
+		copyLogs(filepath.Join(dataDir, "logs"), filepath.Join(rc.outDir, "logs"))
+	}()
 
 	c, err := acceptCtl(ln, exited, &spawnErr)
 	if err != nil {
@@ -163,21 +178,11 @@ func measure(rc runConfig) (res runResult, err error) {
 	if err != nil {
 		return res, fmt.Errorf("target hello: %w", err)
 	}
-	pid, _ := hello["pid"].(float64)
-	if pid <= 0 {
+	p, _ := hello["pid"].(float64)
+	if p <= 0 {
 		return res, fmt.Errorf("target hello has no pid: %v", hello)
 	}
-	// Registered before the TUN is handed over: a target that hangs while
-	// holding it would block every later run's iosmem-tund.
-	defer func() {
-		select {
-		case <-exited:
-		case <-time.After(30 * time.Second):
-			syscall.Kill(int(pid), syscall.SIGKILL)
-			<-exited
-		}
-		copyLogs(filepath.Join(dataDir, "logs"), filepath.Join(rc.outDir, "logs"))
-	}()
+	pid = int(p)
 	if err := sendFD(c.conn, tunFD); err != nil {
 		return res, err
 	}
