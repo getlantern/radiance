@@ -88,6 +88,7 @@ type Monitor struct {
 	readSample   func(now time.Time) Sample
 	executor     atomic.Pointer[Executor]
 	baseInterval time.Duration
+	wake         chan struct{}
 
 	lastLevel   PressureLevel
 	lastTickLog time.Time
@@ -110,6 +111,7 @@ func New(cfg Config, sampler Sampler, executor Executor) *Monitor {
 		engine:       engine,
 		readSample:   sampler.Sample,
 		baseInterval: engine.cfg.BaseInterval,
+		wake:         make(chan struct{}, 1),
 	}
 	m.SetExecutor(executor)
 	return m
@@ -129,33 +131,62 @@ func (m *Monitor) SetExecutor(executor Executor) {
 	m.executor.Store(&executor)
 }
 
+// Wake asks Run to tick now rather than at its next scheduled tick. It never
+// blocks, and wakes that arrive before Run takes the pending one coalesce into a
+// single tick. Safe to call from any goroutine.
+func (m *Monitor) Wake() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
 // Run drives the loop until ctx is canceled. It blocks.
+//
+// A woken tick never postpones the next scheduled one, so the slope estimate
+// keeps its cadence; it only brings that tick forward when it moves to a level
+// with a shorter interval.
 func (m *Monitor) Run(ctx context.Context) {
-	interval := m.baseInterval
-	timer := time.NewTimer(interval)
+	timer := time.NewTimer(m.baseInterval)
 	defer timer.Stop()
-	m.Step(time.Now())
+	start := time.Now()
+	due := start.Add(m.baseInterval)
+	m.Step(start)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-timer.C:
-			decision := m.Step(now)
-			interval = decision.NextInterval
-			if interval <= 0 {
-				interval = m.baseInterval
+			due = now.Add(m.intervalAfter(m.Step(now)))
+			timer.Reset(time.Until(due))
+		case <-m.wake:
+			now := time.Now()
+			interval := m.intervalAfter(m.step(now, false))
+			if next := now.Add(interval); next.Before(due) {
+				due = next
+				timer.Reset(time.Until(due))
 			}
-			timer.Reset(interval)
 		}
 	}
 }
 
-// Step runs one sample→decide→apply cycle for the tick at now and returns the
-// Decision. Run calls it on the timer; tests drive it directly with a synthetic
-// clock and Sampler to exercise the loop without a real timer.
+func (m *Monitor) intervalAfter(d Decision) time.Duration {
+	if d.NextInterval <= 0 {
+		return m.baseInterval
+	}
+	return d.NextInterval
+}
+
+// Step runs one scheduled sample→decide→apply cycle for the tick at now and
+// returns the Decision. Run calls it on the timer; tests drive it directly with a
+// synthetic clock and Sampler to exercise the loop without a real timer.
 func (m *Monitor) Step(now time.Time) Decision {
+	return m.step(now, true)
+}
+
+func (m *Monitor) step(now time.Time, scheduled bool) Decision {
 	sample := m.readSample(now)
-	decision := m.engine.Decide(sample)
+	decision := m.engine.decide(sample, scheduled)
 	m.logTick(now, sample, decision)
 	if executor := m.executor.Load(); executor != nil {
 		(*executor).Apply(decision, now)

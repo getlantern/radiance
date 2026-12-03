@@ -37,6 +37,7 @@ import (
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/issue"
 	"github.com/getlantern/radiance/kindling"
 	"github.com/getlantern/radiance/log"
@@ -212,8 +213,12 @@ type Options struct {
 	TelemetryConsent bool
 	// PreserveTelemetryConsent leaves the stored telemetry preference unchanged at startup.
 	PreserveTelemetryConsent bool
-	PlatformInterface        vpn.PlatformInterface
-	UserMessageCapabilities  wire.ClientCapabilities
+	// ResetTelemetryConsentOnce turns telemetry off at startup, once per settings file, unless
+	// the user has already chosen through PatchSettings. It applies after TelemetryConsent, so
+	// combine it with PreserveTelemetryConsent.
+	ResetTelemetryConsentOnce bool
+	PlatformInterface         vpn.PlatformInterface
+	UserMessageCapabilities   wire.ClientCapabilities
 	// EnvOverrides are applied via os.Setenv before common.Init so sandboxed
 	// system extensions (macOS/iOS), which don't inherit shell env, still see
 	// RADIANCE_* vars from the host process. Entries are set verbatim — no
@@ -241,9 +246,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		slog.Warn("Failed to apply some env overrides", "error", envOverrideErrs)
 	}
 	dataDir := settings.GetString(settings.DataPathKey)
-	if err := settings.Patch(startupSettings(opts)); err != nil {
-		slog.Warn("Persisting startup settings", "error", err)
-	}
+	applyStartupSettings(opts)
 	platformDeviceID := settings.GetString(settings.DeviceIDKey)
 
 	accountClient := account.NewClient(kindling.HTTPClient(), dataDir, slog.Default().With("service", "account"))
@@ -339,6 +342,17 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	r.userMessages = loadUserMessageService(opts.UserMessageCapabilities, dataDir)
 	r.clearSelectedIfMissing()
 	return r, nil
+}
+
+func applyStartupSettings(opts Options) {
+	if err := settings.Patch(startupSettings(opts)); err != nil {
+		slog.Warn("Persisting startup settings", "error", err)
+	}
+	if opts.ResetTelemetryConsentOnce {
+		if err := settings.ResetTelemetryConsentOnce(); err != nil {
+			slog.Warn("Persisting the telemetry consent reset", "error", err)
+		}
+	}
 }
 
 func startupSettings(opts Options) settings.Settings {
@@ -963,16 +977,27 @@ func (r *LocalBackend) ReportIssue(
 	return nil
 }
 
+// newIssueReporter configures tunnel-first delivery with a kindling fallback.
 func newIssueReporter() *issue.IssueReporter {
 	tunnel := &http.Client{
 		// Leaves time for the kindling fallback when the tunnel is up but stalls.
 		Timeout: 2 * time.Minute,
 		Transport: traces.NewRoundTripper(&http.Transport{
-			Proxy:           http.ProxyURL(&url.URL{Scheme: "socks5", Host: common.TunnelProxyAddr}),
+			Proxy:           issueTunnelProxy,
 			IdleConnTimeout: 30 * time.Second,
 		}),
 	}
 	return issue.NewIssueReporter(tunnel, kindling.HTTPClient(), slog.Default().With("service", "issue_reporter"))
+}
+
+// issueTunnelProxy resolves the tunnel endpoint for each request. A missing endpoint
+// must return an error because http.Transport treats a nil proxy URL as a direct route.
+func issueTunnelProxy(*http.Request) (*url.URL, error) {
+	addr := localproxy.Current().Tunnel
+	if !addr.IsValid() {
+		return nil, errors.New("tunnel proxy is not running")
+	}
+	return &url.URL{Scheme: "socks5", Host: addr.String()}, nil
 }
 
 // baseIssueAttachments returns a list of file paths to include as attachments in every issue report
@@ -1051,6 +1076,11 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 				settings.SplitTunnelPolicyKey, vpn.SplitTunnelPolicyExclude, vpn.SplitTunnelPolicyInclude, v)
 		}
 	}
+	if v, ok := updates[settings.TelemetryKey]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("invalid %s: want a bool, got %T", settings.TelemetryKey, v)
+		}
+	}
 	if v, ok := diff[settings.SendLogsToSigNozKey]; ok {
 		if _, ok := v.(bool); !ok {
 			return fmt.Errorf("invalid %s: want a bool, got %T", settings.SendLogsToSigNozKey, v)
@@ -1077,12 +1107,21 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 		diff = maps.Clone(diff)
 		delete(diff, settings.PeerShareEnabledKey)
 	}
+	// A telemetry choice is always written with telemetry_consent_settled, even when it
+	// matches the saved value, so the one-time reset (ResetTelemetryConsentOnce) can't undo it.
+	// Only diff drives the handlers below, so an unchanged value doesn't restart telemetry.
+	writes := diff
+	if _, ok := updates[settings.TelemetryKey]; ok {
+		writes = maps.Clone(diff)
+		writes[settings.TelemetryConsentSettledKey] = true
+		writes[settings.TelemetryKey] = updates[settings.TelemetryKey]
+	}
 	// The rest of the patch is persisted before the toggle applies, so a
 	// peer it starts registers with this patch's peer settings, such as
 	// peer_serve_pool, rather than the previous ones.
 	var patchErr error
-	if len(diff) > 0 {
-		patchErr = r.saveSettings(diff)
+	if len(writes) > 0 {
+		patchErr = r.saveSettings(writes)
 	}
 	// A failed save still applies the live value, so the country route, the
 	// proxyless hedge and log upload follow it before the error returns: a
@@ -1109,7 +1148,7 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 		}
 		peerRegistered = registered
 	}
-	if len(diff) == 0 {
+	if len(diff) == 0 && patchErr == nil {
 		return errs
 	}
 	if patchErr != nil {

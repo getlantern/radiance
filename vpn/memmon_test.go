@@ -102,29 +102,23 @@ func TestAdmissionGateDrivesReject(t *testing.T) {
 	modes := newTestClashModeManager(t)
 	ct := newConnTracker()
 	gate := memmon.NewAdmissionGate(
-		memmon.AdmissionConfig{BurstDialThreshold: -1},
+		memmon.AdmissionConfig{},
 		stubSampler{pressure: 0.95},
 		modes.setRejectMode,
+		nil,
 	)
 	ct.SetAdmissionGate(gate)
 
 	now := time.Unix(1_700_000_000, 0)
 
-	// The dial path reads the gate the same way RoutedConnection does; while
-	// disarmed it must not reject.
+	// The dial path reads the gate the same way RoutedConnection does.
 	g, _ := ct.admissionGate.Load().(dialAdmissionGate)
 	require.NotNil(t, g, "SetAdmissionGate stores the gate for the dial path")
 	g.RecordDial(now)
-	require.Equal(t, AutoSelectTag, modes.clashMode.Mode(), "a disarmed gate does not reject")
+	assert.Equal(t, rejectMode, modes.clashMode.Mode(), "a dial over StartRejectingPressure rejects via setRejectMode")
 
-	// A pressure observation arms the gate; the next dial latches reject through
-	// the clash mode manager.
-	gate.Observe(memmon.LevelSoft, 0.95, now)
-	g.RecordDial(now)
-	assert.Equal(t, rejectMode, modes.clashMode.Mode(), "an armed gate over EnterLimit rejects via setRejectMode")
-
-	// Recovery below ExitLimit lifts it.
-	gate.Observe(memmon.LevelNormal, 0.50, now.Add(time.Second))
+	// Recovery below StopRejectingPressure lifts it.
+	gate.Observe(0.50, now.Add(time.Second))
 	assert.Equal(t, AutoSelectTag, modes.clashMode.Mode(), "receding pressure lifts reject")
 }
 
@@ -150,7 +144,7 @@ func TestMemoryMonitorE2E(t *testing.T) {
 	// A single Sampler feeds both the monitor and the gate, which is safe here because
 	// the synthetic source has no reused buffers and stepping is single-threaded.
 	src := &adjustableSampler{capBytes: 1 << 30}
-	gate := memmon.NewAdmissionGate(memmon.AdmissionConfig{}, src, modes.setRejectMode)
+	gate := memmon.NewAdmissionGate(memmon.AdmissionConfig{}, src, modes.setRejectMode, nil)
 	ct.SetAdmissionGate(gate)
 	exec := memmon.NewExecutor(&memoryReclaimer{tracker: ct}, t.TempDir(), "test", "test", gate)
 	mon := memmon.New(memmon.Config{}, src, exec)
@@ -160,20 +154,21 @@ func TestMemoryMonitorE2E(t *testing.T) {
 		mon.Step(at)
 	}
 
-	// Below the soft band: the monitor leaves the gate disarmed, so a dial admits.
+	// Below the soft band: a dial admits.
 	step(0.50, base)
 	gate.RecordDial(base)
-	require.NotEqual(t, rejectMode, modes.clashMode.Mode(), "a disarmed gate does not reject")
+	require.NotEqual(t, rejectMode, modes.clashMode.Mode(), "low pressure does not reject")
 
-	// Into the soft band: the monitor arms the gate and soft-evicts the oldest.
+	// Into the soft band: the monitor soft-evicts the oldest.
 	t1 := base.Add(time.Second)
-	step(0.95, t1)
+	step(0.90, t1)
 	assert.Equal(t, 1, len(ct.Connections()), "soft eviction closes exactly the oldest connection")
 
-	// A dial now reads fresh pressure over EnterLimit and latches reject.
+	// A dial now reads fresh pressure over StartRejectingPressure and latches reject.
 	t2 := t1.Add(time.Second)
+	src.pressure = 0.95
 	gate.RecordDial(t2)
-	assert.Equal(t, rejectMode, modes.clashMode.Mode(), "an armed gate over EnterLimit rejects via setRejectMode")
+	assert.Equal(t, rejectMode, modes.clashMode.Mode(), "a dial over StartRejectingPressure rejects via setRejectMode")
 
 	// Pressure recedes below the gate's exit limit: the next observation lifts it.
 	step(0.40, t2.Add(time.Second))

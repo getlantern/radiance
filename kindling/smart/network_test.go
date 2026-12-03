@@ -148,8 +148,7 @@ func TestSmartClientFetchesConfigDirectly(t *testing.T) {
 // among the rest.
 func TestSmartClientFetchesConfigThroughBypassProxy(t *testing.T) {
 	requireNetworkTests(t)
-	requireNoBypassProxy(t)
-	testsocks.Listen(t, bypassProxyAddr())
+	testsocks.Listen(t)
 
 	log := &searchLog{}
 	reached := fetchThroughSmartClient(t, log)

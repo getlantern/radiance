@@ -40,6 +40,7 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal/hostaccess"
+	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/kindling"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
@@ -55,6 +56,7 @@ const devicePauseTimeout = time.Minute
 type tunnel struct {
 	ctx                  context.Context
 	boxInstance          *sbox.Box
+	releaseLocalProxies  func()
 	clashModeManager     *clashModeManager
 	connTracker          *connTracker
 	selectionHistory     lbA.AutoSelectHistoryStorage
@@ -301,6 +303,7 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	t.hedgeReports.tracker.Store(t.connTracker)
 	instance.Router().AppendTracker(t.connTracker)
 	t.closers = append(t.closers, t.connTracker)
+	attachSelfCaptureDiagnostics(t)
 
 	slog.Info("Tunnel initialized")
 	return nil
@@ -401,6 +404,8 @@ func newMutableGroupManager(
 	return groups.NewMutableGroupManager(logger, oMgr, epMgr, connMgr, mutGroups), nil
 }
 
+// connect starts the initialized box, its local proxies and its network monitors.
+// A failed connect can leave resources open until close runs.
 func (t *tunnel) connect(ctx context.Context) (err error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "tunnel.connect")
 	defer func() {
@@ -420,14 +425,14 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 			err = fmt.Errorf("panic starting libbox service: %v", r)
 		}
 	}()
-	if err := traceSpan(ctx, "libbox.BoxService.Start", func() error {
-		return t.boxInstance.Start()
-	}); err != nil {
+	if err := traceSpan(ctx, "libbox.BoxService.Start", t.boxInstance.Start); err != nil {
 		slog.Error("Failed to start libbox service", "error", err)
 		return fmt.Errorf("starting libbox service: %w", err)
 	}
 	slog.Debug("Libbox service started")
-	bypass.ProxyStateChanged()
+	if err := t.startLocalProxies(localproxy.InstanceScoped); err != nil {
+		return err
+	}
 
 	t.outboundMgr = service.FromContext[adapter.OutboundManager](t.ctx)
 	t.connTracker.SetObserver(t.connObserver)
@@ -840,7 +845,15 @@ func (t *tunnel) createPersonalProxiesLocked(helpers []string) error {
 	return nil
 }
 
+// close withdraws this tunnel's published proxy addresses before closing its
+// resources. It returns their joined errors or a timeout while cleanup continues.
 func (t *tunnel) close() error {
+	releaseLocalProxies := t.releaseLocalProxies
+	if releaseLocalProxies != nil {
+		releaseLocalProxies()
+		t.releaseLocalProxies = nil
+		bypass.ProxyStateChanged()
+	}
 	if t.cancel != nil {
 		t.cancel()
 	}
@@ -872,7 +885,9 @@ func (t *tunnel) close() error {
 		if t.usage != nil {
 			t.usage.stats.Flush()
 		}
-		bypass.ProxyStateChanged()
+		if releaseLocalProxies == nil && !localproxy.InstanceScoped {
+			bypass.ProxyStateChanged()
+		}
 		done <- err
 		slog.Log(nil, rlog.LevelTrace, "Tunnel closers finished", "error", err)
 	}()

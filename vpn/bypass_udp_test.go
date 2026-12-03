@@ -5,8 +5,8 @@ package vpn
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -15,7 +15,6 @@ import (
 	sbox "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -55,43 +54,33 @@ func newFakeResolver(t *testing.T, name string) *fakeResolver {
 	return r
 }
 
-// startBypassBox runs sing-box with the tunnel build's bypass inbound and real
-// routing rules, minus the TUN device, which needs root.
-func startBypassBox(t *testing.T) *sbox.Box {
-	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+func startLocalProxyBox(t *testing.T, ctx context.Context, rules []O.Rule) *tunnel {
+	t.Helper()
 	opts := O.Options{
 		Log: &O.LogOptions{Disabled: true},
 		DNS: &O.DNSOptions{RawDNSOptions: O.RawDNSOptions{
 			Servers: []O.DNSServerOptions{{Tag: "dns_local", Type: C.DNSTypeLocal, Options: &O.LocalDNSServerOptions{}}},
 			Final:   "dns_local",
 		}},
-		Inbounds: []O.Inbound{{
-			Type: C.TypeMixed,
-			Tag:  bypass.BypassInboundTag,
-			Options: &O.HTTPMixedInboundOptions{ListenOptions: O.ListenOptions{
-				Listen:     &loopback,
-				ListenPort: bypass.ProxyPort,
-			}},
-		}},
 		Outbounds: []O.Outbound{
 			{Type: C.TypeDirect, Tag: "direct", Options: &O.DirectOutboundOptions{}},
 			{Type: C.TypeBlock, Tag: "block", Options: &O.StubOptions{}},
 		},
 		Route: &O.RouteOptions{
-			Rules:   append(baseRoutingRules(), catchAllBlockerRule()),
+			Rules:   rules,
 			RuleSet: splitTunnelRuleSet(t.TempDir()),
 		},
 	}
-	instance, err := sbox.New(sbox.Options{Context: box.Context(context.Background()), Options: opts})
+	instance, err := sbox.New(sbox.Options{Context: ctx, Options: opts})
 	require.NoError(t, err)
+	tun := &tunnel{ctx: ctx, boxInstance: instance, closers: []io.Closer{instance}}
+	t.Cleanup(func() {
+		if tun.boxInstance != nil {
+			require.NoError(t, tun.close())
+		}
+	})
 	require.NoError(t, instance.Start())
-	bypass.ProxyStateChanged()
-	return instance
-}
-
-func stopBypassBox(t *testing.T, b *sbox.Box) {
-	require.NoError(t, b.Close())
-	bypass.ProxyStateChanged()
+	return tun
 }
 
 // exchange sends a TXT query to each resolver until one leaves by the wanted
@@ -160,15 +149,17 @@ func TestBypassUDPFollowsProxy(t *testing.T) {
 
 	// VPN up: the same conn moves into a UDP association, and DNS-shaped
 	// packets reach the resolvers untouched rather than being hijacked.
-	instance := startBypassBox(t)
+	rules := append(baseRoutingRules(), catchAllBlockerRule())
+	instance := startLocalProxyBox(t, box.Context(t.Context()), rules)
+	require.NoError(t, instance.startLocalProxies(true))
 	exchange(t, pc, true, a, b)
 
 	// VPN down: back to a plain socket.
-	stopBypassBox(t, instance)
+	require.NoError(t, instance.close())
 	exchange(t, pc, false, a, b)
 
 	// And up again.
-	instance = startBypassBox(t)
-	defer stopBypassBox(t, instance)
+	instance = startLocalProxyBox(t, box.Context(t.Context()), rules)
+	require.NoError(t, instance.startLocalProxies(true))
 	exchange(t, pc, true, a, b)
 }

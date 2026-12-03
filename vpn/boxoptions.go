@@ -59,7 +59,9 @@ var (
 	personalProxiesProbeInterval = urlTestInterval
 )
 
-var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", "block", ProxylessTag, ProxylessHedgeTag}
+const blockOutboundTag = "block"
+
+var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", blockOutboundTag, ProxylessTag, ProxylessHedgeTag}
 
 func ReservedTags() []string {
 	return slices.Clone(reservedTags)
@@ -151,7 +153,7 @@ func baseOpts(basePath string) O.Options {
 			},
 			{
 				Type:    C.TypeBlock,
-				Tag:     "block",
+				Tag:     blockOutboundTag,
 				Options: &O.StubOptions{},
 			},
 		},
@@ -201,6 +203,8 @@ func baseRoutingRules() []O.Rule {
 	// 0. 	(iOS-only) admission gate for rejecting new connections during high memory usage.
 	// 		Only enabled long enough to allow memory to be returned to the OS. Prepended as the
 	// 		first rule to minimize any additional memory allocation while it's being reclaimed.
+	// 0a.   (Windows-only) Block TUN flows from a source outside the TUN's subnet
+	//       (tunForeignSourceRules).
 	// 0b.   Reject TCP from the TUN to public IPv6, before sniffing, when the TUN has a
 	//       v6 address (earlyRejectIPv6Rule, added in buildOptions).
 	// 1.    Enable traffic sniffing
@@ -228,7 +232,7 @@ func baseRoutingRules() []O.Rule {
 	// other fields
 	//
 	// rule-sets are merged into the appropriate fields before evaluation instead of being evaluated separately.
-	rules := []O.Rule{
+	rules := append(tunForeignSourceRules(), []O.Rule{
 		{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: O.DefaultRule{
@@ -253,7 +257,7 @@ func baseRoutingRules() []O.Rule {
 				},
 			},
 		},
-	}
+	}...)
 	rules = append(rules, bypassRoutingRules()...)
 	rules = append(rules, tunSelfRoutingRules()...)
 	rules = append(rules, O.Rule{

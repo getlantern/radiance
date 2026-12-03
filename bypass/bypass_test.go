@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	lbox "github.com/getlantern/lantern-box"
+	"github.com/getlantern/radiance/internal/localproxy"
 )
 
 // newSingboxServer starts a sing-box mixed inbound on ProxyPort that routes to
@@ -40,6 +42,11 @@ func newSingboxServer(t *testing.T) *box.Box {
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() { server.Close() })
+	if localproxy.InstanceScoped {
+		t.Cleanup(localproxy.Publish(localproxy.Endpoints{
+			Bypass: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ProxyPort),
+		}))
+	}
 	return server
 }
 
@@ -151,4 +158,46 @@ func TestDialContext_ContextCancellation(t *testing.T) {
 
 	_, err := DialContext(ctx, "tcp", "127.0.0.1:1")
 	require.Error(t, err, "expected error with cancelled context")
+}
+
+func TestUnpublishedEndpointUsesDirectSockets(t *testing.T) {
+	newSingboxServer(t)
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{}))
+
+	conn, err := DialContext(t.Context(), "tcp", newEchoServer(t))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.IsType(t, (*net.TCPConn)(nil), conn)
+
+	pc, err := ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer pc.Close()
+	require.True(t, pc.(*packetConn).direct)
+}
+
+func TestPublishedEndpointHandshakeErrorsPropagate(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{Bypass: listener.Addr().(*net.TCPAddr).AddrPort()}))
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	conn, err := DialContext(t.Context(), "tcp", newEchoServer(t))
+	if conn != nil {
+		conn.Close()
+	}
+	require.Error(t, err)
+	pc, err := ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	if pc != nil {
+		pc.Close()
+	}
+	require.Error(t, err)
 }

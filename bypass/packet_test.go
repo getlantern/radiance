@@ -6,9 +6,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/getlantern/radiance/internal/localproxy"
 
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks/socks5"
@@ -58,12 +61,10 @@ func TestPacketConnReadDeadline(t *testing.T) {
 func TestPacketConnWedgedProxy(t *testing.T) {
 	pc, err := ListenPacket(context.Background(), "udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort)))
-	if err != nil {
-		pc.Close()
-		t.Skipf("bypass port busy: %v", err)
-	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
 	defer l.Close()
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{Bypass: l.Addr().(*net.TCPAddr).AddrPort()}))
 	go func() {
 		for {
 			conn, err := l.Accept()
@@ -105,7 +106,9 @@ func TestPacketConnWedgedProxy(t *testing.T) {
 // sending on a plain socket must still find it, and once associated must hand
 // back whole payloads into exactly-sized buffers.
 func TestPacketConnFindsUnannouncedProxy(t *testing.T) {
-	if l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort))); err != nil {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort))
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{Bypass: netip.MustParseAddrPort(addr)}))
+	if l, err := net.Listen("tcp", addr); err != nil {
 		t.Skipf("bypass port busy: %v", err)
 	} else {
 		l.Close()
@@ -166,10 +169,8 @@ func TestPacketConnFindsUnannouncedProxy(t *testing.T) {
 
 // Canceling an association attempt must interrupt a handshake the proxy never answers.
 func TestAssociateCanceledMidHandshake(t *testing.T) {
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort)))
-	if err != nil {
-		t.Skipf("bypass port busy: %v", err)
-	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
 	defer l.Close()
 	go func() {
 		for {
@@ -183,7 +184,7 @@ func TestAssociateCanceledMidHandshake(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	start := time.Now()
-	_, err = associate(ctx)
+	_, err = associate(ctx, l.Addr().(*net.TCPAddr).AddrPort())
 	require.Error(t, err)
 	require.Less(t, time.Since(start), time.Second, "handshake ignored cancellation")
 }
@@ -191,10 +192,8 @@ func TestAssociateCanceledMidHandshake(t *testing.T) {
 // Concurrent reads on an association must not race (run with -race). The proxy is a fake that
 // reflects each datagram, header and all: sing-box's own UDP relay races under this load.
 func TestAssociatedConnConcurrentReads(t *testing.T) {
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ProxyPort)))
-	if err != nil {
-		t.Skipf("bypass port busy: %v", err)
-	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
 	defer l.Close()
 	relay, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -228,9 +227,11 @@ func TestAssociatedConnConcurrentReads(t *testing.T) {
 		io.Copy(io.Discard, conn)
 	}()
 
-	pc, err := associate(context.Background())
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{Bypass: l.Addr().(*net.TCPAddr).AddrPort()}))
+	pc, err := ListenPacket(t.Context(), "udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer pc.Close()
+	require.False(t, pc.(*packetConn).direct)
 	to := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 53}
 	const readers, each = 4, 25
 	done := make(chan error, readers)
