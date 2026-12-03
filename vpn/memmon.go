@@ -103,6 +103,7 @@ func initExecutor(monitor *memmon.Monitor, tracker *connTracker, modes *clashMod
 		memmon.AdmissionConfig{},
 		memmon.NewSensor(limit),
 		admissionRejectionHandler(modes),
+		monitor.Wake,
 	)
 	tracker.SetAdmissionGate(gate)
 
