@@ -2285,6 +2285,8 @@ func (c *Client) trackPairing(liveGen, relayGen uint64, state int, source string
 	return pairing
 }
 
+// defaultBuildBoxService returns an unstarted box after checking the peer config
+// against the host-access policy.
 func defaultBuildBoxService(ctx context.Context, options string, platform libbox.PlatformInterface) (boxService, error) {
 	ctx = newPeerBoxContext(ctx, platform)
 	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(options))
@@ -2305,6 +2307,8 @@ func defaultBuildBoxService(ctx context.Context, options string, platform libbox
 	return bs, nil
 }
 
+// peerPlatform shares Android's network callbacks with the peer while reserving
+// TUN creation for the main VPN.
 type peerPlatform struct{ libbox.PlatformInterface }
 
 func (peerPlatform) OpenTun(libbox.TunOptions) (int32, error) {
@@ -2315,6 +2319,8 @@ func newPeerBoxContext(ctx context.Context, platform libbox.PlatformInterface) c
 	return newBoxContextLoggingTo(ctx, slog.Default().Handler(), platform)
 }
 
+// newBoxContextLoggingTo preserves ctx's cancellation. Pass a context without a
+// service registry to keep the box's protocol registrations and logger private to it.
 func newBoxContextLoggingTo(ctx context.Context, h slog.Handler, platform libbox.PlatformInterface) context.Context {
 	ctx = hostaccess.ContextWithDNSTransport(ctx, platform)
 	if platform != nil {
