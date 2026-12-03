@@ -19,6 +19,7 @@ import (
 
 	sbox "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/experimental/libbox"
 	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/control"
@@ -146,7 +147,9 @@ type Config struct {
 	// mapping off the VPN tunnel, from discovering the gateway to every
 	// request to it and the LAN address mapped to, or nil with no tunnel. It
 	// applies to the default NewForwarder.
-	PhysicalControl      func() control.Func
+	PhysicalControl func() control.Func
+	// BoxPlatform supplies Android network monitoring, socket control, and DNS.
+	BoxPlatform          libbox.PlatformInterface
 	BuildBoxService      boxFactory
 	HeartbeatInterval    time.Duration
 	HeartbeatTimeout     time.Duration
@@ -375,7 +378,10 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 	}
 	if cfg.BuildBoxService == nil {
-		cfg.BuildBoxService = defaultBuildBoxService
+		platform := cfg.BoxPlatform
+		cfg.BuildBoxService = func(ctx context.Context, options string) (boxService, error) {
+			return defaultBuildBoxService(ctx, options, platform)
+		}
 	}
 	if cfg.BoxCloseTimeout == 0 {
 		cfg.BoxCloseTimeout = defaultBoxCloseTimeout
@@ -2279,13 +2285,8 @@ func (c *Client) trackPairing(liveGen, relayGen uint64, state int, source string
 	return pairing
 }
 
-// defaultBuildBoxService builds the sing-box service for one peer box.
-//
-// A peer-proxy box needs no TUN / platform-VPN integration the way the main
-// VPN tunnel does: the samizdat inbound is just an HTTPS server bound to a
-// TCP port, which sing-box's default network stack handles.
-func defaultBuildBoxService(ctx context.Context, options string) (boxService, error) {
-	ctx = newPeerBoxContext(ctx)
+func defaultBuildBoxService(ctx context.Context, options string, platform libbox.PlatformInterface) (boxService, error) {
+	ctx = newPeerBoxContext(ctx, platform)
 	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(options))
 	if err != nil {
 		return nil, fmt.Errorf("decode sing-box options: %w", err)
@@ -2304,26 +2305,22 @@ func defaultBuildBoxService(ctx context.Context, options string) (boxService, er
 	return bs, nil
 }
 
-// newPeerBoxContext augments ctx with everything one peer box needs: the
-// sing-box and lantern-box protocol registries plus this box's own sing-box
-// log factory. The caller's cancellation is preserved, so a Stop-induced
-// cancel still reaches the box. The registries refuse outbounds, endpoints,
-// DNS servers, services and certificate providers that [hostaccess] denies.
-//
-// The registries are what let sing-box decode custom inbounds like the
-// samizdat stanza from /peer/register; without them the decode fails with
-// "missing inbound fields registry in context". Registering the log factory
-// routes this box's router and dial errors to lantern.log instead of
-// sing-box's stderr default. Both are scoped to the fresh registry
-// hostaccess.Context installs, so the peer and the main tunnel coexist without
-// stomping on each other.
-func newPeerBoxContext(ctx context.Context) context.Context {
-	return newBoxContextLoggingTo(ctx, slog.Default().Handler())
+type peerPlatform struct{ libbox.PlatformInterface }
+
+func (peerPlatform) OpenTun(libbox.TunOptions) (int32, error) {
+	return -1, fmt.Errorf("%w: peer box cannot open a TUN", hostaccess.ErrDenied)
 }
 
-// newBoxContextLoggingTo is newPeerBoxContext with the box logging to h.
-func newBoxContextLoggingTo(ctx context.Context, h slog.Handler) context.Context {
-	ctx = hostaccess.Context(ctx)
+func newPeerBoxContext(ctx context.Context, platform libbox.PlatformInterface) context.Context {
+	return newBoxContextLoggingTo(ctx, slog.Default().Handler(), platform)
+}
+
+func newBoxContextLoggingTo(ctx context.Context, h slog.Handler, platform libbox.PlatformInterface) context.Context {
+	ctx = hostaccess.ContextWithDNSTransport(ctx, platform)
+	if platform != nil {
+		// Each wrapper belongs to one box's network manager.
+		service.MustRegister[adapter.PlatformInterface](ctx, libbox.NewPlatformInterfaceWrapper(peerPlatform{platform}))
+	}
 	service.MustRegister[sblog.Factory](ctx, lblog.NewFactory(rlog.RedactConnectionInfo(h)))
 	return ctx
 }
