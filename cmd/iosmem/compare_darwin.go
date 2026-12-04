@@ -39,6 +39,11 @@ func cmdCompare(args []string) error {
 	if rc.device, err = bootDevice(*device); err != nil {
 		return err
 	}
+	for _, target := range []string{*a, *b} {
+		if err := warmUp(rc.device, target); err != nil {
+			return err
+		}
+	}
 	sides := []struct {
 		label, target, servers string
 		results                []runResult

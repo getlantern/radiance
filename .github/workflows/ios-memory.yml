@@ -3,7 +3,8 @@ name: iOS memory
 # Measures the iOS extension's memory footprint for a pull request's head and
 # its base in the iOS simulator (cmd/iosmem), and fails when the head regresses.
 # It takes about 25 minutes of a macOS runner, so it runs only on request: label
-# a pull request "ios-memory", or dispatch it with the refs to compare.
+# a pull request "ios-memory", or dispatch it with the refs to compare. A
+# dispatch with head_only measures the head alone.
 on:
   pull_request:
     types: [labeled, synchronize]
@@ -16,6 +17,10 @@ on:
       head:
         description: Candidate ref
         required: true
+      head_only:
+        description: Measure the head alone, without a baseline
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +37,8 @@ jobs:
       cancel-in-progress: true
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      HEAD_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.head_only }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +46,8 @@ jobs:
           path: head
           persist-credentials: false
 
-      - uses: actions/checkout@v4
+      - if: env.HEAD_ONLY != 'true'
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha || inputs.base }}
           path: base
@@ -48,22 +56,33 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: head/go.mod
-          cache-dependency-path: |
-            head/go.sum
-            base/go.sum
+          cache-dependency-path: head/go.sum
 
-      # The head's iosmem measures both trees, so both use the same scenario,
-      # servers and target code.
+      # The head's iosmem builds and measures every tree, so they use the same
+      # scenario, servers and target code.
       - name: Build iosmem
         working-directory: head
         run: go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
 
       - name: Build simulator targets
         run: |
-          "$RUNNER_TEMP/iosmem" build -src base -o "$RUNNER_TEMP/target-base"
+          if [ "$HEAD_ONLY" != true ]; then
+            "$RUNNER_TEMP/iosmem" build -src base -o "$RUNNER_TEMP/target-base"
+          fi
           "$RUNNER_TEMP/iosmem" build -src head -o "$RUNNER_TEMP/target-head"
 
+      - name: Measure
+        if: env.HEAD_ONLY == 'true'
+        run: |
+          set -o pipefail
+          status=0
+          sudo "$RUNNER_TEMP/iosmem" run -target "$RUNNER_TEMP/target-head" -runs 5 -out iosmem-out \
+            | tee "$RUNNER_TEMP/results.txt" || status=$?
+          { echo '```'; cat "$RUNNER_TEMP/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
       - name: Compare
+        if: env.HEAD_ONLY != 'true'
         run: |
           status=0
           sudo "$RUNNER_TEMP/iosmem" compare -a "$RUNNER_TEMP/target-base" -b "$RUNNER_TEMP/target-head" \
