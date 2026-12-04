@@ -202,8 +202,7 @@ func TestStrategiesHandshakeOverDirectBypassDial(t *testing.T) {
 // loopback leg to the bypass proxy — a strategy that wins the search and
 // circumvents nothing.
 func TestStrategiesHandshakeThroughBypassProxy(t *testing.T) {
-	requireNoBypassProxy(t)
-	testsocks.Listen(t, bypassProxyAddr())
+	testsocks.Listen(t)
 	addr, roots := newTLSServer(t)
 
 	var usable int

@@ -74,22 +74,30 @@ func (p *ProxylessOptions) hedgeTelemetryOptions() (exploreRate float64, sites [
 	return exploreRate, sites
 }
 
-// WithProxylessUDP returns out with proxylessUDP as its UDP transport when out
-// is the server's proxyless outbound and the server set none. Other
-// outbounds, and one the server gave a UDP transport, are returned as is. The
-// options are copied, so the server's config isn't changed.
-func WithProxylessUDP(out O.Outbound) O.Outbound {
+// WithProxylessDefaults returns a copy of out, when it's the server's proxyless
+// outbound, with proxylessUDP as its UDP transport and, unless the server set
+// per_site, per-site searches for perSiteSites only, set as its
+// per_site_domains, and off when perSiteSites is empty. Other outbounds are
+// returned as is.
+func WithProxylessDefaults(out O.Outbound, perSiteSites []string) O.Outbound {
 	if out.Tag != ProxylessTag || out.Type != lbC.TypeOutline {
 		return out
 	}
 	opts, ok := out.Options.(*lbO.OutboundOutlineOptions)
-	if !ok || opts == nil || opts.UDP != nil {
+	if !ok || opts == nil || (opts.UDP != nil && opts.PerSite != nil) {
 		return out
 	}
-	withUDP := *opts
-	udp := proxylessUDP
-	withUDP.UDP = &udp
-	out.Options = &withUDP
+	withDefaults := *opts
+	if withDefaults.UDP == nil {
+		udp := proxylessUDP
+		withDefaults.UDP = &udp
+	}
+	if withDefaults.PerSite == nil {
+		perSite := len(perSiteSites) > 0
+		withDefaults.PerSite = &perSite
+		withDefaults.PerSiteDomains = slices.Clone(perSiteSites)
+	}
+	out.Options = &withDefaults
 	return out
 }
 

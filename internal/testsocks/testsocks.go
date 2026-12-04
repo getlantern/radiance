@@ -13,17 +13,20 @@ import (
 	"net"
 	"testing"
 
+	"github.com/getlantern/radiance/internal/localproxy"
+
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks/socks5"
 	"github.com/stretchr/testify/require"
 )
 
-// Listen starts a SOCKS5 CONNECT proxy on addr and closes it on test cleanup.
-func Listen(t *testing.T, addr string) {
+// Listen starts a SOCKS5 CONNECT proxy and publishes it as the bypass endpoint for the test.
+func Listen(t *testing.T) {
 	t.Helper()
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(localproxy.Publish(localproxy.Endpoints{Bypass: ln.Addr().(*net.TCPAddr).AddrPort()}))
 	go serve(ln)
 }
 

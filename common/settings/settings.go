@@ -48,6 +48,9 @@ const (
 
 	// Application behavior related keys.
 	TelemetryKey _key = "telemetry_enabled" // bool
+	// TelemetryConsentSettledKey records that telemetry_enabled holds the user's choice, or the
+	// value a one-time reset left there (see ResetTelemetryConsentOnce), so the reset won't run.
+	TelemetryConsentSettledKey _key = "telemetry_consent_settled" // bool
 
 	// User account related keys.
 	EmailKey         _key = "email"          // string
@@ -128,6 +131,11 @@ type settings struct {
 	// of it until one persists, so a later write cannot resurrect the state
 	// they replaced. Guarded by mu.
 	pending map[string]pendingWrite
+	// resetOwed marks a telemetry consent reset that hasn't reached the file. Each write and
+	// Reload reapplies it over a base without consent settled, so it neither undoes a choice
+	// saved since nor lets the file's unsettled value come back in this process. A choice, a
+	// successful save, or a Reload of a settled file ends it. Guarded by mu.
+	resetOwed bool
 }
 
 // pendingWrite is one unpersisted write; deleted marks a tombstone.
@@ -444,6 +452,11 @@ func Exists(key _key) bool {
 // next snapshot is published even when persisting fails, so the new value is
 // visible in this process.
 func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) error {
+	return mutateWith(produce, false)
+}
+
+// mutateWith is mutate; resetTelemetry also owes a telemetry consent reset (resetOwed).
+func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error), resetTelemetry bool) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	unlock := lockSettingsFile(k.filePath)
@@ -465,14 +478,33 @@ func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) er
 	if err != nil {
 		return err
 	}
+	if resetTelemetry {
+		k.resetOwed = true
+	}
+	// A base that says settled may be this process's snapshot, carrying the unsaved reset
+	// itself, so it skips the owed reset for this write without ending it (resetOwed).
+	var resetWrites map[string]pendingWrite
+	if _, choosing := updates[TelemetryConsentSettledKey.String()]; choosing {
+		k.resetOwed = false
+	} else if k.resetOwed {
+		resetWrites = owedResetWrites(next)
+	}
 	if err := applyWrites(next, updates); err != nil {
 		return err
+	}
+	if err := applyWrites(next, resetWrites); err != nil {
+		return err
+	}
+	if len(updates) == 0 && len(resetWrites) == 0 && len(k.pending) == 0 && baseErr == nil {
+		k.k.Store(next)
+		return nil
 	}
 	saveErr := baseErr
 	if saveErr == nil {
 		saveErr = save(next)
 	}
 	if saveErr != nil {
+		// An owed reset isn't journaled: resetOwed re-decides it on each write instead.
 		if k.pending == nil {
 			k.pending = make(map[string]pendingWrite)
 		}
@@ -481,6 +513,7 @@ func mutate(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)) er
 		}
 	} else {
 		k.pending = nil
+		k.resetOwed = false
 	}
 	k.k.Store(next)
 	return saveErr
@@ -592,6 +625,25 @@ func ReplaceString(key _key, from, to string) error {
 	})
 }
 
+// owedResetWrites returns the writes an owed telemetry consent reset makes over base: none
+// once base has consent settled.
+func owedResetWrites(base *koanf.Koanf) map[string]pendingWrite {
+	if base.Bool(TelemetryConsentSettledKey.String()) {
+		return nil
+	}
+	return map[string]pendingWrite{
+		TelemetryKey.String():               {value: false},
+		TelemetryConsentSettledKey.String(): {value: true},
+	}
+}
+
+// ResetTelemetryConsentOnce turns telemetry off unless telemetry consent is already settled, and
+// settles it. It decides against the file's state under the settings write lock, so a choice
+// another process saved first is kept. A reset that fails to persist stays owed (resetOwed).
+func ResetTelemetryConsentOnce() error {
+	return mutateWith(func(*koanf.Koanf) (map[string]pendingWrite, error) { return nil, nil }, true)
+}
+
 func Clear(keys ..._key) error {
 	updates := make(map[string]pendingWrite, len(keys))
 	for _, key := range keys {
@@ -670,6 +722,7 @@ func Reset() {
 	defer k.mu.Unlock()
 	k.k.Store(koanf.New("."))
 	k.pending = nil
+	k.resetOwed = false
 	k.initialized = false
 }
 
@@ -695,6 +748,13 @@ func Reload() error {
 	}
 	if err := applyWrites(next, k.pending); err != nil {
 		return err
+	}
+	if k.resetOwed {
+		if next.Bool(TelemetryConsentSettledKey.String()) {
+			k.resetOwed = false
+		} else if err := applyWrites(next, owedResetWrites(next)); err != nil {
+			return err
+		}
 	}
 	k.k.Store(next)
 	return nil

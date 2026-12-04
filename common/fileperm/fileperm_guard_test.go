@@ -39,6 +39,11 @@ var allowedFiles = map[string]string{
 	"ipc/socket.go":                   "the IPC socket's mode controls which users can connect",
 	"ipc/socket_mobile.go":            "the IPC socket's mode controls which users can connect",
 	"cmd/kindling-tester/main.go":     "test tool output",
+	"cmd/iosmem/compare_darwin.go":    "measurement tool output",
+	"cmd/iosmem/run_darwin.go":        "measurement tool output and the run's scratch config",
+	"cmd/iosmem/targetsrc.go":         "measurement tool's build overlay",
+	"cmd/iosmem/target/main.go":       "measurement tool output, from code overlaid onto trees that may predate fileperm",
+	"cmd/iosmem/target/sampler.go":    "measurement tool output, from code overlaid onto trees that may predate fileperm",
 }
 
 // TestFileModesComeFromFileperm fails when non-test code passes a function in
