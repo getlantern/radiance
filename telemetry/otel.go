@@ -62,25 +62,8 @@ func Initialize(deviceID string, configResponse config.Config, pro bool) error {
 	initMutex.Lock()
 	defer initMutex.Unlock()
 
-	attrs := Attributes{
-		App:         "radiance",
-		DeviceID:    deviceID,
-		AppVersion:  rcommon.GetVersion(),
-		BuildCommit: rcommon.Commit,
-		BuildTime:   rcommon.BuildTime,
-		Platform:    rcommon.Platform,
-		GoVersion:   runtime.Version(),
-		OSName:      runtime.GOOS,
-		OSArch:      runtime.GOARCH,
-		GeoCountry:  configResponse.Country,
-		Pro:         pro,
-	}
-	if osStr, err := osversion.GetHumanReadable(); err == nil {
-		attrs.OSVersion = osStr
-	}
-
 	// App events follow only their own feature flag, not the consent setting.
-	setupAppEvents(attrs, configResponse)
+	setupAppEvents(configResponse)
 	if !settings.GetBool(settings.TelemetryKey) {
 		slog.Debug("Telemetry consent is off, skipping OpenTelemetry initialization")
 		return nil
@@ -103,6 +86,23 @@ func Initialize(deviceID string, configResponse config.Config, pro bool) error {
 	logTarget = nil
 	if err := stopLogUploadLocked(); err != nil {
 		slog.Error("Failed to stop log upload", "error", err)
+	}
+
+	attrs := Attributes{
+		App:         "radiance",
+		DeviceID:    deviceID,
+		AppVersion:  rcommon.GetVersion(),
+		BuildCommit: rcommon.Commit,
+		BuildTime:   rcommon.BuildTime,
+		Platform:    rcommon.Platform,
+		GoVersion:   runtime.Version(),
+		OSName:      runtime.GOOS,
+		OSArch:      runtime.GOARCH,
+		GeoCountry:  configResponse.Country,
+		Pro:         pro,
+	}
+	if osStr, err := osversion.GetHumanReadable(); err == nil {
+		attrs.OSVersion = osStr
 	}
 
 	shutdown, err := setupOTelSDK(context.Background(), attrs, configResponse)
@@ -141,7 +141,7 @@ func CloseContext(ctx context.Context) error {
 	if err := stopLogUploadLocked(); err != nil {
 		errs = errors.Join(errs, err)
 	}
-	errs = errors.Join(errs, shutdownAppEvents(ctx))
+	errs = errors.Join(errs, shutdownAppEvents())
 	otel.SetTracerProvider(traceNoop.NewTracerProvider())
 	otel.SetMeterProvider(metricNoop.NewMeterProvider())
 	return errs

@@ -1239,9 +1239,9 @@ func (r *LocalBackend) startTelemetry() error {
 	}
 	// subscribe to config changes to update telemetry config
 	r.telemetryCfgSub = events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
-		if evt.Old != nil && reflect.DeepEqual(evt.Old.OTEL, evt.New.OTEL) &&
-			reflect.DeepEqual(evt.Old.Features, evt.New.Features) {
-			// no changes to telemetry config, no need to update
+		if evt.Old != nil && reflect.DeepEqual(evt.Old.OTEL, evt.New.OTEL) {
+			// Not Initialize: it would replace the meter provider under the connection observer.
+			telemetry.UpdateAppEvents(*evt.New)
 			return
 		}
 		if err := telemetry.Initialize(r.deviceID, *evt.New, settings.IsPro()); err != nil {

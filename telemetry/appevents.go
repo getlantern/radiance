@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"regexp"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -14,8 +16,10 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/getlantern/common"
 	semconv "github.com/getlantern/semconv"
 
+	rcommon "github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/config"
 )
 
@@ -33,16 +37,24 @@ var (
 	// No digits, so a name can't carry a numeric ID.
 	appEventNamePattern = regexp.MustCompile(`^[a-z][a-z_]*(\.[a-z][a-z_]*)*$`)
 
-	// nil while app events are disabled.
+	// Nil while app events are off.
 	appEventProvider atomic.Pointer[sdktrace.TracerProvider]
+
+	// What the running pipeline was built from. Guarded by initMutex.
+	appEventSource appEventSettings
 )
+
+type appEventSettings struct {
+	country string
+	otel    common.OTEL
+}
 
 // ErrInvalidAppEvent means an [AppEvent] has a malformed name; a retry fails the same way.
 var ErrInvalidAppEvent = errors.New("invalid app event")
 
 // AppEvent is one step a user took in the client UI, such as viewing the paywall.
 //
-// Name is lowercase dotted words without digits, at most 64 bytes. Attributes are exported
+// Name is dotted lowercase words (letters and _), at most 64 bytes. Attributes are exported
 // unvalidated, so they must hold only values many users share.
 type AppEvent struct {
 	Name       string            `json:"name"`
@@ -83,32 +95,55 @@ func appEventResource(a Attributes) *resource.Resource {
 	)
 }
 
-// setupAppEvents replaces any running pipeline, leaving none when the flag or OTEL endpoint is
-// unset.
-func setupAppEvents(attributes Attributes, cfg config.Config) {
-	ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
-	defer cancel()
-	if err := shutdownAppEvents(ctx); err != nil {
-		slog.Warn("Failed to shutdown app event pipeline", "error", err)
-	}
-
-	if !cfg.Features[appEventsFeature] || cfg.OTEL.Endpoint == "" {
-		slog.Debug("App events disabled or no otel endpoint, skipping app event initialization")
-		return
-	}
-
-	provider, _, err := newTracerProvider(ctx, appEventResource(attributes), cfg.OTEL, sdktrace.AlwaysSample())
-	if err != nil {
-		slog.Error("Failed to initialize app events", "error", err)
-		return
-	}
-	appEventProvider.Store(provider)
-	slog.Info("App events initialized")
+// UpdateAppEvents applies cfg to the app event pipeline without touching the rest of telemetry.
+func UpdateAppEvents(cfg config.Config) {
+	initMutex.Lock()
+	defer initMutex.Unlock()
+	setupAppEvents(cfg)
 }
 
-func shutdownAppEvents(ctx context.Context) error {
-	if provider := appEventProvider.Swap(nil); provider != nil {
-		return provider.Shutdown(ctx)
+// setupAppEvents keeps the running pipeline while flag, country and OTEL are unchanged; a failed
+// rebuild leaves none.
+func setupAppEvents(cfg config.Config) {
+	var next *sdktrace.TracerProvider
+	if cfg.Features[appEventsFeature] && cfg.OTEL.Endpoint != "" {
+		source := appEventSettings{country: cfg.Country, otel: cfg.OTEL}
+		if appEventProvider.Load() != nil && reflect.DeepEqual(source, appEventSource) {
+			return
+		}
+		res := appEventResource(Attributes{
+			AppVersion: rcommon.GetVersion(),
+			Platform:   rcommon.Platform,
+			OSName:     runtime.GOOS,
+			GeoCountry: cfg.Country,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
+		defer cancel()
+		provider, _, err := newTracerProvider(ctx, res, cfg.OTEL, sdktrace.AlwaysSample())
+		if err != nil {
+			slog.Error("Failed to initialize app events", "error", err)
+		} else {
+			next, appEventSource = provider, source
+			slog.Info("App events initialized")
+		}
 	}
-	return nil
+	// Swapped in before the old pipeline drains, so events recorded meanwhile aren't dropped.
+	if err := shutdownAppEventProvider(appEventProvider.Swap(next)); err != nil {
+		slog.Warn("Failed to shutdown app event pipeline", "error", err)
+	}
+}
+
+func shutdownAppEvents() error {
+	return shutdownAppEventProvider(appEventProvider.Swap(nil))
+}
+
+func shutdownAppEventProvider(provider *sdktrace.TracerProvider) error {
+	if provider == nil {
+		return nil
+	}
+	// Not a caller's context: Shutdown gives up on an expired one and can't be retried, which
+	// would leave the exporter running.
+	ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
+	defer cancel()
+	return provider.Shutdown(ctx)
 }

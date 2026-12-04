@@ -27,7 +27,7 @@ func recordInMemory(t *testing.T, a Attributes) *tracetest.InMemoryExporter {
 	t.Helper()
 	mem := tracetest.NewInMemoryExporter()
 	appEventProvider.Store(sdktrace.NewTracerProvider(sdktrace.WithSyncer(mem), sdktrace.WithResource(appEventResource(a))))
-	t.Cleanup(func() { _ = shutdownAppEvents(context.Background()) })
+	t.Cleanup(func() { _ = shutdownAppEvents() })
 	return mem
 }
 
@@ -93,7 +93,7 @@ func TestRecordAppEventRejectsMalformedNames(t *testing.T) {
 }
 
 func TestRecordAppEventDropsEventsWhileDisabled(t *testing.T) {
-	require.NoError(t, shutdownAppEvents(context.Background()))
+	require.NoError(t, shutdownAppEvents())
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
 	require.ErrorIs(t, RecordAppEvent(AppEvent{Name: "Not Valid"}), ErrInvalidAppEvent, "a disabled recorder still validates")
 }
@@ -103,22 +103,22 @@ func appEventsRunning() bool {
 }
 
 func TestSetupAppEventsNeedsAnEndpointAndOnlyItsOwnFeature(t *testing.T) {
-	t.Cleanup(func() { _ = shutdownAppEvents(context.Background()) })
+	t.Cleanup(func() { _ = shutdownAppEvents() })
 
-	setupAppEvents(Attributes{}, eventsOn())
+	setupAppEvents(eventsOn())
 	assert.True(t, appEventsRunning())
 
 	tracesOff := eventsOn()
 	tracesOff.Features[common.TRACES] = false
-	setupAppEvents(Attributes{}, tracesOff)
+	setupAppEvents(tracesOff)
 	assert.True(t, appEventsRunning(), "otel.traces does not gate app events")
 
 	noEndpoint := eventsOn()
 	noEndpoint.OTEL.Endpoint = ""
-	setupAppEvents(Attributes{}, noEndpoint)
+	setupAppEvents(noEndpoint)
 	assert.False(t, appEventsRunning())
 
-	setupAppEvents(Attributes{}, config.Config{OTEL: eventsOn().OTEL})
+	setupAppEvents(config.Config{OTEL: eventsOn().OTEL})
 	assert.False(t, appEventsRunning(), "a missing flag means off")
 }
 
@@ -127,9 +127,43 @@ func TestSetupAppEventsShutsDownWhenTheFlagTurnsOff(t *testing.T) {
 
 	off := eventsOn()
 	off.Features[appEventsFeature] = false
-	setupAppEvents(Attributes{}, off)
+	setupAppEvents(off)
 
 	assert.False(t, appEventsRunning())
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
 	assert.Empty(t, mem.GetSpans())
+}
+
+func TestSetupAppEventsRebuildsOnlyWhenItsInputsChange(t *testing.T) {
+	t.Cleanup(func() { _ = shutdownAppEvents() })
+
+	setupAppEvents(eventsOn())
+	first := appEventProvider.Load()
+	require.NotNil(t, first)
+
+	otherFlag := eventsOn()
+	otherFlag.Features[common.GCP] = true
+	setupAppEvents(otherFlag)
+	assert.Same(t, first, appEventProvider.Load(), "an unrelated flag keeps the pipeline")
+
+	moved := eventsOn()
+	moved.Country = "IR"
+	setupAppEvents(moved)
+	second := appEventProvider.Load()
+	require.NotNil(t, second)
+	assert.NotSame(t, first, second, "a new country rebuilds the resource")
+}
+
+func TestCloseContextShutsDownAppEventsOnAnExpiredContext(t *testing.T) {
+	mem := recordInMemory(t, Attributes{})
+	provider := appEventProvider.Load()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = CloseContext(ctx)
+
+	assert.False(t, appEventsRunning())
+	_, span := provider.Tracer("test").Start(context.Background(), "after_close")
+	span.End()
+	assert.Empty(t, mem.GetSpans(), "the provider's processors were shut down")
 }
