@@ -1,0 +1,81 @@
+name: iOS memory
+
+# Measures the iOS extension's memory footprint for a pull request's head and
+# its base in the iOS simulator (cmd/iosmem), and fails when the head regresses.
+# It takes about 25 minutes of a macOS runner, so it runs only on request: label
+# a pull request "ios-memory", or dispatch it with the refs to compare.
+on:
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Baseline ref
+        required: true
+        default: main
+      head:
+        description: Candidate ref
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'ios-memory') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ios-memory'))
+    # At job level, so a run whose job is skipped cancels nothing.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.head }}
+          path: head
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.base }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: head/go.mod
+          cache-dependency-path: |
+            head/go.sum
+            base/go.sum
+
+      # The head's iosmem measures both trees, so both use the same scenario,
+      # servers and target code.
+      - name: Build iosmem
+        working-directory: head
+        run: go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
+
+      - name: Build simulator targets
+        run: |
+          "$RUNNER_TEMP/iosmem" build -src base -o "$RUNNER_TEMP/target-base"
+          "$RUNNER_TEMP/iosmem" build -src head -o "$RUNNER_TEMP/target-head"
+
+      - name: Compare
+        run: |
+          status=0
+          sudo "$RUNNER_TEMP/iosmem" compare -a "$RUNNER_TEMP/target-base" -b "$RUNNER_TEMP/target-head" \
+            -runs 5 -out iosmem-out || status=$?
+          if [ -f iosmem-out/report.txt ]; then
+            { echo '```'; cat iosmem-out/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iosmem-out
+          path: iosmem-out
+          if-no-files-found: ignore
