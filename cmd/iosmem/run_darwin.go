@@ -65,6 +65,9 @@ func cmdRun(args []string) error {
 	if rc.device, err = bootDevice(*device); err != nil {
 		return err
 	}
+	if err := warmUp(rc.device, rc.target); err != nil {
+		return err
+	}
 	for i := 1; i <= *runs; i++ {
 		rc.outDir = filepath.Join(*out, fmt.Sprintf("run-%d", i))
 		progressf("run %d of %d", i, *runs)
@@ -288,10 +291,10 @@ type ctl struct {
 	r    *bufio.Reader
 }
 
-// targetConnectTimeout is how long acceptCtl waits. A target normally connects
-// within a second, but its first launch in a freshly booted CI simulator has
-// taken over a minute.
-const targetConnectTimeout = 3 * time.Minute
+// targetConnectTimeout bounds a target's launch, in a warm-up or a run. A
+// target normally starts within seconds, but its first launch in a freshly
+// booted CI simulator can take minutes.
+const targetConnectTimeout = 5 * time.Minute
 
 // acceptCtl waits for the target to connect, or for it to exit first, in
 // which case *exitErr holds why.

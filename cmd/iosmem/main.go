@@ -12,6 +12,7 @@
 //	iosmem build -src DIR -o FILE           build the simulator target from a radiance tree
 //	sudo iosmem run -target FILE [-runs N]  measure one build
 //	sudo iosmem compare -a FILE -b FILE     measure two builds alternately and judge the difference
+//	iosmem boot                             start booting the simulator, without waiting
 package main
 
 import (
@@ -31,6 +32,8 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "compare":
 		err = cmdCompare(os.Args[2:])
+	case "boot":
+		err = cmdBoot(os.Args[2:])
 	case "servers":
 		err = cmdServers(os.Args[2:])
 	default:
@@ -43,6 +46,6 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: iosmem build|run|compare [flags]; see go doc ./cmd/iosmem")
+	fmt.Fprintln(os.Stderr, "usage: iosmem build|run|compare|boot [flags]; see go doc ./cmd/iosmem")
 	os.Exit(2)
 }
