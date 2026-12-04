@@ -5,13 +5,13 @@
 // It runs the GOOS=ios backend in the iOS simulator on a real utun, against
 // local samizdat servers, drives traffic through it from the host, and records
 // phys_footprint, the figure jetsam enforces. It needs macOS with Xcode's iOS
-// simulator, and iosmem-tund (cmd/iosmem/tund) installed per README.md.
+// simulator, and run and compare need sudo to create the utun; see README.md.
 //
 // Usage:
 //
-//	iosmem build -src DIR -o FILE      build the simulator target from a radiance tree
-//	iosmem run -target FILE [-runs N]  measure one build
-//	iosmem compare -a FILE -b FILE     measure two builds alternately and judge the difference
+//	iosmem build -src DIR -o FILE           build the simulator target from a radiance tree
+//	sudo iosmem run -target FILE [-runs N]  measure one build
+//	sudo iosmem compare -a FILE -b FILE     measure two builds alternately and judge the difference
 package main
 
 import (

@@ -52,6 +52,9 @@ func cmdServers(args []string) error {
 	listen := fs.String("listen", "127.0.0.1", "IP the servers listen on")
 	verbose := fs.Bool("v", false, "log every proxied connection")
 	fs.Parse(args)
+	if os.Geteuid() == 0 {
+		return errors.New("servers must not run as root")
+	}
 
 	sink, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

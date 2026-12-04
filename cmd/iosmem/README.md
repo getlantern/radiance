@@ -24,36 +24,14 @@ Each run follows the pattern of a jetsam kill seen in the field:
 
 You need an Apple silicon Mac with Xcode, an iOS simulator runtime and Go.
 
-Creating a utun needs root, so a small helper does it and hands the descriptor
-back. Install the helper:
+`iosmem run` and `iosmem compare` need root to create the utun the target
+reads, so run them with `sudo`. They create the utun, then run again as you,
+so the simulator, the servers and the builds under test never run as root, and
+the results are owned by you. 
 
-```sh
-go build -o /tmp/iosmem-tund ./cmd/iosmem/tund
-sudo install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
-sudo install -o root -g wheel -m 0755 /tmp/iosmem-tund /Library/PrivilegedHelperTools/iosmem-tund
-```
-
-Every directory above the helper must be owned by root and not writable by
-you, or replacing the helper would let you run anything as root. That rules
-out `/usr/local` on an Intel Mac with Homebrew.
-
-`iosmem run` and `iosmem compare` run the helper through `sudo` once, at the
-start, and every run of the command shares that utun. `sudo` asks for your
-password then. To run without a terminal, for example `ssh host '...'`
-without `-t` or from a script, allow the helper to run without a password:
-
-```sh
-echo "$USER ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/iosmem-tund \"\"" | sudo tee /etc/sudoers.d/iosmem-tund
-sudo visudo -cf /etc/sudoers.d/iosmem-tund
-```
-
-The rule lets any process running as you get a utun without a password, and
-with it write IP packets into the host's network stack and read traffic sent
-to 198.18.0.0/15. Install it only on a machine where that is acceptable.
-
-The helper refuses to run if IPv4 or IPv6 forwarding is on, or if anything
-already uses 10.10.1.1 or 10.10.1.2. A connected Lantern VPN uses them, so
-disconnect it first.
+They refuse to run if IPv4 or IPv6 forwarding is on, or if a network the host
+is on already contains 10.10.1.1 or 10.10.1.2. A connected Lantern VPN's does,
+so disconnect it first.
 
 ## Comparing two builds
 
@@ -62,7 +40,7 @@ go build -o iosmem ./cmd/iosmem
 git worktree add ../radiance-main main
 ./iosmem build -src ../radiance-main -o target-main
 ./iosmem build -src . -o target-head
-./iosmem compare -a target-main -b target-head
+sudo ./iosmem compare -a target-main -b target-head
 ```
 
 `compare` alternates A and B runs, five of each by default, which takes about
@@ -92,7 +70,7 @@ Connections count because memmon defends the limit by refusing new ones and
 closing open ones. A build that uses more memory can therefore show a *lower*
 burst peak and serve fewer of the burst's connections.
 
-To measure one build, use `iosmem run -target FILE`.
+To measure one build, use `sudo iosmem run -target FILE`.
 
 To measure a server-side change, such as a samizdat setting, build `iosmem`
 against the changed module with `go build -modfile`. Then pass that binary as

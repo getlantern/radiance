@@ -13,9 +13,9 @@ import (
 
 // tunDNS is the DNS server address sing-box gives the TUN: the address after
 // the TUN's own in its /30.
-const tunDNS = "10.10.1.2:53"
+const tunDNS = utunPeerAddr + ":53"
 
-var fakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
+var fakeIPRange = netip.MustParsePrefix(utunFakeIPRange)
 
 // scenario drives the target through a connected tunnel that has carried
 // traffic, then a sub-second burst of connections to one domain.

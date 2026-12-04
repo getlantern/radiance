@@ -43,6 +43,11 @@ endif
 .PHONY: build
 build: build-daemon build-cli
 
+.PHONY: build-iosmem
+build-iosmem:
+	go build -o bin/iosmem ./cmd/iosmem
+	bin/iosmem build -src $(or $(src),.) -o $(or $(out),bin/iosmem-target)
+
 # install* recipes compile binaries into $GOBIN. They do NOT register
 # lanternd as a system service — use `lanternd install` for that.
 .PHONY: install-daemon

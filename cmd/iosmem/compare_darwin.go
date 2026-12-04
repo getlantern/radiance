@@ -11,6 +11,9 @@ import (
 )
 
 func cmdCompare(args []string) error {
+	if os.Geteuid() == 0 {
+		return asSudoUser()
+	}
 	fs := flag.NewFlagSet("compare", flag.ExitOnError)
 	rc, device := runFlags(fs)
 	a := fs.String("a", "", "baseline simulator target")
@@ -29,8 +32,7 @@ func cmdCompare(args []string) error {
 		return errors.New("-runs must be at least 2 to estimate an interval")
 	}
 	var err error
-	progressf("creating the utun with %s through sudo", rc.tund)
-	if rc.tun, _, err = openUTUN(rc.tund); err != nil {
+	if rc.tun, err = inheritedUTUN(); err != nil {
 		return err
 	}
 	defer unix.Close(rc.tun)

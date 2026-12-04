@@ -10,7 +10,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox"
 )
 
-// The TUN the host's iosmem-tund builds. OpenTun refuses options that differ,
+// The TUN the host's iosmem creates. OpenTun refuses options that differ,
 // so a change to radiance's iOS TUN fails the run instead of measuring an
 // interface the extension would not get.
 const (
@@ -34,7 +34,7 @@ type platform struct {
 
 func (p *platform) OpenTun(options libbox.TunOptions) (int32, error) {
 	if mtu := options.GetMTU(); mtu != tunMTU {
-		return -1, fmt.Errorf("TUN MTU %d, iosmem-tund builds %d", mtu, tunMTU)
+		return -1, fmt.Errorf("TUN MTU %d, iosmem creates %d", mtu, tunMTU)
 	}
 	addrs := options.GetInet4Address()
 	if !addrs.HasNext() {
@@ -42,7 +42,7 @@ func (p *platform) OpenTun(options libbox.TunOptions) (int32, error) {
 	}
 	a := addrs.Next()
 	if a.Address() != tunAddress || a.Prefix() != tunPrefix || addrs.HasNext() {
-		return -1, fmt.Errorf("TUN IPv4 %s/%d, iosmem-tund builds %s/%d", a.Address(), a.Prefix(), tunAddress, tunPrefix)
+		return -1, fmt.Errorf("TUN IPv4 %s/%d, iosmem creates %s/%d", a.Address(), a.Prefix(), tunAddress, tunPrefix)
 	}
 	return p.tunFD, nil
 }

@@ -56,11 +56,7 @@ jobs:
       # servers and target code.
       - name: Build iosmem
         working-directory: head
-        run: |
-          go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
-          go build -o "$RUNNER_TEMP/iosmem-tund" ./cmd/iosmem/tund
-          sudo install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
-          sudo install -o root -g wheel -m 0755 "$RUNNER_TEMP/iosmem-tund" /Library/PrivilegedHelperTools/iosmem-tund
+        run: go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
 
       - name: Build simulator targets
         run: |
@@ -70,7 +66,7 @@ jobs:
       - name: Compare
         run: |
           status=0
-          "$RUNNER_TEMP/iosmem" compare -a "$RUNNER_TEMP/target-base" -b "$RUNNER_TEMP/target-head" \
+          sudo "$RUNNER_TEMP/iosmem" compare -a "$RUNNER_TEMP/target-base" -b "$RUNNER_TEMP/target-head" \
             -runs 5 -out iosmem-out || status=$?
           if [ -f iosmem-out/report.txt ]; then
             { echo '```'; cat iosmem-out/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

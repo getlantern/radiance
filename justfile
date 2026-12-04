@@ -24,6 +24,10 @@ build-cli:
 
 build: build-daemon build-cli
 
+build-iosmem src="." out="bin/iosmem-target":
+    go build -o bin/iosmem ./cmd/iosmem
+    bin/iosmem build -src {{src}} -o {{out}}
+
 # install* recipes compile binaries into $GOBIN. They do NOT register
 # lanternd as a system service — use `lanternd install` for that.
 install-daemon:

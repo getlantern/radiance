@@ -23,7 +23,6 @@ import (
 type runConfig struct {
 	target     string
 	serversBin string
-	tund       string
 	tun        int
 	device     simDevice
 	servers    int
@@ -37,7 +36,6 @@ func runFlags(fs *flag.FlagSet) (*runConfig, *string) {
 	rc := &runConfig{scenario: defaultScenario}
 	self, _ := os.Executable()
 	fs.StringVar(&rc.serversBin, "servers-bin", self, "iosmem binary whose servers subcommand runs the samizdat servers")
-	fs.StringVar(&rc.tund, "tund", "/Library/PrivilegedHelperTools/iosmem-tund", "installed iosmem-tund")
 	fs.IntVar(&rc.servers, "servers", 6, "samizdat servers in the config")
 	fs.Uint64Var(&rc.limitMiB, "limit-mib", 50, "jetsam limit, in MiB of phys_footprint")
 	fs.StringVar(&rc.logLevel, "log-level", "info", "radiance log level")
@@ -47,6 +45,9 @@ func runFlags(fs *flag.FlagSet) (*runConfig, *string) {
 }
 
 func cmdRun(args []string) error {
+	if os.Geteuid() == 0 {
+		return asSudoUser()
+	}
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	rc, device := runFlags(fs)
 	fs.StringVar(&rc.target, "target", "", "simulator target built by iosmem build")
@@ -57,8 +58,7 @@ func cmdRun(args []string) error {
 		return errors.New("-target is required")
 	}
 	var err error
-	progressf("creating the utun with %s through sudo", rc.tund)
-	if rc.tun, _, err = openUTUN(rc.tund); err != nil {
+	if rc.tun, err = inheritedUTUN(); err != nil {
 		return err
 	}
 	defer unix.Close(rc.tun)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -25,6 +26,9 @@ func cmdBuild(args []string) error {
 	fs.Parse(args)
 	if *out == "" {
 		return fmt.Errorf("-o is required")
+	}
+	if os.Geteuid() == 0 {
+		return errors.New("run iosmem build without sudo")
 	}
 	if runtime.GOARCH != "arm64" {
 		return fmt.Errorf("building for the arm64 iOS simulator needs an Apple silicon Mac and an arm64 iosmem (this iosmem is %s)", runtime.GOARCH)
