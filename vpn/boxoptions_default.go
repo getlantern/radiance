@@ -179,6 +179,39 @@ func tunForeignSourceRule() O.Rule {
 	}
 }
 
+func tunForeignSourceDNSRules() []O.DNSRule {
+	if !common.IsWindows() {
+		return nil
+	}
+	return []O.DNSRule{tunForeignSourceDNSRule()}
+}
+
+// tunForeignSourceDNSRule rejects the queries tunForeignSourceRule never sees:
+// the TUN answers UDP sent to its DNS address itself, before route rules run.
+func tunForeignSourceDNSRule() O.DNSRule {
+	return O.DNSRule{
+		Type: C.RuleTypeLogical,
+		LogicalOptions: O.LogicalDNSRule{
+			RawLogicalDNSRule: O.RawLogicalDNSRule{
+				Mode: C.LogicalTypeAnd,
+				Rules: []O.DNSRule{
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultDNSRule{RawDefaultDNSRule: O.RawDefaultDNSRule{
+						Inbound: []string{inboundTag},
+					}}},
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultDNSRule{RawDefaultDNSRule: O.RawDefaultDNSRule{
+						SourceIPCIDR: []string{tunPrefix4.Masked().String(), tunPrefix6.Masked().String()},
+						Invert:       true,
+					}}},
+				},
+			},
+			DNSRuleAction: O.DNSRuleAction{
+				Action:        C.RuleActionTypeReject,
+				RejectOptions: O.RejectActionOptions{Method: C.RuleActionRejectMethodDefault},
+			},
+		},
+	}
+}
+
 // splitTunnelRuleSet has the side effect of creating the rule file on disk if absent.
 func splitTunnelRuleSet(basePath string) []O.RuleSet {
 	splitTunnelPath := newSplitTunnel(basePath, slog.Default()).ruleFile
