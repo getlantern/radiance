@@ -21,7 +21,7 @@ func openUTUN(tund string) (fd int, name string, err error) {
 	defer unix.Close(pair[0])
 	child := os.NewFile(uintptr(pair[1]), "iosmem-tund")
 	var stderr bytes.Buffer
-	cmd := exec.Command("sudo", "-n", tund)
+	cmd := exec.Command("sudo", tund)
 	cmd.Stdin, cmd.Stderr = child, &stderr
 	err = cmd.Start()
 	child.Close()
@@ -44,6 +44,9 @@ func openUTUN(tund string) (fd int, name string, err error) {
 	if err != nil || len(fds) != 1 {
 		return -1, "", fmt.Errorf("%s sent no descriptor", tund)
 	}
+	// Darwin can't receive a descriptor close-on-exec, and a child that inherits
+	// the utun keeps it up after iosmem exits.
+	unix.CloseOnExec(fds[0])
 	return fds[0], string(buf[:n]), nil
 }
 

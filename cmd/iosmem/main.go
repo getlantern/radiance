@@ -5,7 +5,7 @@
 // It runs the GOOS=ios backend in the iOS simulator on a real utun, against
 // local samizdat servers, drives traffic through it from the host, and records
 // phys_footprint, the figure jetsam enforces. It needs macOS with Xcode's iOS
-// simulator, and iosmem-tund (cmd/iosmem/tund) installed for passwordless sudo.
+// simulator, and iosmem-tund (cmd/iosmem/tund) installed per README.md.
 //
 // Usage:
 //

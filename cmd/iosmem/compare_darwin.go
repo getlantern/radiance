@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 func cmdCompare(args []string) error {
@@ -26,11 +28,15 @@ func cmdCompare(args []string) error {
 	if *runs < 2 {
 		return errors.New("-runs must be at least 2 to estimate an interval")
 	}
-	dev, err := bootDevice(*device)
-	if err != nil {
+	var err error
+	progressf("creating the utun with %s through sudo", rc.tund)
+	if rc.tun, _, err = openUTUN(rc.tund); err != nil {
 		return err
 	}
-	rc.device = dev
+	defer unix.Close(rc.tun)
+	if rc.device, err = bootDevice(*device); err != nil {
+		return err
+	}
 	sides := []struct {
 		label, target, servers string
 		results                []runResult
@@ -44,6 +50,7 @@ func cmdCompare(args []string) error {
 			cfg := *rc
 			cfg.target, cfg.serversBin = s.target, s.servers
 			cfg.outDir = filepath.Join(*out, fmt.Sprintf("%s-%d", s.label, i))
+			progressf("%s run %d of %d", s.label, i, *runs)
 			res, err := measure(cfg)
 			if err != nil {
 				return fmt.Errorf("%s run %d: %w", s.label, i, err)

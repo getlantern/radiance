@@ -24,6 +24,7 @@ type runConfig struct {
 	target     string
 	serversBin string
 	tund       string
+	tun        int
 	device     simDevice
 	servers    int
 	limitMiB   uint64
@@ -55,13 +56,18 @@ func cmdRun(args []string) error {
 	if rc.target == "" {
 		return errors.New("-target is required")
 	}
-	dev, err := bootDevice(*device)
-	if err != nil {
+	var err error
+	progressf("creating the utun with %s through sudo", rc.tund)
+	if rc.tun, _, err = openUTUN(rc.tund); err != nil {
 		return err
 	}
-	rc.device = dev
+	defer unix.Close(rc.tun)
+	if rc.device, err = bootDevice(*device); err != nil {
+		return err
+	}
 	for i := 1; i <= *runs; i++ {
 		rc.outDir = filepath.Join(*out, fmt.Sprintf("run-%d", i))
+		progressf("run %d of %d", i, *runs)
 		res, err := measure(*rc)
 		if err != nil {
 			return fmt.Errorf("run %d: %w", i, err)
@@ -69,6 +75,16 @@ func cmdRun(args []string) error {
 		fmt.Println(res.line())
 	}
 	return nil
+}
+
+// drainTUN discards packets queued on the shared utun while no target read it.
+func drainTUN(fd int) {
+	buf := make([]byte, 64<<10)
+	for range 4096 {
+		if _, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT); err != nil {
+			return
+		}
+	}
 }
 
 // measure performs one run and writes its samples, logs and result under
@@ -114,7 +130,7 @@ func measure(rc runConfig) (res runResult, err error) {
 		return res, err
 	}
 
-	tunFD, _, err := openUTUN(rc.tund)
+	tunFD, err := unix.FcntlInt(uintptr(rc.tun), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return res, err
 	}
@@ -154,7 +170,7 @@ func measure(rc runConfig) (res runResult, err error) {
 		close(exited)
 	}()
 	// Killing simctl spawn may not take the target with it, and a target left
-	// holding the TUN blocks every later run's iosmem-tund.
+	// holding the shared utun would read the next run's packets.
 	var pid int
 	defer func() {
 		select {
@@ -165,6 +181,12 @@ func measure(rc runConfig) (res runResult, err error) {
 			}
 			spawn.Process.Kill()
 			<-exited
+		}
+		if pid > 0 && !processGone(pid, 10*time.Second) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			if !processGone(pid, 10*time.Second) && err == nil {
+				err = fmt.Errorf("target %d still running after the run", pid)
+			}
 		}
 		copyLogs(filepath.Join(dataDir, "logs"), filepath.Join(rc.outDir, "logs"))
 	}()
@@ -183,6 +205,7 @@ func measure(rc runConfig) (res runResult, err error) {
 		return res, fmt.Errorf("target hello has no pid: %v", hello)
 	}
 	pid = int(p)
+	drainTUN(rc.tun)
 	if err := sendFD(c.conn, tunFD); err != nil {
 		return res, err
 	}
@@ -192,7 +215,7 @@ func measure(rc runConfig) (res runResult, err error) {
 		return res, fmt.Errorf("target start: %w", err)
 	}
 
-	load, err := rc.scenario.run(c)
+	load, err := rc.scenario.run(c, filepath.Base(rc.outDir))
 	res.Load = load
 	if err != nil {
 		c.do("quit", 30*time.Second)
@@ -342,4 +365,19 @@ func waitCtx(ctx context.Context, d time.Duration) {
 	case <-t.C:
 	case <-ctx.Done():
 	}
+}
+
+func processGone(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
+}
+
+func progressf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "iosmem: "+format+"\n", args...)
 }

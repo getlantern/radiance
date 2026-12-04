@@ -25,12 +25,24 @@ Each run follows the pattern of a jetsam kill seen in the field:
 You need an Apple silicon Mac with Xcode, an iOS simulator runtime and Go.
 
 Creating a utun needs root, so a small helper does it and hands the descriptor
-back. Install the helper and allow it to run with `sudo` without a password:
+back. Install the helper:
 
 ```sh
 go build -o /tmp/iosmem-tund ./cmd/iosmem/tund
 sudo install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
 sudo install -o root -g wheel -m 0755 /tmp/iosmem-tund /Library/PrivilegedHelperTools/iosmem-tund
+```
+
+Every directory above the helper must be owned by root and not writable by
+you, or replacing the helper would let you run anything as root. That rules
+out `/usr/local` on an Intel Mac with Homebrew.
+
+`iosmem run` and `iosmem compare` run the helper through `sudo` once, at the
+start, and every run of the command shares that utun. `sudo` asks for your
+password then. To run without a terminal, for example `ssh host '...'`
+without `-t` or from a script, allow the helper to run without a password:
+
+```sh
 echo "$USER ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/iosmem-tund \"\"" | sudo tee /etc/sudoers.d/iosmem-tund
 sudo visudo -cf /etc/sudoers.d/iosmem-tund
 ```
@@ -38,9 +50,6 @@ sudo visudo -cf /etc/sudoers.d/iosmem-tund
 The rule lets any process running as you get a utun without a password, and
 with it write IP packets into the host's network stack and read traffic sent
 to 198.18.0.0/15. Install it only on a machine where that is acceptable.
-Every directory above the helper must be owned by root and not writable by
-you, or replacing the helper would let you run anything as root. That rules
-out `/usr/local` on an Intel Mac with Homebrew.
 
 The helper refuses to run if IPv4 or IPv6 forwarding is on, or if anything
 already uses 10.10.1.1 or 10.10.1.2. A connected Lantern VPN uses them, so

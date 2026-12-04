@@ -47,19 +47,20 @@ var defaultScenario = scenario{
 	drain:       10 * time.Second,
 }
 
-func (s scenario) run(c *ctl) (loadStats, error) {
+func (s scenario) run(c *ctl, label string) (loadStats, error) {
 	var st loadStats
 	var firstErr sync.Once
 	fail := func(err error) {
 		firstErr.Do(func() { st.FirstError = err.Error() })
 	}
 	ctx := context.Background()
-	phase := func(name string) error {
+	phase := func(name, detail string) error {
+		progressf("%s: %s%s", label, name, detail)
 		_, err := c.do("phase "+name, 10*time.Second)
 		return err
 	}
 
-	if err := phase("connect"); err != nil {
+	if err := phase("connect", ""); err != nil {
 		return st, err
 	}
 	if _, err := c.do("connect", 2*time.Minute); err != nil {
@@ -68,7 +69,7 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 	if err := waitConnected(c); err != nil {
 		return st, err
 	}
-	if err := phase("settle"); err != nil {
+	if err := phase("settle", fmt.Sprintf(" (%s)", s.settle)); err != nil {
 		return st, err
 	}
 	waitCtx(ctx, s.settle)
@@ -78,7 +79,7 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 		return st, err
 	}
 	sinkAddr := net.JoinHostPort(ip, "443")
-	if err := phase("warmup"); err != nil {
+	if err := phase("warmup", fmt.Sprintf(" (%s)", s.warmFor)); err != nil {
 		return st, err
 	}
 	wctx, cancel := context.WithTimeout(ctx, s.warmFor)
@@ -105,12 +106,12 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 	wg.Wait()
 	cancel()
 
-	if err := phase("idle"); err != nil {
+	if err := phase("idle", fmt.Sprintf(" (%s)", s.idle)); err != nil {
 		return st, err
 	}
 	waitCtx(ctx, s.idle)
 
-	if err := phase("burst"); err != nil {
+	if err := phase("burst", fmt.Sprintf(" (%d connections)", s.burstConns)); err != nil {
 		return st, err
 	}
 	step := s.burstSpread / time.Duration(max(s.burstConns-1, 1))
@@ -137,7 +138,7 @@ func (s scenario) run(c *ctl) (loadStats, error) {
 	}
 	wg.Wait()
 
-	if err := phase("drain"); err != nil {
+	if err := phase("drain", fmt.Sprintf(" (%s)", s.drain)); err != nil {
 		return st, err
 	}
 	waitCtx(ctx, s.drain)
