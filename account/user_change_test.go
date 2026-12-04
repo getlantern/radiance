@@ -57,10 +57,11 @@ func TestAccountChangesNotifyWithoutBackendWrappers(t *testing.T) {
 	expect(0)
 
 	token := mockJWT(t, map[string]any{"legacy_user_id": 789, "legacy_token": "oauth-token"})
-	require.NoError(t, a.OAuthDeviceLimitCallback(ctx, token))
-	expect(1)
-	require.NoError(t, a.OAuthDeviceLimitCallback(ctx, token))
+	require.ErrorIs(t, a.OAuthDeviceLimitCallback(ctx, token), ErrDeviceLimitClient)
 	expect(0)
+	_, err = a.NewUser(ctx)
+	require.NoError(t, err)
+	expect(1)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeProtoResponse(w, &protos.SignupResponse{LegacyID: 456, ProToken: "signup-token", Token: "jwt"})
