@@ -448,10 +448,9 @@ func (r *LocalBackend) Start() {
 		}
 	}()
 
-	if settings.GetBool(settings.TelemetryKey) {
-		if err := r.startTelemetry(); err != nil {
-			slog.Error("Failed to start telemetry", "error", err)
-		}
+	// Runs without consent too: Initialize itself holds back everything but app events.
+	if err := r.startTelemetry(); err != nil {
+		slog.Error("Failed to start telemetry", "error", err)
 	}
 	r.startVPNStatusListeners()
 	r.startReverse()
@@ -1149,12 +1148,12 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	}
 	// telemetry settings
 	if _, ok := diff[settings.TelemetryKey]; ok {
-		if settings.GetBool(settings.TelemetryKey) {
-			if err := r.startTelemetry(); err != nil {
-				slog.Error("Failed to start telemetry", "error", err)
-			}
-		} else {
+		if !settings.GetBool(settings.TelemetryKey) {
 			r.stopTelemetry()
+		}
+		// Without consent this only restarts app events.
+		if err := r.startTelemetry(); err != nil {
+			slog.Error("Failed to start telemetry", "error", err)
 		}
 	}
 
@@ -1240,11 +1239,9 @@ func (r *LocalBackend) startTelemetry() error {
 	}
 	// subscribe to config changes to update telemetry config
 	r.telemetryCfgSub = events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
-		if !settings.GetBool(settings.TelemetryKey) {
-			return
-		}
 		if evt.Old != nil && reflect.DeepEqual(evt.Old.OTEL, evt.New.OTEL) {
-			// no changes to telemetry config, no need to update
+			// Not Initialize: it would replace the meter provider under the connection observer.
+			telemetry.UpdateAppEvents(*evt.New)
 			return
 		}
 		if err := telemetry.Initialize(r.deviceID, *evt.New, settings.IsPro()); err != nil {

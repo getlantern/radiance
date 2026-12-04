@@ -24,6 +24,7 @@ import (
 	"github.com/getlantern/radiance/internal/hostaccess"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/peer"
+	"github.com/getlantern/radiance/telemetry"
 	"github.com/getlantern/radiance/unbounded"
 	clientmessage "github.com/getlantern/radiance/usermessage"
 	"github.com/getlantern/radiance/vpn"
@@ -136,6 +137,10 @@ const (
 
 	// Logs endpoint
 	logsStreamEndpoint = "/logs/stream"
+
+	// Fixed path: logger's anonymity skip matches it exactly, so the event name must stay in
+	// the body.
+	telemetryEventEndpoint = "/telemetry/event"
 
 	// Env endpoint (dev/testing)
 	envEndpoint = "/env"
@@ -355,6 +360,10 @@ func newLocalAPI(b *backend.LocalBackend, withAuth bool) *localapi {
 
 	// Logs (SSE, skip tracer)
 	mux.HandleFunc("GET "+logsStreamEndpoint, s.logsStreamHandler)
+
+	// Not traced: a span from the device-identified tracer at the same instant would tie
+	// the anonymous event to the device.
+	mux.HandleFunc("POST "+telemetryEventEndpoint, s.telemetryEventHandler)
 
 	// Env (dev/testing)
 	mux.HandleFunc(envEndpoint, traced(s.envHandler))
@@ -1494,6 +1503,19 @@ func (s *localapi) subscriptionPaymentRedirectURLHandler(w http.ResponseWriter, 
 		return
 	}
 	writeJSON(w, http.StatusOK, URLResponse{URL: u})
+}
+
+func (s *localapi) telemetryEventHandler(w http.ResponseWriter, r *http.Request) {
+	var e telemetry.AppEvent
+	if err := decodeJSON(r, &e); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := telemetry.RecordAppEvent(e); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *localapi) subscriptionPlansHandler(w http.ResponseWriter, r *http.Request) {
