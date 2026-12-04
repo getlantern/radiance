@@ -79,6 +79,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *testServer) {
 		salt:  make(map[string][]byte),
 		cache: make(map[string]string),
 		loginResponse: &protos.LoginResponse{
+			Success:        true,
 			LegacyUserData: &protos.LoginResponse_UserData{DeviceID: "deviceId"},
 		},
 	}
@@ -446,9 +447,11 @@ func TestDeleteAccount(t *testing.T) {
 
 func TestOAuthLoginUrl(t *testing.T) {
 	ac, _ := newTestClient(t)
+	require.NoError(t, settings.Set(settings.OAuthProviderKey, "apple"))
 	url, err := ac.OAuthLoginURL(context.Background(), "google")
 	assert.NoError(t, err)
 	assert.NotEmpty(t, url)
+	assert.Equal(t, "apple", settings.GetString(settings.OAuthProviderKey))
 }
 
 func TestOAuthLoginCallback(t *testing.T) {
@@ -463,10 +466,14 @@ func TestOAuthLoginCallback(t *testing.T) {
 	// Mock JWT with unverified signature — decodeJWT uses ParseUnverified so this succeeds.
 	mockToken := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJsZWdhY3lfdXNlcl9pZCI6MTIzNDUsImxlZ2FjeV90b2tlbiI6InRlc3QtdG9rZW4ifQ.test"
 
+	_, err := ac.OAuthLoginURL(t.Context(), "google")
+	require.NoError(t, err)
 	data, err := ac.OAuthLoginCallback(context.Background(), mockToken)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, data)
 	assert.Equal(t, mockToken, settings.GetString(settings.JwtTokenKey))
+	assert.Equal(t, "google", settings.GetString(settings.OAuthProviderKey))
+	assert.Empty(t, settings.GetString(settings.PendingOAuthProviderKey))
 	devices, err := settings.Devices()
 	require.NoError(t, err)
 	assert.Empty(t, devices)
@@ -498,9 +505,9 @@ func TestOAuthDeviceLimitCallback(t *testing.T) {
 		"legacy_token":   "test-token",
 	})
 	err := ac.OAuthDeviceLimitCallback(context.Background(), token)
-	assert.NoError(t, err)
-	assert.EqualValues(t, 12345, settings.GetInt64(settings.UserIDKey))
-	assert.Equal(t, "test-token", settings.GetString(settings.TokenKey))
+	require.ErrorIs(t, err, ErrDeviceLimitClient)
+	assert.Zero(t, settings.GetInt64(settings.UserIDKey))
+	assert.Empty(t, settings.GetString(settings.TokenKey))
 }
 
 func TestOAuthDeviceLimitCallback_InvalidToken(t *testing.T) {

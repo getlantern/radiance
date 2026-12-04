@@ -187,6 +187,7 @@ func TestLoginReplacesCachedFields(t *testing.T) {
 		LegacyUserData: &protos.LoginResponse_UserData{UserId: 123},
 	})
 	server.loginResponse = &UserData{
+		Success:        true,
 		LegacyID:       123,
 		LegacyUserData: &protos.LoginResponse_UserData{UserId: 123},
 	}

@@ -542,7 +542,7 @@ func (c *Client) NewUser(ctx context.Context) (*account.UserData, error) {
 // Login authenticates the user with email and password.
 func (c *Client) Login(ctx context.Context, email, password string) (*account.UserData, error) {
 	var userData account.UserData
-	err := c.doJSON(ctx, http.MethodPost, accountLoginEndpoint,
+	err := c.doJSON(ctx, http.MethodPost, accountScopedLoginEndpoint,
 		EmailPasswordRequest{Email: email, Password: password}, &userData)
 	if err != nil {
 		return nil, err
@@ -589,6 +589,16 @@ func (c *Client) UserDevices(ctx context.Context) ([]settings.Device, error) {
 func (c *Client) RemoveDevice(ctx context.Context, deviceID string) (*account.LinkResponse, error) {
 	var resp account.LinkResponse
 	if err := c.doJSON(ctx, http.MethodDelete, accountDevicesEndpoint+url.PathEscape(deviceID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// RemoveDeviceForLogin removes a device without activating the pending sign-in.
+func (c *Client) RemoveDeviceForLogin(ctx context.Context, deviceID string, auth account.DeviceLimitAuthorization) (*account.LinkResponse, error) {
+	var resp account.LinkResponse
+	req := deviceLimitRemovalRequest{DeviceID: deviceID, DeviceLimitAuthorization: auth}
+	if err := c.doJSON(ctx, http.MethodPost, accountDeviceLimitRemovalEndpoint, req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -673,7 +683,7 @@ func (c *Client) DeleteAccount(ctx context.Context, email, password string) (*ac
 func (c *Client) OAuthLoginURL(ctx context.Context, provider string) (string, error) {
 	var resp URLResponse
 	q := url.Values{"provider": {provider}}
-	err := c.doJSON(ctx, http.MethodGet, accountOAuthEndpoint+"?"+q.Encode(), nil, &resp)
+	err := c.doJSON(ctx, http.MethodGet, accountScopedOAuthEndpoint+"?"+q.Encode(), nil, &resp)
 	return resp.URL, err
 }
 
@@ -688,8 +698,9 @@ func (c *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*ac
 	return &userData, nil
 }
 
-// OAuthDeviceLimitCallback stores the account identity from a device-limit
-// OAuth callback token without logging the user in; see account.Client.OAuthDeviceLimitCallback.
+// OAuthDeviceLimitCallback rejects the legacy device-limit flow on updated backends.
+//
+// Deprecated: Use RemoveDeviceForLogin when a device is selected.
 func (c *Client) OAuthDeviceLimitCallback(ctx context.Context, oAuthToken string) error {
 	_, err := c.do(ctx, http.MethodPost, accountOAuthDeviceLimitEndpoint,
 		OAuthTokenRequest{OAuthToken: oAuthToken})
