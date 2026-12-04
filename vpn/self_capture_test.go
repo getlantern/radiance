@@ -14,15 +14,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
+	sbox "github.com/sagernet/sing-box"
 	A "github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/block"
 	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	box "github.com/getlantern/lantern-box"
 
 	"github.com/getlantern/radiance/common"
 )
@@ -37,6 +42,89 @@ func TestBaseRoutingRulesForeignSource(t *testing.T) {
 	for _, rule := range rules {
 		assert.NotEqual(t, tunForeignSourceRule(), rule, "the foreign-source rule is Windows-only")
 	}
+}
+
+func TestBuildOptionsForeignSourceDNS(t *testing.T) {
+	options, _ := testBoxOptions(t)
+	opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: options})
+	require.NoError(t, err)
+	if common.IsWindows() {
+		require.NotEmpty(t, opts.DNS.Rules)
+		assert.Equal(t, tunForeignSourceDNSRule(), opts.DNS.Rules[0], "the foreign-source DNS rule must precede every DNS rule")
+		return
+	}
+	for _, rule := range opts.DNS.Rules {
+		assert.NotEqual(t, tunForeignSourceDNSRule(), rule, "the foreign-source DNS rule is Windows-only")
+	}
+}
+
+func TestTunForeignSourceDNSRule(t *testing.T) {
+	noError := O.DNSRCode(dns.RcodeSuccess)
+	instance, err := sbox.New(sbox.Options{Context: box.Context(context.Background()), Options: O.Options{
+		Log: &O.LogOptions{Disabled: true},
+		DNS: &O.DNSOptions{RawDNSOptions: O.RawDNSOptions{Rules: []O.DNSRule{
+			tunForeignSourceDNSRule(),
+			{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultDNSRule{
+				RawDefaultDNSRule: O.RawDefaultDNSRule{QueryType: []O.DNSQueryType{O.DNSQueryType(dns.TypeA)}},
+				DNSRuleAction: O.DNSRuleAction{
+					Action:            C.RuleActionTypePredefined,
+					PredefinedOptions: O.DNSRouteActionPredefined{Rcode: &noError},
+				},
+			}},
+		}}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, instance.Start())
+	t.Cleanup(func() { instance.Close() })
+
+	tests := []struct {
+		name    string
+		inbound string
+		source  string
+		want    int
+	}{
+		{"physical IPv4 source", inboundTag, "192.168.3.24:137", dns.RcodeRefused},
+		{"physical IPv6 source", inboundTag, "[240e:38a::1]:5353", dns.RcodeRefused},
+		{"TUN IPv4 source", inboundTag, "10.10.1.1:50079", dns.RcodeSuccess},
+		{"TUN IPv6 source", inboundTag, "[fdfe:dcba:9876::1]:50080", dns.RcodeSuccess},
+		{"other inbound", tunnelProxyInboundTag, "192.168.3.24:137", dns.RcodeSuccess},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			query := new(dns.Msg)
+			query.SetQuestion("example.com.", dns.TypeA)
+			payload, err := query.Pack()
+			require.NoError(t, err)
+			replies := make(dnsReplyRecorder, 1)
+			instance.Router().HijackDNSPacket(t.Context(), payload, replies, A.InboundContext{
+				Inbound:     tt.inbound,
+				InboundType: C.TypeTun,
+				Network:     N.NetworkUDP,
+				Protocol:    C.ProtocolDNS,
+				Source:      M.ParseSocksaddr(tt.source),
+				Destination: M.ParseSocksaddr("10.10.1.2:53"),
+			})
+			select {
+			case reply := <-replies:
+				assert.Equal(t, dns.RcodeToString[tt.want], dns.RcodeToString[reply.Rcode])
+			case <-time.After(5 * time.Second):
+				t.Fatal("no DNS reply")
+			}
+		})
+	}
+}
+
+// dnsReplyRecorder is a packet writer that decodes each DNS reply written to it.
+type dnsReplyRecorder chan *dns.Msg
+
+func (r dnsReplyRecorder) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	defer buffer.Release()
+	var reply dns.Msg
+	if err := reply.Unpack(buffer.Bytes()); err != nil {
+		return err
+	}
+	r <- &reply
+	return nil
 }
 
 // outboundRecorder records the outbound each routed connection matched.
