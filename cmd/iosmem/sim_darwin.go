@@ -3,10 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -20,23 +17,6 @@ type simDevice struct {
 	State       string `json:"state"`
 	IsAvailable bool   `json:"isAvailable"`
 	runtime     string
-}
-
-// cmdBoot starts booting the simulator run and compare would use, without
-// waiting, so the boot can overlap other work.
-func cmdBoot(args []string) error {
-	fs := flag.NewFlagSet("boot", flag.ExitOnError)
-	device := fs.String("device", "", "simulator name or UDID (default: an iPhone on the newest iOS runtime)")
-	fs.Parse(args)
-	if os.Geteuid() == 0 {
-		return errors.New("run iosmem boot without sudo")
-	}
-	dev, err := findDevice(*device)
-	if err != nil {
-		return err
-	}
-	progressf("booting %s (%s)", dev.Name, dev.runtimeName())
-	return startBoot(dev)
 }
 
 // bootDevice returns the simulator findDevice picks once it has booted.

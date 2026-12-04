@@ -2,7 +2,7 @@ name: iOS memory
 
 # Measures the iOS extension's memory footprint for a pull request's head and
 # its base in the iOS simulator (cmd/iosmem), and fails when the head regresses.
-# It takes about 20 minutes of a macOS runner, so it runs only on request: label
+# It takes about 25 minutes of a macOS runner, so it runs only on request: label
 # a pull request "ios-memory", or dispatch it with the refs to compare. A
 # dispatch with head_only measures the head alone.
 on:
@@ -63,10 +63,6 @@ jobs:
       - name: Build iosmem
         working-directory: head
         run: go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
-
-      # The simulator finishes booting while the targets build.
-      - name: Start booting the simulator
-        run: '"$RUNNER_TEMP/iosmem" boot'
 
       - name: Build simulator targets
         run: |
