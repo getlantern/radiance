@@ -95,7 +95,7 @@ func TestRecordAppEventRejectsMalformedNames(t *testing.T) {
 func TestRecordAppEventDropsEventsWhileDisabled(t *testing.T) {
 	require.NoError(t, shutdownAppEvents(context.Background()))
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
-	require.NoError(t, RecordAppEvent(AppEvent{Name: "Not Valid"}), "a disabled recorder does not validate")
+	require.ErrorIs(t, RecordAppEvent(AppEvent{Name: "Not Valid"}), ErrInvalidAppEvent, "a disabled recorder still validates")
 }
 
 func appEventsRunning() bool {

@@ -1512,11 +1512,7 @@ func (s *localapi) telemetryEventHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := telemetry.RecordAppEvent(e); err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, telemetry.ErrInvalidAppEvent) {
-			status = http.StatusBadRequest
-		}
-		http.Error(w, err.Error(), status)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

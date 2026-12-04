@@ -759,9 +759,9 @@ func (c *Client) SubscriptionPaymentRedirectURL(ctx context.Context, data accoun
 	return resp.URL, err
 }
 
-// RecordAppEvent reports a client UI event; see [telemetry.RecordAppEvent]. While app events are
-// enabled a malformed event fails with a 400 [Error], and a daemon older than this endpoint
-// answers with a 404 [Error].
+// RecordAppEvent reports a client UI event; see [telemetry.RecordAppEvent]. A malformed
+// event fails with a 400 [Error], and a daemon older than this endpoint answers with a 404
+// [Error].
 func (c *Client) RecordAppEvent(ctx context.Context, e telemetry.AppEvent) error {
 	_, err := c.do(ctx, http.MethodPost, telemetryEventEndpoint, e)
 	return err

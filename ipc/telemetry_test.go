@@ -26,11 +26,8 @@ func TestTelemetryEventEndpoint(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusOK, w.Code, "a valid event is accepted while app events are disabled")
 
-	w = serveHelper(t, api, http.MethodPost, telemetryEventEndpoint, telemetry.AppEvent{
-		Name:       "funnel.plan_selected",
-		Attributes: map[string]string{"email": "a@example.com"},
-	})
-	assert.Equal(t, http.StatusOK, w.Code, "a disabled recorder does not validate")
+	w = serveHelper(t, api, http.MethodPost, telemetryEventEndpoint, telemetry.AppEvent{Name: "Not Valid"})
+	assert.Equal(t, http.StatusBadRequest, w.Code, "a malformed name is rejected while app events are disabled")
 
 	w = serveHelper(t, api, http.MethodGet, telemetryEventEndpoint, nil)
 	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
