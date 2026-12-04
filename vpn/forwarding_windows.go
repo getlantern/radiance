@@ -4,31 +4,12 @@ package vpn
 
 import (
 	"log/slog"
-	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/service"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
-
-type interfaceFamily struct {
-	luid   winipcfg.LUID
-	family winipcfg.AddressFamily
-}
-
-// forwardingGuard disables IP forwarding on the default interface while the
-// tunnel runs, since Windows ignores interface binding on an interface that
-// forwards and routes the tunnel's own egress back into the TUN. This breaks
-// Mobile Hotspot and Internet Connection Sharing until the tunnel closes.
-type forwardingGuard struct {
-	unregister []func()
-
-	mu       sync.Mutex
-	closed   bool
-	disabled map[interfaceFamily]string
-}
 
 func attachForwardingGuard(t *tunnel) {
 	network := service.FromContext[adapter.NetworkManager](t.ctx)
@@ -36,7 +17,7 @@ func attachForwardingGuard(t *tunnel) {
 		return
 	}
 	monitor := network.InterfaceMonitor()
-	guard := &forwardingGuard{disabled: make(map[interfaceFamily]string)}
+	guard := newForwardingGuard(winipcfgForwarding{})
 	element := monitor.RegisterCallback(guard.disableForwarding)
 	guard.unregister = append(guard.unregister, func() { monitor.UnregisterCallback(element) })
 	// The monitor reports only default interface changes, not forwarding
@@ -54,78 +35,35 @@ func attachForwardingGuard(t *tunnel) {
 	t.closers = append(t.closers, guard)
 }
 
-func (g *forwardingGuard) disableForwarding(defaultInterface *control.Interface, _ int) {
-	if defaultInterface == nil {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed {
-		return
-	}
-	luid, err := winipcfg.LUIDFromIndex(uint32(defaultInterface.Index))
-	if err != nil {
-		slog.Error("Failed to look up default interface", "interface", defaultInterface.Name, "error", err)
-		return
-	}
-	for _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {
-		row, err := luid.IPInterface(family)
-		if err != nil || !row.ForwardingEnabled {
-			continue
-		}
-		if err := setForwarding(luid, family, false); err != nil {
-			slog.Error("Failed to disable forwarding on default interface",
-				"interface", defaultInterface.Name, "family", familyName(family), "error", err)
-			continue
-		}
-		key := interfaceFamily{luid, family}
-		level := slog.LevelInfo
-		if _, loaded := g.disabled[key]; loaded {
-			level = slog.LevelDebug
-		}
-		g.disabled[key] = defaultInterface.Name
-		slog.Log(nil, level, "Disabled forwarding on default interface while the tunnel runs",
-			"interface", defaultInterface.Name, "family", familyName(family))
-	}
+type winipcfgForwarding struct{}
+
+func (winipcfgForwarding) luid(index int) (uint64, error) {
+	luid, err := winipcfg.LUIDFromIndex(uint32(index))
+	return uint64(luid), err
 }
 
-// Close restores forwarding where the guard disabled it. It must run after
-// the TUN closes, or the restored forwarding loops traffic back into it.
-func (g *forwardingGuard) Close() error {
-	for _, unregister := range g.unregister {
-		unregister()
+func (winipcfgForwarding) forwarding(key forwardingKey) (bool, error) {
+	row, err := winipcfg.LUID(key.luid).IPInterface(addressFamily(key))
+	if err != nil {
+		return false, err
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.closed = true
-	for key, name := range g.disabled {
-		if _, err := key.luid.IPInterface(key.family); err != nil {
-			continue
-		}
-		if err := setForwarding(key.luid, key.family, true); err != nil {
-			slog.Error("Failed to restore forwarding", "interface", name, "family", familyName(key.family), "error", err)
-			continue
-		}
-		slog.Info("Restored forwarding", "interface", name, "family", familyName(key.family))
-	}
-	clear(g.disabled)
-	return nil
+	return row.ForwardingEnabled, nil
 }
 
 // setForwarding changes only ForwardingEnabled: SetIpInterfaceEntry skips
 // every field InitializeIpInterfaceEntry leaves at its initial value.
-func setForwarding(luid winipcfg.LUID, family winipcfg.AddressFamily, enabled bool) error {
+func (winipcfgForwarding) setForwarding(key forwardingKey, enabled bool) error {
 	var row winipcfg.MibIPInterfaceRow
 	row.Init()
-	row.Family = family
-	row.InterfaceLUID = luid
+	row.Family = addressFamily(key)
+	row.InterfaceLUID = winipcfg.LUID(key.luid)
 	row.ForwardingEnabled = enabled
 	return row.Set()
 }
 
-func familyName(family winipcfg.AddressFamily) string {
-	if family == windows.AF_INET {
-		return "ipv4"
+func addressFamily(key forwardingKey) winipcfg.AddressFamily {
+	if key.ipv6 {
+		return windows.AF_INET6
 	}
-	return "ipv6"
+	return windows.AF_INET
 }
