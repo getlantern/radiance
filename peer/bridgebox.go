@@ -48,7 +48,7 @@ func NewBridgeBox(ctx context.Context, bridgeConfig string, count func(tag strin
 // newBridgeBox is NewBridgeBox with the box logging to base, through
 // bridgeLogFilter.
 func newBridgeBox(ctx context.Context, base slog.Handler, bridgeConfig string, count func(tag string, n int64)) (helper.BridgeBox, error) {
-	ctx = newBoxContextLoggingTo(ctx, bridgeLogFilter{Handler: base})
+	ctx = newBoxContextLoggingTo(ctx, bridgeLogFilter{Handler: base}, nil)
 	opts, err := bridgeBoxOptions(ctx, bridgeConfig)
 	if err != nil {
 		return nil, err

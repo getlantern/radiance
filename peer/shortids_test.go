@@ -764,7 +764,7 @@ func realSamizdatOptions(t *testing.T) string {
 // sing-box built by defaultBuildBoxService exposes lantern-box's samizdat
 // inbound, and its UpdateShortIDs is reachable.
 func TestSamizdatInbound_RealBox(t *testing.T) {
-	b, err := defaultBuildBoxService(context.Background(), realSamizdatOptions(t))
+	b, err := defaultBuildBoxService(context.Background(), realSamizdatOptions(t), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 	u, ok := samizdatInbound(b)

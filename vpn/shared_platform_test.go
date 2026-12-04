@@ -1,11 +1,18 @@
 package vpn
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/getlantern/radiance/common/env"
+	"github.com/getlantern/radiance/peer"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -208,6 +215,51 @@ func TestVPNClientSharesBoxPlatform(t *testing.T) {
 	require.NotNil(t, p)
 	assert.Same(t, p, c.BoxPlatform(), "one shared platform per client")
 	assert.Same(t, c.shared, c.boxPlatform, "the tunnel runs on the shared platform")
+}
+
+func TestPeerAndTunnelShareAndroidMonitor(t *testing.T) {
+	prev := sharePlatformMonitor
+	t.Cleanup(func() { sharePlatformMonitor = prev })
+	sharePlatformMonitor = func() bool { return true }
+	native := &monitorCapturePlatform{}
+	vpn := NewVPNClient(t.TempDir(), nil, native)
+
+	config, err := os.ReadFile("testdata/peer-monitor.json")
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /peer/register", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(peer.RegisterResponse{
+			RouteID: "test-route", ServerConfig: string(config),
+		}))
+	})
+	for _, path := range []string{"/peer/verify", "/peer/deregister"} {
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
+	t.Setenv(env.PeerExternalPort.String(), "44321")
+	client, err := peer.NewClient(peer.Config{
+		API:         peer.NewAPI(api.Client(), api.URL, "test-device"),
+		BoxPlatform: vpn.BoxPlatform(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() {
+		require.NoError(t, client.Stop(context.WithoutCancel(t.Context())))
+		assert.EqualValues(t, 1, native.starts.Load())
+		assert.EqualValues(t, 1, native.closes.Load())
+	})
+	require.EqualValues(t, 1, native.starts.Load())
+	t.Run("tunnel connects and disconnects while sharing", func(t *testing.T) {
+		_, forwarder := platformTunnel(t, vpn, native)
+		tunnelMonitor := vpn.tunnel.boxInstance.Network().InterfaceMonitor().(libbox.InterfaceUpdateListener)
+		require.True(t, vpn.shared.forwardsTo(forwarder, tunnelMonitor))
+		require.EqualValues(t, 1, native.starts.Load())
+		require.Zero(t, native.closes.Load())
+	})
+	require.Zero(t, native.closes.Load())
 }
 
 func TestSharedPlatformIgnoresARetiredForwarder(t *testing.T) {
