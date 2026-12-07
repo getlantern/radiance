@@ -332,7 +332,7 @@ func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, is
 			// Name the construction failure too: with every server dropped,
 			// "no outbounds" alone would hide why.
 			err = fmt.Errorf("%w: %w (after dropping a server that failed: %w)", errBuildOptions, err, lastDrop)
-			// start left the status at Connecting, or Restarting, for the retry.
+			// start left the status at Connecting for the retry.
 			c.setStatus(ErrorStatus, err)
 			return err
 		}
@@ -366,8 +366,8 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 			return nil
 		}
 		// buildAndStart drops the server and starts again, so the status stays
-		// at Connecting (or Restarting) rather than reporting a failure that
-		// is about to be retried.
+		// at Connecting rather than reporting a failure that is about to be
+		// retried.
 		if _, _, _, ok := unbuildableServer(boxOptions, options, err); ok {
 			return err
 		}
@@ -455,7 +455,7 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 			return traces.RecordError(ctx, err)
 		}
 		c.logger.Error("starting tunnel", "error", err)
-		// c.start already set ErrorStatus; the guard lets Restarting→ErrorStatus through.
+		// c.start already set ErrorStatus; the guard lets Connecting→ErrorStatus through.
 		return traces.RecordError(ctx, fmt.Errorf("starting tunnel: %w", err))
 	}
 	c.logger.Info("Tunnel restarted successfully")

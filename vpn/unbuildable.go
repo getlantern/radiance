@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	lbA "github.com/getlantern/lantern-box/adapter"
 	O "github.com/sagernet/sing-box/option"
 )
 
@@ -17,9 +18,10 @@ var unbuildable = regexp.MustCompile(`initialize (outbound|endpoint)\[(\d+)\]`)
 // boxOptions.Options and tag of the server whose construction err reports, for
 // a box built from options. It reports false when err names no outbound or
 // endpoint, names one the config didn't provide, such as a group the client
-// built, or names the server the user selected: connecting through another
-// server while the app shows the selected one would misreport the exit, so
-// that connect fails instead.
+// built, or names a server the user chose: the selected server, or a personal
+// proxy helper, which is the user's own rather than Lantern's config.
+// Connecting through another server while the app shows the user's choice
+// would misreport the exit, so that connect fails instead.
 func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kind string, index int, tag string, ok bool) {
 	if err == nil {
 		return "", 0, "", false
@@ -48,7 +50,7 @@ func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kin
 	default:
 		return "", 0, "", false
 	}
-	if index < 0 || tag == boxOptions.InitialServer {
+	if index < 0 || tag == boxOptions.InitialServer || lbA.IsHelperTag(tag) || lbA.IsReverseHelperTag(tag) {
 		return "", 0, "", false
 	}
 	return m[1], index, tag, true

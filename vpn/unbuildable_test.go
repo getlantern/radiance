@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	box "github.com/getlantern/lantern-box"
+	lbA "github.com/getlantern/lantern-box/adapter"
 	sbox "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
@@ -133,4 +134,12 @@ func TestWithoutUnbuildableServerKeepsASelectedServer(t *testing.T) {
 	require.True(t, ok, "a broken server the user didn't select is still dropped")
 	assert.Equal(t, []string{"good-1"}, serverTags(next))
 	assert.Equal(t, "good-1", next.InitialServer)
+}
+
+func TestUnbuildableServerNeverNamesAHelper(t *testing.T) {
+	helper := lbA.HelperTagPrefix + "0123456789ab"
+	bo := BoxOptions{Options: O.Options{Outbounds: []O.Outbound{shadowsocksServer(helper, "no-such-cipher")}}}
+	options := O.Options{Outbounds: bo.Options.Outbounds}
+	_, _, _, ok := unbuildableServer(bo, options, fmt.Errorf("initialize outbound[0]: boom"))
+	assert.False(t, ok, "a personal proxy helper is the user's own, never dropped")
 }
