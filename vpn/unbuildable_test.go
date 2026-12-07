@@ -138,8 +138,10 @@ func TestWithoutUnbuildableServerKeepsASelectedServer(t *testing.T) {
 
 func TestUnbuildableServerNeverNamesAHelper(t *testing.T) {
 	helper := lbA.HelperTagPrefix + "0123456789ab"
-	bo := BoxOptions{Options: O.Options{Outbounds: []O.Outbound{shadowsocksServer(helper, "no-such-cipher")}}}
-	options := O.Options{Outbounds: bo.Options.Outbounds}
-	_, _, _, ok := unbuildableServer(bo, options, fmt.Errorf("initialize outbound[0]: boom"))
-	assert.False(t, ok, "a personal proxy helper is the user's own, never dropped")
+	for _, tag := range []string{helper, lbA.ReverseHelperTag(helper)} {
+		bo := BoxOptions{Options: O.Options{Outbounds: []O.Outbound{shadowsocksServer(tag, "no-such-cipher")}}}
+		options := O.Options{Outbounds: bo.Options.Outbounds}
+		_, _, _, ok := unbuildableServer(bo, options, fmt.Errorf("initialize outbound[0]: boom"))
+		assert.False(t, ok, "a personal proxy helper is the user's own, never dropped: %s", tag)
+	}
 }
