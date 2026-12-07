@@ -283,12 +283,10 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 
 	c.logger.Info("Connecting VPN")
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
-	options, initialMode, err := buildOptions(boxOptions)
-	if err != nil {
-		return traces.RecordError(ctx, fmt.Errorf("failed to build options: %w", err))
-	}
-	if err := traces.RecordError(ctx, c.start(ctx, boxOptions, options, initialMode, false)); err != nil {
-		c.logger.Error("Failed to connect VPN", "error", err)
+	if err := traces.RecordError(ctx, c.buildAndStart(ctx, boxOptions, false)); err != nil {
+		if !errors.Is(err, errBuildOptions) {
+			c.logger.Error("Failed to connect VPN", "error", err)
+		}
 		return err
 	}
 	c.logger.Info("VPN connected successfully")
@@ -311,6 +309,33 @@ func (c *VPNClient) Disconnect() error {
 	}
 	c.logger.Info("VPN disconnected successfully")
 	return nil
+}
+
+// errBuildOptions marks a failure to build the box options, before any tunnel
+// was started.
+var errBuildOptions = errors.New("failed to build options")
+
+// buildAndStart builds the box options and starts the tunnel.
+//
+// sing-box aborts box construction on the first outbound or endpoint that fails
+// to build, so one malformed server in the config would keep the VPN from
+// starting at all, and on every retry, since the config is persisted
+// (engineering#3904). When construction fails on a server the config provided,
+// that server is dropped and the tunnel is built and started again without it.
+// Each pass drops one server, so this ends.
+func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, isRestart bool) error {
+	for {
+		options, initialMode, err := buildOptions(boxOptions)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errBuildOptions, err)
+		}
+		err = c.start(ctx, boxOptions, options, initialMode, isRestart)
+		next, dropped := withoutUnbuildableServer(boxOptions, options, err)
+		if !dropped {
+			return err
+		}
+		boxOptions = next
+	}
 }
 
 func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options option.Options, initialMode string, isRestart bool) error {
@@ -408,12 +433,11 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 		return traces.RecordError(ctx, fmt.Errorf("closing tunnel: %w", err))
 	}
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
-	options, initialMode, err := buildOptions(boxOptions)
-	if err != nil {
-		c.setStatus(ErrorStatus, err)
-		return traces.RecordError(ctx, fmt.Errorf("failed to build options: %w", err))
-	}
-	if err := c.start(ctx, boxOptions, options, initialMode, true); err != nil {
+	if err := c.buildAndStart(ctx, boxOptions, true); err != nil {
+		if errors.Is(err, errBuildOptions) {
+			c.setStatus(ErrorStatus, err)
+			return traces.RecordError(ctx, err)
+		}
 		c.logger.Error("starting tunnel", "error", err)
 		// c.start already set ErrorStatus; the guard lets Restarting→ErrorStatus through.
 		return traces.RecordError(ctx, fmt.Errorf("starting tunnel: %w", err))
