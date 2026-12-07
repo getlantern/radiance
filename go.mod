@@ -74,7 +74,7 @@ require (
 	github.com/getlantern/lantern-box v0.0.252
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
-	github.com/getlantern/samizdat v0.0.3-0.20261130141800-94be735a52bf
+	github.com/getlantern/samizdat v0.0.3-0.20261204112307-f5fc133e6364
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
 	github.com/getlantern/soar v0.2.6
 	github.com/goccy/go-yaml v1.19.0
