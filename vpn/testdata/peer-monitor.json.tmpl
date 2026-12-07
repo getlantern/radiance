@@ -1,4 +1,16 @@
 {
+  "inbounds": [{
+    "type": "samizdat",
+    "tag": "samizdat-in",
+    "listen": "127.0.0.1",
+    "listen_port": %d,
+    "private_key": "%x",
+    "short_ids": ["%x"],
+    "cert_pem": %q,
+    "key_pem": %q,
+    "masquerade_domain": "example.com",
+    "masquerade_addr": "%s"
+  }],
   "outbounds": [{"type": "direct", "tag": "direct"}],
   "route": {
     "rule_set": [
