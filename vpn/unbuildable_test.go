@@ -106,3 +106,24 @@ func TestWithoutUnbuildableServerOnlyDropsServers(t *testing.T) {
 	assert.Empty(t, serverTags(next))
 	assert.Equal(t, []string{"good-1"}, serverTags(bo), "the caller's options are left alone")
 }
+
+func TestWithoutUnbuildableServerFallsBackFromASelectedServer(t *testing.T) {
+	bo := BoxOptions{
+		BasePath:      t.TempDir(),
+		InitialServer: "bad-1",
+		Options: O.Options{Outbounds: []O.Outbound{
+			shadowsocksServer("good-1", "chacha20-ietf-poly1305"),
+			shadowsocksServer("bad-1", "no-such-cipher"),
+		}},
+	}
+	options, mode, err := buildOptions(bo)
+	require.NoError(t, err)
+	require.Equal(t, ManualSelectTag, mode)
+	next, ok := withoutUnbuildableServer(bo, options, constructOutbounds(t, options))
+	require.True(t, ok)
+	assert.Empty(t, next.InitialServer, "a selection of the dropped server falls back to auto-select")
+	options, mode, err = buildOptions(next)
+	require.NoError(t, err, "the rebuild must not fail on the missing selection")
+	assert.Equal(t, AutoSelectTag, mode)
+	require.NoError(t, constructOutbounds(t, options))
+}

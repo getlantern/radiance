@@ -324,10 +324,15 @@ var errBuildOptions = errors.New("failed to build options")
 // that server is dropped and the tunnel is built and started again without it.
 // Each pass drops one server, so this ends.
 func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, isRestart bool) error {
-	for {
+	for dropped := false; ; dropped = true {
 		options, initialMode, err := buildOptions(boxOptions)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errBuildOptions, err)
+			err = fmt.Errorf("%w: %w", errBuildOptions, err)
+			if dropped {
+				// start left the status at Connecting for the retry.
+				c.setStatus(ErrorStatus, err)
+			}
+			return err
 		}
 		err = c.start(ctx, boxOptions, options, initialMode, isRestart)
 		next, dropped := withoutUnbuildableServer(boxOptions, options, err)
@@ -357,6 +362,12 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 			c.setStatus(Connected, nil)
 			c.logger.Debug("Tunnel started")
 			return nil
+		}
+		// buildAndStart drops the server and starts again, so the status stays
+		// at Connecting rather than reporting a failure that is about to be
+		// retried.
+		if _, _, _, ok := unbuildableServer(boxOptions, options, err); ok {
+			return err
 		}
 		// Wintun derives the adapter's device identity from its name, so only a new
 		// name escapes the collision.
