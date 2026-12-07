@@ -284,9 +284,7 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 	c.logger.Info("Connecting VPN")
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
 	if err := traces.RecordError(ctx, c.buildAndStart(ctx, boxOptions, false)); err != nil {
-		if !errors.Is(err, errBuildOptions) {
-			c.logger.Error("Failed to connect VPN", "error", err)
-		}
+		c.logger.Error("Failed to connect VPN", "error", err)
 		return err
 	}
 	c.logger.Info("VPN connected successfully")
@@ -324,22 +322,26 @@ var errBuildOptions = errors.New("failed to build options")
 // that server is dropped and the tunnel is built and started again without it.
 // Each pass drops one server, so this ends.
 func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, isRestart bool) error {
-	for dropped := false; ; dropped = true {
+	var lastDrop error
+	for {
 		options, initialMode, err := buildOptions(boxOptions)
 		if err != nil {
-			err = fmt.Errorf("%w: %w", errBuildOptions, err)
-			if dropped {
-				// start left the status at Connecting for the retry.
-				c.setStatus(ErrorStatus, err)
+			if lastDrop == nil {
+				return fmt.Errorf("%w: %w", errBuildOptions, err)
 			}
+			// Name the construction failure too: with every server dropped,
+			// "no outbounds" alone would hide why.
+			err = fmt.Errorf("%w: %w (after dropping a server that failed: %w)", errBuildOptions, err, lastDrop)
+			// start left the status at Connecting, or Restarting, for the retry.
+			c.setStatus(ErrorStatus, err)
 			return err
 		}
 		err = c.start(ctx, boxOptions, options, initialMode, isRestart)
-		next, dropped := withoutUnbuildableServer(boxOptions, options, err)
-		if !dropped {
+		next, ok := withoutUnbuildableServer(boxOptions, options, err)
+		if !ok {
 			return err
 		}
-		boxOptions = next
+		boxOptions, lastDrop = next, err
 	}
 }
 
@@ -364,8 +366,8 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 			return nil
 		}
 		// buildAndStart drops the server and starts again, so the status stays
-		// at Connecting rather than reporting a failure that is about to be
-		// retried.
+		// at Connecting (or Restarting) rather than reporting a failure that
+		// is about to be retried.
 		if _, _, _, ok := unbuildableServer(boxOptions, options, err); ok {
 			return err
 		}
@@ -446,7 +448,10 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
 	if err := c.buildAndStart(ctx, boxOptions, true); err != nil {
 		if errors.Is(err, errBuildOptions) {
-			c.setStatus(ErrorStatus, err)
+			// buildAndStart already reported a build that failed after a drop.
+			if c.Status() != ErrorStatus {
+				c.setStatus(ErrorStatus, err)
+			}
 			return traces.RecordError(ctx, err)
 		}
 		c.logger.Error("starting tunnel", "error", err)

@@ -16,8 +16,10 @@ var unbuildable = regexp.MustCompile(`initialize (outbound|endpoint)\[(\d+)\]`)
 // unbuildableServer reports the kind ("outbound" or "endpoint"), position in
 // boxOptions.Options and tag of the server whose construction err reports, for
 // a box built from options. It reports false when err names no outbound or
-// endpoint, or names one the config didn't provide, such as a group the client
-// built: only a server is ever dropped.
+// endpoint, names one the config didn't provide, such as a group the client
+// built, or names the server the user selected: connecting through another
+// server while the app shows the selected one would misreport the exit, so
+// that connect fails instead.
 func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kind string, index int, tag string, ok bool) {
 	if err == nil {
 		return "", 0, "", false
@@ -46,7 +48,7 @@ func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kin
 	default:
 		return "", 0, "", false
 	}
-	if index < 0 {
+	if index < 0 || tag == boxOptions.InitialServer {
 		return "", 0, "", false
 	}
 	return m[1], index, tag, true
@@ -54,8 +56,7 @@ func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kin
 
 // withoutUnbuildableServer returns boxOptions without the server whose
 // construction err reports (see unbuildableServer), and whether it dropped
-// one. A selection of the dropped server falls back to auto-select, since the
-// manual selector can only start on a server that exists.
+// one.
 func withoutUnbuildableServer(boxOptions BoxOptions, options O.Options, err error) (BoxOptions, bool) {
 	kind, i, tag, ok := unbuildableServer(boxOptions, options, err)
 	if !ok {
@@ -68,9 +69,6 @@ func withoutUnbuildableServer(boxOptions BoxOptions, options O.Options, err erro
 	case "endpoint":
 		slog.Error("Dropping a server that can't be constructed", "type", boxOptions.Options.Endpoints[i].Type, "tag", tag, "error", err)
 		boxOptions.Options.Endpoints = slices.Delete(slices.Clone(boxOptions.Options.Endpoints), i, i+1)
-	}
-	if boxOptions.InitialServer == tag {
-		boxOptions.InitialServer = ""
 	}
 	return boxOptions, true
 }
