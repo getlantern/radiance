@@ -205,8 +205,12 @@ func TestResetNetworkForMonitorAllowsMonitorCallbacks(t *testing.T) {
 type monitorCapturePlatform struct {
 	libbox.PlatformInterface
 	listener atomic.Pointer[libbox.InterfaceUpdateListener]
+	starts   atomic.Int32
+	closes   atomic.Int32
 }
 
+func (*monitorCapturePlatform) LocalDNSTransport() libbox.LocalDNSTransport { return nil }
+func (*monitorCapturePlatform) IncludeAllNetworks() bool                    { return false }
 func (*monitorCapturePlatform) UseProcFS() bool                             { return false }
 func (*monitorCapturePlatform) UnderNetworkExtension() bool                 { return false }
 func (*monitorCapturePlatform) UsePlatformAutoDetectInterfaceControl() bool { return false }
@@ -214,10 +218,12 @@ func (*monitorCapturePlatform) GetInterfaces() (libbox.NetworkInterfaceIterator,
 	return nil, errors.New("no interfaces")
 }
 func (p *monitorCapturePlatform) StartDefaultInterfaceMonitor(l libbox.InterfaceUpdateListener) error {
+	p.starts.Add(1)
 	p.listener.Store(&l)
 	return nil
 }
-func (*monitorCapturePlatform) CloseDefaultInterfaceMonitor(libbox.InterfaceUpdateListener) error {
+func (p *monitorCapturePlatform) CloseDefaultInterfaceMonitor(libbox.InterfaceUpdateListener) error {
+	p.closes.Add(1)
 	return nil
 }
 func (*monitorCapturePlatform) RestartService() error { return nil }
