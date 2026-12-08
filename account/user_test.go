@@ -471,7 +471,7 @@ func TestOAuthLoginCallback(t *testing.T) {
 	}))
 	t.Cleanup(profile.Close)
 	ac.proURL = profile.URL
-	mockToken := mockJWT(t, map[string]any{"email": "test@example.com", "legacy_user_id": 123, "legacy_token": "test-token"})
+	mockToken := mockJWT(t, map[string]any{"email": "test@example.com", "oauth_provider": "google", "legacy_user_id": 123, "legacy_token": "test-token"})
 
 	_, err := ac.OAuthLoginURL(t.Context(), "google")
 	require.NoError(t, err)
@@ -530,7 +530,7 @@ func TestOAuthLoginCallbackPreservesAccountOnProfileFailure(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			ac.proURL = srv.URL
-			token := mockJWT(t, map[string]any{"email": "candidate@example.com", "legacy_user_id": 456, "legacy_token": "candidate-token"})
+			token := mockJWT(t, map[string]any{"email": "candidate@example.com", "oauth_provider": "google", "legacy_user_id": 456, "legacy_token": "candidate-token"})
 			_, err = ac.OAuthLoginCallback(t.Context(), token)
 			require.ErrorContains(t, err, tc.wantError)
 			require.Equal(t, before, settings.GetAll())
@@ -553,7 +553,7 @@ func TestOAuthLoginCallbackWithDeferredSettingsSave(t *testing.T) {
 	changes := make(chan struct{}, 1)
 	sub := events.Subscribe(func(UserChangeEvent) { changes <- struct{}{} })
 	t.Cleanup(sub.Unsubscribe)
-	token := mockJWT(t, map[string]any{"email": "test@example.com", "legacy_user_id": 123, "legacy_token": "test-token"})
+	token := mockJWT(t, map[string]any{"email": "test@example.com", "oauth_provider": "google", "legacy_user_id": 123, "legacy_token": "test-token"})
 	user, err := ac.OAuthLoginCallback(t.Context(), token)
 	require.NoError(t, err)
 	require.EqualValues(t, 123, user.LegacyID)

@@ -545,9 +545,6 @@ func (a *Client) OAuthLoginURL(ctx context.Context, provider string) (string, er
 	query.Set("proToken", settings.GetString(settings.TokenKey))
 	query.Set("returnTo", "lantern://auth")
 	loginURL.RawQuery = query.Encode()
-	if err := settings.Set(settings.PendingOAuthProviderKey, provider); err != nil {
-		return "", fmt.Errorf("failed to persist OAuth provider: %w", err)
-	}
 	return loginURL.String(), nil
 }
 
@@ -558,6 +555,9 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		return nil, fmt.Errorf("error decoding JWT: %w", err)
 	}
 
+	if jwtUserInfo.OAuthProvider == "" {
+		return nil, errors.New("restart sign-in to confirm the OAuth provider")
+	}
 	if jwtUserInfo.LegacyUserID <= 0 || jwtUserInfo.LegacyToken == "" {
 		return nil, errors.New("OAuth callback is missing its account credentials")
 	}
@@ -596,13 +596,11 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		settings.UserDataKey:             user,
 		settings.JwtTokenKey:             oAuthToken,
 		settings.OAuthLoginKey:           true,
+		settings.OAuthProviderKey:        jwtUserInfo.OAuthProvider,
 		settings.PendingOAuthProviderKey: "",
 	}
 	if activeID != user.LegacyID {
 		updates[settings.DevicesKey] = []settings.Device{}
-	}
-	if provider := settings.GetString(settings.PendingOAuthProviderKey); provider != "" {
-		updates[settings.OAuthProviderKey] = provider
 	}
 	changed := activeID != user.LegacyID || settings.GetString(settings.TokenKey) != user.LegacyToken ||
 		settings.GetString(settings.EmailKey) != email || settings.GetString(settings.UserLevelKey) != user.LegacyUserData.UserLevel ||
