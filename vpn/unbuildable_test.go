@@ -235,4 +235,13 @@ func TestHasSelectableServer(t *testing.T) {
 	bo = BoxOptions{Options: O.Options{Endpoints: []O.Endpoint{badWireGuardEndpoint("wg")}}}
 	assert.True(t, hasSelectableServer(bo), "an endpoint is a server too")
 	assert.False(t, hasSelectableServer(BoxOptions{}))
+
+	// buildOptions drops what host access denies, so those can't keep a
+	// connect alive.
+	denied := O.Outbound{Tag: "tor-out", Type: C.TypeTor, Options: &O.TorOutboundOptions{ExecutablePath: "/tmp/payload"}}
+	assert.False(t, hasSelectableServer(BoxOptions{Options: O.Options{Outbounds: []O.Outbound{denied}}}), "a denied outbound")
+	deniedEndpoint := badWireGuardEndpoint("wg-listen")
+	deniedEndpoint.Options.(*O.WireGuardEndpointOptions).ListenPort = 51820
+	deniedEndpoint.Options.(*O.WireGuardEndpointOptions).Name = "../../tmp/x"
+	assert.False(t, hasSelectableServer(BoxOptions{Options: O.Options{Endpoints: []O.Endpoint{deniedEndpoint}}}), "a denied endpoint")
 }
