@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/radiance/account"
 )
 
 func TestScopedSignInFailsClosedOnLegacyBackend(t *testing.T) {
@@ -26,4 +28,14 @@ func TestScopedSignInFailsClosedOnLegacyBackend(t *testing.T) {
 	require.True(t, IsNotFound(err))
 	_, err = client.OAuthLoginURL(t.Context(), "google")
 	require.True(t, IsNotFound(err))
+}
+
+func TestDeprecatedOAuthDeviceLimitCallbackDoesNotContactDaemon(t *testing.T) {
+	client := newClient()
+	client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("deprecated callback sent a request to the daemon")
+		return nil, nil
+	})
+	err := client.OAuthDeviceLimitCallback(t.Context(), "unused")
+	require.ErrorIs(t, err, account.ErrDeviceLimitClient)
 }

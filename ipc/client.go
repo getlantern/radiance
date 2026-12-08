@@ -698,13 +698,11 @@ func (c *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*ac
 	return &userData, nil
 }
 
-// OAuthDeviceLimitCallback rejects the legacy device-limit flow on updated backends.
+// OAuthDeviceLimitCallback returns account.ErrDeviceLimitClient without contacting the daemon.
 //
 // Deprecated: Use RemoveDeviceForLogin when a device is selected.
-func (c *Client) OAuthDeviceLimitCallback(ctx context.Context, oAuthToken string) error {
-	_, err := c.do(ctx, http.MethodPost, accountOAuthDeviceLimitEndpoint,
-		OAuthTokenRequest{OAuthToken: oAuthToken})
-	return err
+func (c *Client) OAuthDeviceLimitCallback(context.Context, string) error {
+	return account.ErrDeviceLimitClient
 }
 
 // DataCapInfo returns the current data cap information as a JSON string.
