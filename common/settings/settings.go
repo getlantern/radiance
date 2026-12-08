@@ -113,6 +113,13 @@ const (
 
 var ErrNotExist = errors.New("key does not exist")
 
+// DeferredSaveError means the change is visible in this process. A later write
+// will retry persisting it to disk.
+type DeferredSaveError struct{ cause error }
+
+func (e *DeferredSaveError) Error() string { return e.cause.Error() }
+func (e *DeferredSaveError) Unwrap() error { return e.cause }
+
 // errParseSettings marks a settings file that exists but isn't valid JSON. It
 // distinguishes a recoverable invalid file (quarantine + start from defaults)
 // from a genuine read failure, which stays fatal.
@@ -512,6 +519,7 @@ func mutateWith(produce func(next *koanf.Koanf) (map[string]pendingWrite, error)
 		for key, w := range updates {
 			k.pending[key] = w
 		}
+		saveErr = &DeferredSaveError{cause: saveErr}
 	} else {
 		k.pending = nil
 		k.resetOwed = false

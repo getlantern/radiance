@@ -11,8 +11,10 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/1Password/srp"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,7 @@ import (
 	"github.com/getlantern/radiance/account/protos"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/log"
 )
 
@@ -463,20 +466,111 @@ func TestOAuthLoginCallback(t *testing.T) {
 		LegacyUserData: &protos.LoginResponse_UserData{UserId: 456},
 	})
 
-	// Mock JWT with unverified signature — decodeJWT uses ParseUnverified so this succeeds.
-	mockToken := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJsZWdhY3lfdXNlcl9pZCI6MTIzNDUsImxlZ2FjeV90b2tlbiI6InRlc3QtdG9rZW4ifQ.test"
+	profile := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 123}})
+	}))
+	t.Cleanup(profile.Close)
+	ac.proURL = profile.URL
+	mockToken := mockJWT(t, map[string]any{"email": "test@example.com", "legacy_user_id": 123, "legacy_token": "test-token"})
 
 	_, err := ac.OAuthLoginURL(t.Context(), "google")
 	require.NoError(t, err)
+	observed := make(chan settings.Settings, 4)
+	sub := events.Subscribe(func(UserChangeEvent) { observed <- settings.GetAll() })
+	t.Cleanup(sub.Unsubscribe)
 	data, err := ac.OAuthLoginCallback(context.Background(), mockToken)
 	assert.NoError(t, err)
-	assert.NotEmpty(t, data)
+	require.NotNil(t, data)
+	assert.EqualValues(t, 123, data.LegacyID)
+	assert.Equal(t, "test-token", data.LegacyToken)
+	assert.Equal(t, data.LegacyToken, data.LegacyUserData.Token)
+	assert.Equal(t, "free", data.LegacyUserData.UserLevel)
+	assert.True(t, data.EmailConfirmed)
+	select {
+	case snapshot := <-observed:
+		assert.Equal(t, settings.GetAll(), snapshot)
+	case <-time.After(3 * time.Second):
+		t.Fatal("no account change after OAuth sign-in")
+	}
 	assert.Equal(t, mockToken, settings.GetString(settings.JwtTokenKey))
 	assert.Equal(t, "google", settings.GetString(settings.OAuthProviderKey))
 	assert.Empty(t, settings.GetString(settings.PendingOAuthProviderKey))
 	devices, err := settings.Devices()
 	require.NoError(t, err)
 	assert.Empty(t, devices)
+}
+
+func TestOAuthLoginCallbackPreservesAccountOnProfileFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		profileID int64
+		wantError string
+	}{
+		{"unavailable", http.StatusServiceUnavailable, 0, "503"},
+		{"different account", http.StatusOK, 789, "does not match"},
+		{"missing identity", http.StatusOK, 0, "no user data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ac, _ := newTestClient(t)
+			active, err := ac.NewUser(t.Context())
+			require.NoError(t, err)
+			_, err = ac.OAuthLoginURL(t.Context(), "google")
+			require.NoError(t, err)
+			before := settings.GetAll()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "456", r.Header.Get(common.UserIDHeader))
+				assert.Equal(t, "candidate-token", r.Header.Get(common.ProTokenHeader))
+				assert.Equal(t, active.LegacyID, settings.GetInt64(settings.UserIDKey))
+				if tc.status != http.StatusOK {
+					w.WriteHeader(tc.status)
+					return
+				}
+				writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: tc.profileID}})
+			}))
+			t.Cleanup(srv.Close)
+			ac.proURL = srv.URL
+			token := mockJWT(t, map[string]any{"email": "candidate@example.com", "legacy_user_id": 456, "legacy_token": "candidate-token"})
+			_, err = ac.OAuthLoginCallback(t.Context(), token)
+			require.ErrorContains(t, err, tc.wantError)
+			require.Equal(t, before, settings.GetAll())
+		})
+	}
+}
+
+func TestOAuthLoginCallbackWithDeferredSettingsSave(t *testing.T) {
+	ac, _ := newTestClient(t)
+	settings.Reset()
+	dir := t.TempDir()
+	require.NoError(t, settings.InitSettings(dir))
+	_, err := ac.OAuthLoginURL(t.Context(), "google")
+	require.NoError(t, err)
+	// A directory in place of the file prevents a save, even when tests run as root.
+	path := filepath.Join(dir, "settings.json")
+	require.NoError(t, os.Rename(path, path+".saved"))
+	require.NoError(t, os.Mkdir(path, 0700))
+
+	changes := make(chan struct{}, 1)
+	sub := events.Subscribe(func(UserChangeEvent) { changes <- struct{}{} })
+	t.Cleanup(sub.Unsubscribe)
+	token := mockJWT(t, map[string]any{"email": "test@example.com", "legacy_user_id": 123, "legacy_token": "test-token"})
+	user, err := ac.OAuthLoginCallback(t.Context(), token)
+	require.NoError(t, err)
+	require.EqualValues(t, 123, user.LegacyID)
+	require.Equal(t, token, settings.GetString(settings.JwtTokenKey))
+	select {
+	case <-changes:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing account-change event after deferred save")
+	}
+
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Rename(path+".saved", path))
+	require.NoError(t, settings.Set(settings.LogLevelKey, "info"))
+	settings.Reset()
+	require.NoError(t, settings.InitSettings(dir))
+	require.EqualValues(t, 123, settings.GetInt64(settings.UserIDKey))
+	require.Equal(t, token, settings.GetString(settings.JwtTokenKey))
 }
 
 func TestOAuthLoginCallback_InvalidToken(t *testing.T) {

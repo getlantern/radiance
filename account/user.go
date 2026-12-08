@@ -42,36 +42,31 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 		a.logger.Error("creating new user", "error", err)
 		return nil, traces.RecordError(ctx, err)
 	}
-	var userResp UserDataResponse
-	if err := json.Unmarshal(resp, &userResp); err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
-	}
-	userData, err := a.storeData(ctx, userResp)
+	user, err := a.decodeUserData(ctx, resp)
 	if err != nil {
 		return nil, err
 	}
-	return userData, nil
+	return a.storeProfile(user), nil
 }
 
 // FetchUserData fetches user data from the server.
 func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "fetch_user_data")
 	defer span.End()
-	return a.fetchUserData(ctx)
+	user, err := a.lookupUserData(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return a.storeProfile(user), nil
 }
 
-// fetchUserData fetches the user's account data and stores it.
-func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
-	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
+func (a *Client) lookupUserData(ctx context.Context, headers map[string]string) (*UserData, error) {
+	body, err := a.sendProRequest(ctx, "GET", "/user-data", nil, headers, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
 		return nil, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
 	}
-	var userResp UserDataResponse
-	if err := json.Unmarshal(resp, &userResp); err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
-	}
-	return a.storeData(ctx, userResp)
+	return a.decodeUserData(ctx, body)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -82,7 +77,11 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+func (a *Client) decodeUserData(ctx context.Context, body []byte) (*UserData, error) {
+	var resp UserDataResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, traces.RecordError(ctx, fmt.Errorf("decoding user data: %w", err))
+	}
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -94,18 +93,21 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserDat
 	}
 	resp.UserLevel = normalizeLegacyUserLevel(resp.UserLevel)
 	resp.DeviceID = settings.GetString(settings.DeviceIDKey)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
-		resp.Token = settings.GetString(settings.TokenKey)
-	}
-	login := &UserData{
+	return &UserData{
 		LegacyID:       resp.UserId,
 		LegacyToken:    resp.Token,
 		LegacyUserData: resp.LoginResponse_UserData,
+	}, nil
+}
+
+func (a *Client) storeProfile(user *UserData) *UserData {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if user.LegacyToken == "" && user.LegacyID != 0 && user.LegacyID == settings.GetInt64(settings.UserIDKey) {
+		user.LegacyToken = settings.GetString(settings.TokenKey)
+		user.LegacyUserData.Token = user.LegacyToken
 	}
-	return a.setDataLocked(login, true), nil
+	return a.setDataLocked(user, true)
 }
 
 type DataCapInfo struct {
@@ -556,37 +558,64 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		return nil, fmt.Errorf("error decoding JWT: %w", err)
 	}
 
-	// Seed the identity first so the fetchUserData call below can authenticate.
-	login := &UserData{
-		LegacyID:    jwtUserInfo.LegacyUserID,
-		LegacyToken: jwtUserInfo.LegacyToken,
-		LegacyUserData: &protos.LoginResponse_UserData{
-			UserId:   jwtUserInfo.LegacyUserID,
-			Token:    jwtUserInfo.LegacyToken,
-			DeviceID: jwtUserInfo.DeviceID,
-			Email:    jwtUserInfo.Email,
-		},
+	if jwtUserInfo.LegacyUserID <= 0 || jwtUserInfo.LegacyToken == "" {
+		return nil, errors.New("OAuth callback is missing its account credentials")
 	}
-	a.setData(login)
-	user, err := a.fetchUserData(ctx)
+	user, err := a.lookupUserData(ctx, map[string]string{
+		common.UserIDHeader:   strconv.FormatInt(jwtUserInfo.LegacyUserID, 10),
+		common.ProTokenHeader: jwtUserInfo.LegacyToken,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("error getting user data: %w", err)
+		return nil, err
+	}
+	if user.LegacyID != jwtUserInfo.LegacyUserID {
+		return nil, errors.New("OAuth profile does not match the sign-in account")
+	}
+	if user.LegacyToken == "" {
+		user.LegacyToken = jwtUserInfo.LegacyToken
+		user.LegacyUserData.Token = user.LegacyToken
+	}
+	user.Id = jwtUserInfo.Email
+	user.EmailConfirmed = true
+	email := user.LegacyUserData.Email
+	if email == "" {
+		email = user.Id
 	}
 
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	activeID := settings.GetInt64(settings.UserIDKey)
+	if email == "" && activeID == user.LegacyID {
+		email = settings.GetString(settings.EmailKey)
+	}
 	updates := settings.Settings{
+		settings.UserIDKey:               user.LegacyID,
+		settings.TokenKey:                user.LegacyToken,
+		settings.EmailKey:                email,
+		settings.UserLevelKey:            user.LegacyUserData.UserLevel,
+		settings.UserDataKey:             user,
 		settings.JwtTokenKey:             oAuthToken,
 		settings.OAuthLoginKey:           true,
 		settings.PendingOAuthProviderKey: "",
 	}
+	if activeID != user.LegacyID {
+		updates[settings.DevicesKey] = []settings.Device{}
+	}
 	if provider := settings.GetString(settings.PendingOAuthProviderKey); provider != "" {
 		updates[settings.OAuthProviderKey] = provider
 	}
+	changed := activeID != user.LegacyID || settings.GetString(settings.TokenKey) != user.LegacyToken ||
+		settings.GetString(settings.EmailKey) != email || settings.GetString(settings.UserLevelKey) != user.LegacyUserData.UserLevel ||
+		settings.GetString(settings.JwtTokenKey) != oAuthToken
 	if err := settings.Patch(updates); err != nil {
-		return nil, fmt.Errorf("saving OAuth login: %w", err)
+		if _, deferred := errors.AsType[*settings.DeferredSaveError](err); !deferred {
+			return nil, fmt.Errorf("saving OAuth login: %w", err)
+		}
+		a.logger.Warn("OAuth login settings pending disk write", "error", err)
 	}
-	user.Id = jwtUserInfo.Email
-	user.EmailConfirmed = true
-	a.setData(user)
+	if changed {
+		events.Emit(UserChangeEvent{})
+	}
 	return user, nil
 }
 
