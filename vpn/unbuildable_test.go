@@ -3,14 +3,17 @@ package vpn
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 
+	lcommon "github.com/getlantern/common"
 	box "github.com/getlantern/lantern-box"
 	lbA "github.com/getlantern/lantern-box/adapter"
 	sbox "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/stretchr/testify/assert"
@@ -29,14 +32,14 @@ func shadowsocksServer(tag, method string) O.Outbound {
 	}
 }
 
-// constructOutbounds builds a box from options' outbounds alone, which is where
-// sing-box reports an outbound that fails to construct.
+// constructOutbounds builds a box from options' outbounds and endpoints alone,
+// which is where sing-box reports one that fails to construct.
 func constructOutbounds(t *testing.T, options O.Options) error {
 	t.Helper()
 	ctx := service.ContextWith[filemanager.Manager](box.BaseContext(), nil)
 	instance, err := sbox.New(sbox.Options{
 		Context: ctx,
-		Options: O.Options{Log: &O.LogOptions{Disabled: true}, Outbounds: options.Outbounds},
+		Options: O.Options{Log: &O.LogOptions{Disabled: true}, Outbounds: options.Outbounds, Endpoints: options.Endpoints},
 	})
 	if err == nil {
 		instance.Close()
@@ -144,4 +147,78 @@ func TestUnbuildableServerNeverNamesAHelper(t *testing.T) {
 		_, _, _, ok := unbuildableServer(bo, options, fmt.Errorf("initialize outbound[0]: boom"))
 		assert.False(t, ok, "a personal proxy helper is the user's own, never dropped: %s", tag)
 	}
+}
+
+func badWireGuardEndpoint(tag string) O.Endpoint {
+	return O.Endpoint{
+		Type: C.TypeWireGuard,
+		Tag:  tag,
+		Options: &O.WireGuardEndpointOptions{
+			Address:    badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.2/32")},
+			PrivateKey: "not-a-key",
+			Peers: []O.WireGuardPeer{{
+				Address:    "192.0.2.1",
+				Port:       51820,
+				PublicKey:  "not-a-key-either",
+				AllowedIPs: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0")},
+			}},
+		},
+	}
+}
+
+func TestWithoutUnbuildableServerDropsAnEndpoint(t *testing.T) {
+	bo := BoxOptions{
+		BasePath: t.TempDir(),
+		Options: O.Options{
+			Outbounds: []O.Outbound{
+				shadowsocksServer("good-1", "chacha20-ietf-poly1305"),
+				shadowsocksServer("good-2", "aes-128-gcm"),
+			},
+			Endpoints: []O.Endpoint{badWireGuardEndpoint("wg-bad")},
+		},
+	}
+	options, _, err := buildOptions(bo)
+	require.NoError(t, err)
+	buildErr := constructOutbounds(t, options)
+	require.ErrorContains(t, buildErr, "initialize endpoint[0]", "sing-box's wording for an endpoint that fails to construct")
+
+	next, ok := withoutUnbuildableServer(bo, options, buildErr)
+	require.True(t, ok)
+	assert.Empty(t, next.Options.Endpoints)
+	assert.Equal(t, []string{"good-1", "good-2"}, serverTags(next), "outbounds are indexed independently and kept")
+	assert.Len(t, bo.Options.Endpoints, 1, "the caller's options are left alone")
+	options, _, err = buildOptions(next)
+	require.NoError(t, err)
+	require.NoError(t, constructOutbounds(t, options))
+
+	bo.InitialServer = "wg-bad"
+	options, _, err = buildOptions(bo)
+	require.NoError(t, err)
+	_, ok = withoutUnbuildableServer(bo, options, constructOutbounds(t, options))
+	assert.False(t, ok, "a selected endpoint is never dropped")
+}
+
+func TestWithoutUnbuildableServerLeavesSmartRouting(t *testing.T) {
+	bo := BoxOptions{
+		BasePath: t.TempDir(),
+		Options: O.Options{Outbounds: []O.Outbound{
+			shadowsocksServer("good-1", "chacha20-ietf-poly1305"),
+			shadowsocksServer("bad-1", "no-such-cipher"),
+		}},
+		SmartRouting: lcommon.SmartRoutingRules{
+			{Category: "both", Outbounds: []string{"good-1", "bad-1"}},
+			{Category: "only-bad", Outbounds: []string{"bad-1"}},
+		},
+	}
+	options, _, err := buildOptions(bo)
+	require.NoError(t, err)
+	next, ok := withoutUnbuildableServer(bo, options, constructOutbounds(t, options))
+	require.True(t, ok)
+	assert.Equal(t, []string{"good-1"}, next.SmartRouting[0].Outbounds)
+	assert.Empty(t, next.SmartRouting[1].Outbounds)
+	assert.Equal(t, []string{"good-1", "bad-1"}, bo.SmartRouting[0].Outbounds, "the caller's rules are left alone")
+
+	options, _, err = buildOptions(next)
+	require.NoError(t, err)
+	require.NoError(t, constructOutbounds(t, options), "no smart-routing group is left naming the dropped server")
 }

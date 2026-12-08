@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 	O "github.com/sagernet/sing-box/option"
@@ -58,7 +59,7 @@ func unbuildableServer(boxOptions BoxOptions, options O.Options, err error) (kin
 
 // withoutUnbuildableServer returns boxOptions without the server whose
 // construction err reports (see unbuildableServer), and whether it dropped
-// one.
+// one. The server also leaves every smart-routing group that named it.
 func withoutUnbuildableServer(boxOptions BoxOptions, options O.Options, err error) (BoxOptions, bool) {
 	kind, i, tag, ok := unbuildableServer(boxOptions, options, err)
 	if !ok {
@@ -71,6 +72,18 @@ func withoutUnbuildableServer(boxOptions BoxOptions, options O.Options, err erro
 	case "endpoint":
 		slog.Error("Dropping a server that can't be constructed", "type", boxOptions.Options.Endpoints[i].Type, "tag", tag, "error", err)
 		boxOptions.Options.Endpoints = slices.Delete(slices.Clone(boxOptions.Options.Endpoints), i, i+1)
+	}
+	// Smart-routing groups name their member servers; a group left pointing at
+	// the dropped one would fail the rebuild. buildOptions skips a rule left
+	// with no members.
+	if len(boxOptions.SmartRouting) > 0 {
+		rules := slices.Clone(boxOptions.SmartRouting)
+		for i := range rules {
+			rules[i].Outbounds = slices.DeleteFunc(slices.Clone(rules[i].Outbounds), func(t string) bool {
+				return strings.TrimSpace(t) == tag
+			})
+		}
+		boxOptions.SmartRouting = rules
 	}
 	return boxOptions, true
 }
