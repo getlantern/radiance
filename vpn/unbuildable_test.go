@@ -222,3 +222,17 @@ func TestWithoutUnbuildableServerLeavesSmartRouting(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, constructOutbounds(t, options), "no smart-routing group is left naming the dropped server")
 }
+
+func TestHasSelectableServer(t *testing.T) {
+	detour := shadowsocksServer("detour", "aes-128-gcm")
+	bo := BoxOptions{
+		Options:                O.Options{Outbounds: []O.Outbound{detour}},
+		NonSelectableOutbounds: []string{"detour"},
+	}
+	assert.False(t, hasSelectableServer(bo), "only a non-selectable detour left")
+	bo.Options.Outbounds = append(bo.Options.Outbounds, shadowsocksServer("good-1", "aes-128-gcm"))
+	assert.True(t, hasSelectableServer(bo))
+	bo = BoxOptions{Options: O.Options{Endpoints: []O.Endpoint{badWireGuardEndpoint("wg")}}}
+	assert.True(t, hasSelectableServer(bo), "an endpoint is a server too")
+	assert.False(t, hasSelectableServer(BoxOptions{}))
+}

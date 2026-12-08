@@ -87,3 +87,13 @@ func withoutUnbuildableServer(boxOptions BoxOptions, options O.Options, err erro
 	}
 	return boxOptions, true
 }
+
+// hasSelectableServer reports whether boxOptions still has a server the
+// selectors can use, by the rule mergeAndCollectTags applies.
+func hasSelectableServer(boxOptions BoxOptions) bool {
+	selectable := func(tag string) bool {
+		return !slices.Contains(reservedTags, tag) && !slices.Contains(boxOptions.NonSelectableOutbounds, tag)
+	}
+	return slices.ContainsFunc(boxOptions.Options.Outbounds, func(o O.Outbound) bool { return selectable(o.Tag) }) ||
+		slices.ContainsFunc(boxOptions.Options.Endpoints, func(e O.Endpoint) bool { return selectable(e.Tag) })
+}

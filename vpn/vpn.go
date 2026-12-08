@@ -342,6 +342,13 @@ func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, is
 			return err
 		}
 		boxOptions, lastDrop = next, err
+		// Selectors left with no members still construct, so without this a
+		// rebuild could report Connected with no way out.
+		if !hasSelectableServer(boxOptions) {
+			err = fmt.Errorf("no server left to connect through after dropping one that failed: %w", lastDrop)
+			c.setStatus(ErrorStatus, err)
+			return err
+		}
 	}
 }
 
