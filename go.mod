@@ -14,8 +14,8 @@ replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7
 // sets ServiceOptions.SessionIdleTimeout and does not build without it.
 replace github.com/sagernet/sing-quic => github.com/getlantern/sing-quic v0.7.1-lantern
 
-// v0.1.2 plus getlantern/yamux#1 (pooled stream buffers), for twiddle's
-// streams. Repeated from lantern-box, as replaces aren't inherited. Drop once
+// v0.1.2 plus pooled stream buffers, which bound the memory twiddle's
+// streams hold. Repeated from lantern-box, as replaces aren't inherited. Drop once
 // an upstream release includes it.
 replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209132750-fc6505c7aee1
 
