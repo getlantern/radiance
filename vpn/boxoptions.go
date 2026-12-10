@@ -401,7 +401,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	}
 	opts.DNS.Servers = appendMissingDNSServers(opts.DNS.Servers, systemDNSServers())
 	// Private system-resolver answers must be returned before AAAA suppression drops them.
-	opts.DNS.Rules = slices.Concat(splitTunnelDNSRules(), localNameDNSRules(), opts.DNS.Rules)
+	opts.DNS.Rules = slices.Concat(tunForeignSourceDNSRules(), splitTunnelDNSRules(), localNameDNSRules(), opts.DNS.Rules)
 	if bOptions.reversePortal {
 		opts.Inbounds = append(opts.Inbounds, reversePortalInbound(bOptions.reverseMasquerade))
 	}

@@ -53,15 +53,16 @@ const (
 	TelemetryConsentSettledKey _key = "telemetry_consent_settled" // bool
 
 	// User account related keys.
-	EmailKey         _key = "email"          // string
-	UserIDKey        _key = "user_id"        // string
-	UserLevelKey     _key = "user_level"     // string
-	TokenKey         _key = "token"          // string
-	JwtTokenKey      _key = "jwt_token"      // string
-	DevicesKey       _key = "devices"        // []Device
-	UserDataKey      _key = "user_data"      // [account.UserData]
-	OAuthLoginKey    _key = "oauth_login"    // bool
-	OAuthProviderKey _key = "oauth_provider" // string (e.g. "google", "apple", "email")
+	EmailKey                _key = "email"          // string
+	UserIDKey               _key = "user_id"        // string
+	UserLevelKey            _key = "user_level"     // string
+	TokenKey                _key = "token"          // string
+	JwtTokenKey             _key = "jwt_token"      // string
+	DevicesKey              _key = "devices"        // []Device
+	UserDataKey             _key = "user_data"      // [account.UserData]
+	OAuthLoginKey           _key = "oauth_login"    // bool
+	OAuthProviderKey        _key = "oauth_provider" // string (e.g. "google", "apple", "email")
+	PendingOAuthProviderKey _key = "pending_oauth_provider"
 
 	// VPN related keys.
 	SmartRoutingKey      _key = "smart_routing"       // bool

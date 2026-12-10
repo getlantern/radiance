@@ -139,6 +139,13 @@ func accountLogin(ctx context.Context, c *ipc.Client, cmd *LoginCmd) error {
 	if err != nil {
 		return err
 	}
+	return printPasswordLoginResult(userData)
+}
+
+func printPasswordLoginResult(userData *account.UserData) error {
+	if !userData.GetSuccess() {
+		return fmt.Errorf("device limit reached; remove a device in the Lantern app and try again")
+	}
 	fmt.Println("Logged in successfully.")
 	return printJSON(redactUserData(userData))
 }
