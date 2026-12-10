@@ -30,8 +30,9 @@ const (
 	appEventShutdownTimeout = 5 * time.Second
 )
 
-// Gates app events, which ignore telemetry consent and otel.traces.
-const appEventsFeature = "otel.purchase_events"
+// AppEventsFeature is the config feature flag that, with an OTEL endpoint, enables app events
+// regardless of telemetry consent and otel.traces.
+const AppEventsFeature = "otel.purchase_events"
 
 var (
 	// No digits, so a name can't carry a numeric ID.
@@ -76,10 +77,12 @@ func RecordAppEvent(e AppEvent) error {
 	for k, v := range e.Attributes {
 		attrs = append(attrs, attribute.String(k, v))
 	}
+	// Rounded so an event can't be matched by time to the device-identified spans of the same flow.
+	ts := time.Now().Truncate(time.Minute)
 	// New root: a parent span would tie the event to the caller's device-identified trace.
 	_, span := provider.Tracer(appEventTracerName).Start(context.Background(), e.Name,
-		trace.WithNewRoot(), trace.WithAttributes(attrs...))
-	span.End()
+		trace.WithNewRoot(), trace.WithTimestamp(ts), trace.WithAttributes(attrs...))
+	span.End(trace.WithTimestamp(ts))
 	return nil
 }
 
@@ -95,37 +98,31 @@ func appEventResource(a Attributes) *resource.Resource {
 	)
 }
 
-// UpdateAppEvents applies cfg to the app event pipeline without touching the rest of telemetry.
-func UpdateAppEvents(cfg config.Config) {
+// SetupAppEvents starts the app event pipeline for cfg without checking [AppEventsFeature] or
+// cfg's endpoint. It keeps the running pipeline while cfg's country and OTEL settings are
+// unchanged; a failed rebuild leaves none.
+func SetupAppEvents(cfg config.Config) {
 	initMutex.Lock()
 	defer initMutex.Unlock()
-	setupAppEvents(cfg)
-}
-
-// setupAppEvents keeps the running pipeline while flag, country and OTEL are unchanged; a failed
-// rebuild leaves none.
-func setupAppEvents(cfg config.Config) {
-	var next *sdktrace.TracerProvider
-	if cfg.Features[appEventsFeature] && cfg.OTEL.Endpoint != "" {
-		source := appEventSettings{country: cfg.Country, otel: cfg.OTEL}
-		if appEventProvider.Load() != nil && reflect.DeepEqual(source, appEventSource) {
-			return
-		}
-		res := appEventResource(Attributes{
-			AppVersion: rcommon.GetVersion(),
-			Platform:   rcommon.Platform,
-			OSName:     runtime.GOOS,
-			GeoCountry: cfg.Country,
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
-		defer cancel()
-		provider, _, err := newTracerProvider(ctx, res, cfg.OTEL, sdktrace.AlwaysSample())
-		if err != nil {
-			slog.Error("Failed to initialize app events", "error", err)
-		} else {
-			next, appEventSource = provider, source
-			slog.Info("App events initialized")
-		}
+	source := appEventSettings{country: cfg.Country, otel: cfg.OTEL}
+	if appEventProvider.Load() != nil && reflect.DeepEqual(source, appEventSource) {
+		return
+	}
+	res := appEventResource(Attributes{
+		AppVersion: rcommon.GetVersion(),
+		Platform:   rcommon.Platform,
+		OSName:     runtime.GOOS,
+		GeoCountry: cfg.Country,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
+	defer cancel()
+	next, _, err := newTracerProvider(ctx, res, cfg.OTEL, sdktrace.AlwaysSample())
+	if err != nil {
+		slog.Error("Failed to initialize app events", "error", err)
+		next = nil
+	} else {
+		appEventSource = source
+		slog.Info("App events initialized")
 	}
 	// Swapped in before the old pipeline drains, so events recorded meanwhile aren't dropped.
 	if err := shutdownAppEventProvider(appEventProvider.Swap(next)); err != nil {
@@ -133,7 +130,11 @@ func setupAppEvents(cfg config.Config) {
 	}
 }
 
-func shutdownAppEvents() error {
+// StopAppEvents flushes and stops the app event pipeline, giving the flush at most 5 seconds.
+// It blocks while any other telemetry setup or teardown is in progress.
+func StopAppEvents() error {
+	initMutex.Lock()
+	defer initMutex.Unlock()
 	return shutdownAppEventProvider(appEventProvider.Swap(nil))
 }
 

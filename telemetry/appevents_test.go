@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/getlantern/common"
 	semconv "github.com/getlantern/semconv"
@@ -17,17 +18,14 @@ import (
 )
 
 func eventsOn() config.Config {
-	return config.Config{
-		OTEL:     common.OTEL{Endpoint: "collector.test:443"},
-		Features: map[string]bool{appEventsFeature: true},
-	}
+	return config.Config{OTEL: common.OTEL{Endpoint: "collector.test:443"}}
 }
 
 func recordInMemory(t *testing.T, a Attributes) *tracetest.InMemoryExporter {
 	t.Helper()
 	mem := tracetest.NewInMemoryExporter()
 	appEventProvider.Store(sdktrace.NewTracerProvider(sdktrace.WithSyncer(mem), sdktrace.WithResource(appEventResource(a))))
-	t.Cleanup(func() { _ = shutdownAppEvents() })
+	t.Cleanup(func() { _ = StopAppEvents() })
 	return mem
 }
 
@@ -52,6 +50,8 @@ func TestRecordAppEventExportsAnAnonymousRootSpan(t *testing.T) {
 	span := spans[0]
 	assert.Equal(t, "funnel.purchase_failed", span.Name)
 	assert.False(t, span.Parent.IsValid(), "an event starts its own trace")
+	assert.Equal(t, span.StartTime, span.StartTime.Truncate(time.Minute), "the start time is rounded")
+	assert.Equal(t, span.StartTime, span.EndTime, "the end time is rounded the same way")
 	assert.ElementsMatch(t, []attribute.KeyValue{
 		attribute.String("payment.plan", "1y-usd"),
 		attribute.String("payment.provider", "stripe"),
@@ -93,77 +93,57 @@ func TestRecordAppEventRejectsMalformedNames(t *testing.T) {
 }
 
 func TestRecordAppEventDropsEventsWhileDisabled(t *testing.T) {
-	require.NoError(t, shutdownAppEvents())
+	require.NoError(t, StopAppEvents())
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
 	require.ErrorIs(t, RecordAppEvent(AppEvent{Name: "Not Valid"}), ErrInvalidAppEvent, "a disabled recorder still validates")
 }
 
-func appEventsRunning() bool {
-	return appEventProvider.Load() != nil
-}
-
-func TestSetupAppEventsNeedsAnEndpointAndOnlyItsOwnFeature(t *testing.T) {
-	t.Cleanup(func() { _ = shutdownAppEvents() })
-
-	setupAppEvents(eventsOn())
-	assert.True(t, appEventsRunning())
-
-	tracesOff := eventsOn()
-	tracesOff.Features[common.TRACES] = false
-	setupAppEvents(tracesOff)
-	assert.True(t, appEventsRunning(), "otel.traces does not gate app events")
-
-	noEndpoint := eventsOn()
-	noEndpoint.OTEL.Endpoint = ""
-	setupAppEvents(noEndpoint)
-	assert.False(t, appEventsRunning())
-
-	setupAppEvents(config.Config{OTEL: eventsOn().OTEL})
-	assert.False(t, appEventsRunning(), "a missing flag means off")
-}
-
-func TestSetupAppEventsShutsDownWhenTheFlagTurnsOff(t *testing.T) {
-	mem := recordInMemory(t, Attributes{})
-
-	off := eventsOn()
-	off.Features[appEventsFeature] = false
-	setupAppEvents(off)
-
-	assert.False(t, appEventsRunning())
-	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
-	assert.Empty(t, mem.GetSpans())
-}
-
 func TestSetupAppEventsRebuildsOnlyWhenItsInputsChange(t *testing.T) {
-	t.Cleanup(func() { _ = shutdownAppEvents() })
+	t.Cleanup(func() { _ = StopAppEvents() })
 
-	setupAppEvents(eventsOn())
+	SetupAppEvents(eventsOn())
 	first := appEventProvider.Load()
 	require.NotNil(t, first)
 
 	otherFlag := eventsOn()
-	otherFlag.Features[common.GCP] = true
-	setupAppEvents(otherFlag)
+	otherFlag.Features = map[string]bool{common.GCP: true}
+	SetupAppEvents(otherFlag)
 	assert.Same(t, first, appEventProvider.Load(), "an unrelated flag keeps the pipeline")
 
 	moved := eventsOn()
 	moved.Country = "IR"
-	setupAppEvents(moved)
+	SetupAppEvents(moved)
 	second := appEventProvider.Load()
 	require.NotNil(t, second)
 	assert.NotSame(t, first, second, "a new country rebuilds the resource")
 }
 
-func TestCloseContextShutsDownAppEventsOnAnExpiredContext(t *testing.T) {
+func TestCloseContextLeavesAppEventsRunning(t *testing.T) {
 	mem := recordInMemory(t, Attributes{})
-	provider := appEventProvider.Load()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = CloseContext(ctx)
+	require.NoError(t, CloseContext(context.Background()))
 
-	assert.False(t, appEventsRunning())
-	_, span := provider.Tracer("test").Start(context.Background(), "after_close")
-	span.End()
-	assert.Empty(t, mem.GetSpans(), "the provider's processors were shut down")
+	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
+	assert.Len(t, mem.GetSpans(), 1)
+}
+
+type shutdownRecorder struct {
+	sdktrace.SpanProcessor
+	shutdownCtxErrs []error
+}
+
+func (r *shutdownRecorder) Shutdown(ctx context.Context) error {
+	r.shutdownCtxErrs = append(r.shutdownCtxErrs, ctx.Err())
+	return nil
+}
+
+func TestStopAppEventsShutsDownTheProcessors(t *testing.T) {
+	rec := &shutdownRecorder{SpanProcessor: sdktrace.NewSimpleSpanProcessor(tracetest.NewInMemoryExporter())}
+	appEventProvider.Store(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+
+	require.NoError(t, StopAppEvents())
+
+	assert.Nil(t, appEventProvider.Load())
+	assert.Equal(t, []error{nil}, rec.shutdownCtxErrs, "the processor is shut down once, on a live context")
+	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}), "a stopped recorder drops events")
 }

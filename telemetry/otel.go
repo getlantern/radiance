@@ -29,7 +29,6 @@ import (
 
 	rcommon "github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/env"
-	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/config"
 )
 
@@ -61,13 +60,6 @@ type Attributes struct {
 func Initialize(deviceID string, configResponse config.Config, pro bool) error {
 	initMutex.Lock()
 	defer initMutex.Unlock()
-
-	// App events follow only their own feature flag, not the consent setting.
-	setupAppEvents(configResponse)
-	if !settings.GetBool(settings.TelemetryKey) {
-		slog.Debug("Telemetry consent is off, skipping OpenTelemetry initialization")
-		return nil
-	}
 
 	if configResponse.OTEL.Endpoint == "" {
 		slog.Debug("No otel endpoint configured, skipping OpenTelemetry initialization")
@@ -141,7 +133,6 @@ func CloseContext(ctx context.Context) error {
 	if err := stopLogUploadLocked(); err != nil {
 		errs = errors.Join(errs, err)
 	}
-	errs = errors.Join(errs, shutdownAppEvents())
 	otel.SetTracerProvider(traceNoop.NewTracerProvider())
 	otel.SetMeterProvider(metricNoop.NewMeterProvider())
 	return errs

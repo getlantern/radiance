@@ -309,7 +309,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		splitTunnelMgr:    splitTunnelMgr,
 		peerClient:        peerClient,
 		shutdownFuncs: []func() error{
-			telemetry.Close, kindling.Close,
+			telemetry.Close, telemetry.StopAppEvents, kindling.Close,
 		},
 		closeOnce: sync.Once{},
 		deviceID:  platformDeviceID,
@@ -448,10 +448,12 @@ func (r *LocalBackend) Start() {
 		}
 	}()
 
-	// Runs without consent too: Initialize itself holds back everything but app events.
-	if err := r.startTelemetry(); err != nil {
-		slog.Error("Failed to start telemetry", "error", err)
+	if settings.GetBool(settings.TelemetryKey) {
+		if err := r.startTelemetry(); err != nil {
+			slog.Error("Failed to start telemetry", "error", err)
+		}
 	}
+	r.startAppEvents()
 	r.startVPNStatusListeners()
 	r.startReverse()
 	r.startAutoSelectedListener()
@@ -1148,12 +1150,12 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	}
 	// telemetry settings
 	if _, ok := diff[settings.TelemetryKey]; ok {
-		if !settings.GetBool(settings.TelemetryKey) {
+		if settings.GetBool(settings.TelemetryKey) {
+			if err := r.startTelemetry(); err != nil {
+				slog.Error("Failed to start telemetry", "error", err)
+			}
+		} else {
 			r.stopTelemetry()
-		}
-		// Without consent this only restarts app events.
-		if err := r.startTelemetry(); err != nil {
-			slog.Error("Failed to start telemetry", "error", err)
 		}
 	}
 
@@ -1239,9 +1241,11 @@ func (r *LocalBackend) startTelemetry() error {
 	}
 	// subscribe to config changes to update telemetry config
 	r.telemetryCfgSub = events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
+		if !settings.GetBool(settings.TelemetryKey) {
+			return
+		}
 		if evt.Old != nil && reflect.DeepEqual(evt.Old.OTEL, evt.New.OTEL) {
-			// Not Initialize: it would replace the meter provider under the connection observer.
-			telemetry.UpdateAppEvents(*evt.New)
+			// no changes to telemetry config, no need to update
 			return
 		}
 		if err := telemetry.Initialize(r.deviceID, *evt.New, settings.IsPro()); err != nil {
@@ -1258,6 +1262,31 @@ func (r *LocalBackend) stopTelemetry() {
 	}
 	r.teardownConnMetrics()
 	telemetry.Close()
+}
+
+// startAppEvents keeps the app event pipeline following the config for the backend's lifetime,
+// independent of telemetry consent.
+func (r *LocalBackend) startAppEvents() {
+	if cfg, err := r.confHandler.GetConfig(); err == nil {
+		applyAppEvents(*cfg)
+	}
+	events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
+		applyAppEvents(*evt.New)
+	})
+}
+
+func appEventsEnabled(cfg config.Config) bool {
+	return cfg.Features[telemetry.AppEventsFeature] && cfg.OTEL.Endpoint != ""
+}
+
+func applyAppEvents(cfg config.Config) {
+	if appEventsEnabled(cfg) {
+		telemetry.SetupAppEvents(cfg)
+		return
+	}
+	if err := telemetry.StopAppEvents(); err != nil {
+		slog.Warn("Failed to stop app events", "error", err)
+	}
 }
 
 func (r *LocalBackend) updateConnMetrics(status vpn.VPNStatus) {
