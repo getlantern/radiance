@@ -22,7 +22,7 @@ func TestStorePersistsPendingAndSeenByUser(t *testing.T) {
 
 	reloaded, err := newStore(dir)
 	require.NoError(t, err)
-	message, err := reloaded.current("1", "en-US", now)
+	message, err := reloaded.current("1", "en-US", now, false)
 	require.NoError(t, err)
 	require.Equal(t, "display-1", message.DisplayID)
 	require.NoError(t, reloaded.acknowledge("1", "display-1", now))
@@ -33,7 +33,7 @@ func TestStorePersistsPendingAndSeenByUser(t *testing.T) {
 	reloadedAgain, err := newStore(dir)
 	require.NoError(t, err)
 	require.Equal(t, []string{"display-1"}, reloadedAgain.seen("1"))
-	message, err = reloadedAgain.current("1", "en-US", now)
+	message, err = reloadedAgain.current("1", "en-US", now, false)
 	require.NoError(t, err)
 	require.Nil(t, message)
 }
@@ -52,7 +52,7 @@ func TestStoreBoundsSeenIDsAndExpiresPending(t *testing.T) {
 	require.Equal(t, "display-3", seen[0])
 
 	requireOffer(t, state, "1", testMessage("expiring", now.Add(time.Minute)), now)
-	message, err := state.current("1", "en-US", now.Add(time.Minute))
+	message, err := state.current("1", "en-US", now.Add(time.Minute), false)
 	require.NoError(t, err)
 	require.Nil(t, message)
 	require.ErrorIs(t, state.acknowledge("1", "expiring", now.Add(time.Minute)), ErrMessageNotPending)
@@ -64,7 +64,7 @@ func TestStoreDoesNotReplaceUnacknowledgedMessage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, requireOffer(t, state, "1", testMessage("first", now.Add(time.Hour)), now))
 	require.False(t, requireOffer(t, state, "1", testMessage("second", now.Add(time.Hour)), now))
-	message, err := state.current("1", "en-US", now)
+	message, err := state.current("1", "en-US", now, false)
 	require.NoError(t, err)
 	require.Equal(t, "first", message.DisplayID)
 	require.ErrorIs(t, state.acknowledge("1", "second", now), ErrMessageNotPending)
@@ -80,23 +80,23 @@ func TestStoreReconcilesRequestedLocaleAndPreservesSeenIDs(t *testing.T) {
 
 	reloaded, err := newStore(filepath.Dir(state.path))
 	require.NoError(t, err)
-	current, err := reloaded.current("1", "fa-IR", now)
+	current, err := reloaded.current("1", "fa-IR", now, false)
 	require.NoError(t, err)
 	require.Nil(t, current)
 	require.Equal(t, []string{"seen"}, reloaded.seen("1"))
 
 	message := testMessage("pending", now.Add(time.Hour))
 	message.Locale = "en-US"
-	changed, err := reloaded.offer("1", "fa-IR", message, now)
+	changed, err := reloaded.offer("1", "fa-IR", message, nil, now)
 	require.NoError(t, err)
 	require.True(t, changed)
-	current, err = reloaded.current("1", "fa-IR", now)
+	current, err = reloaded.current("1", "fa-IR", now, false)
 	require.NoError(t, err)
 	require.NotNil(t, current)
-	changed, err = reloaded.offer("1", "de-DE", nil, now)
+	changed, err = reloaded.offer("1", "de-DE", nil, nil, now)
 	require.NoError(t, err)
 	require.True(t, changed)
-	current, err = reloaded.current("1", "de-DE", now)
+	current, err = reloaded.current("1", "de-DE", now, false)
 	require.NoError(t, err)
 	require.Nil(t, current)
 }
@@ -165,7 +165,7 @@ func TestStoreKeepsPendingWhenAcknowledgmentWriteFails(t *testing.T) {
 	state.path = dir
 	require.Error(t, state.acknowledge("1", "display-1", now))
 	state.path = validPath
-	message, err := state.current("1", "en-US", now)
+	message, err := state.current("1", "en-US", now, false)
 	require.NoError(t, err)
 	require.Equal(t, "display-1", message.DisplayID)
 	require.Empty(t, state.seen("1"))
@@ -173,7 +173,7 @@ func TestStoreKeepsPendingWhenAcknowledgmentWriteFails(t *testing.T) {
 
 func requireOffer(t *testing.T, state *store, userID string, message *wire.ResolvedUserMessage, now time.Time) bool {
 	t.Helper()
-	accepted, err := state.offer(userID, "en-US", message, now)
+	accepted, err := state.offer(userID, "en-US", message, nil, now)
 	require.NoError(t, err)
 	return accepted
 }

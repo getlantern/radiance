@@ -214,7 +214,7 @@ func TestCurrentAndAcknowledgmentStayWithTheirAccount(t *testing.T) {
 	service := newTestService(t, clock, newScriptedFetcher(), func() ClientContext { return clientContext })
 	message := testMessage("shared-campaign", clock.Now().Add(time.Hour))
 	firstAccount := clientContext.UserID
-	_, err := service.store.offer(firstAccount, clientContext.Locale, message, clock.Now())
+	_, err := service.store.offer(firstAccount, clientContext.Locale, message, nil, clock.Now())
 	require.NoError(t, err)
 	current, err := service.Current()
 	require.NoError(t, err)
@@ -224,7 +224,7 @@ func TestCurrentAndAcknowledgmentStayWithTheirAccount(t *testing.T) {
 	current, err = service.Current()
 	require.NoError(t, err)
 	require.Nil(t, current)
-	_, err = service.store.offer(clientContext.UserID, clientContext.Locale, message, clock.Now())
+	_, err = service.store.offer(clientContext.UserID, clientContext.Locale, message, nil, clock.Now())
 	require.NoError(t, err)
 	require.ErrorIs(t, service.Acknowledge(message.DisplayID, firstAccount), ErrMessageNotPending)
 	require.Empty(t, service.store.seen(clientContext.UserID))
@@ -586,4 +586,47 @@ func (t *fakeTimer) Stop() bool {
 	wasActive := !t.stopped && !t.fired
 	t.stopped = true
 	return wasActive
+}
+
+func TestLocalCardSelectionSurvivesRestartAndKeepsSnackbarsAvailable(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	state, err := newStore(dir)
+	require.NoError(t, err)
+	card := testImageCard(t, now.Add(time.Hour))
+	snack := testMessage("snack:1", now.Add(time.Hour))
+	_, err = state.offer("123", "fa-IR", card, snack, now)
+	require.NoError(t, err)
+	eligible := false
+	service, err := newService(Options{DataDir: dir, Fetcher: newScriptedFetcher(), ContextProvider: func() ClientContext {
+		c := testClientContext()
+		c.UserID = "123"
+		return c
+	}, ImageCardEligible: func() bool { return eligible }}, dependencies{clock: newFakeClock(now)})
+	require.NoError(t, err)
+	state = service.store
+	read := func(enabled bool, want string) {
+		t.Helper()
+		eligible = enabled
+		got, err := service.Current()
+		require.NoError(t, err)
+		if want == "" {
+			require.Nil(t, got)
+			return
+		}
+		require.NotNil(t, got)
+		require.Equal(t, want, got.DisplayID)
+	}
+	read(false, snack.DisplayID)
+	read(true, card.DisplayID)
+	require.NoError(t, state.acknowledge("123", snack.DisplayID, now))
+	read(false, "")
+	read(true, card.DisplayID)
+	next := testMessage("snack:2", now.Add(time.Hour))
+	changed, err := state.offer("123", "fa-IR", card, next, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	read(false, next.DisplayID)
+	require.NoError(t, state.acknowledge("123", card.DisplayID, now))
+	require.ElementsMatch(t, []string{card.DisplayID, snack.DisplayID}, state.seen("123"))
 }

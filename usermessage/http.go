@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	wire "github.com/getlantern/common/usermessage"
 	"github.com/getlantern/kindling"
@@ -18,7 +20,8 @@ import (
 	"github.com/getlantern/radiance/common"
 )
 
-const maxResponseBytes = 32 * 1024
+// The base64 raster shares the envelope with localized copy and an optional snackbar.
+const maxResponseBytes = (wire.MaxCardImageBytes+2)/3*4 + 32*1024
 
 var errCredentialsUnavailable = errors.New("user-message credentials are unavailable")
 
@@ -58,6 +61,14 @@ type HTTPFetcher struct {
 	client       *http.Client
 	endpoint     string
 	capabilities wire.ClientCapabilities
+	cacheMu      sync.Mutex
+	cached       cardImageCache
+}
+
+type cardImageCache struct {
+	userID     string
+	deliveryID string
+	image      []byte
 }
 
 // NewHTTPFetcher creates a fetcher for endpoint.
@@ -87,12 +98,19 @@ func (f *HTTPFetcher) Fetch(
 	if !clientContext.valid() {
 		return wire.UserMessageResponse{}, errCredentialsUnavailable
 	}
+	f.cacheMu.Lock()
+	cache := f.cached
+	f.cacheMu.Unlock()
+	if cache.userID != clientContext.UserID {
+		cache = cardImageCache{}
+	}
 	request := wire.UserMessageRequest{
-		Locale:         clientContext.Locale,
-		Platform:       clientContext.Platform,
-		AppVersion:     clientContext.AppVersion,
-		Capabilities:   f.capabilities,
-		SeenDisplayIDs: seenDisplayIDs,
+		CachedCardDeliveryID: cache.deliveryID,
+		Locale:               clientContext.Locale,
+		Platform:             clientContext.Platform,
+		AppVersion:           clientContext.AppVersion,
+		Capabilities:         f.capabilities,
+		SeenDisplayIDs:       seenDisplayIDs,
 	}
 	if err := request.Validate(); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("validate user-message request: %w", err)
@@ -135,6 +153,15 @@ func (f *HTTPFetcher) Fetch(
 	var response wire.UserMessageResponse
 	if err := json.Unmarshal(data, &response); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("decode user-message response: %w", err)
+	}
+	if m := response.Message; m != nil && m.Surface == wire.SurfaceImageCard && m.Card != nil {
+		if len(m.Card.Image) == 0 && m.DeliveryID == cache.deliveryID {
+			m.Card.Image = slices.Clone(cache.image)
+		} else if m.Validate() == nil {
+			f.cacheMu.Lock()
+			f.cached = cardImageCache{userID: clientContext.UserID, deliveryID: m.DeliveryID, image: slices.Clone(m.Card.Image)}
+			f.cacheMu.Unlock()
+		}
 	}
 	return response, nil
 }

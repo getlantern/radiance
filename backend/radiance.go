@@ -339,7 +339,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	vpnClient.SetUsageStats(r.usageStats, r.isPrivateServer)
 	r.sessionHistory = vpn.NewSessionHistory(slog.Default().With("service", "session_history"), r.sessionInfo())
 	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.sessionHistory.Close(); return nil })
-	r.userMessages = loadUserMessageService(opts.UserMessageCapabilities, dataDir)
+	r.userMessages = r.loadUserMessageService(opts.UserMessageCapabilities, dataDir)
 	r.clearSelectedIfMissing()
 	return r, nil
 }
@@ -396,7 +396,7 @@ func startupSettings(opts Options) settings.Settings {
 }
 
 // loadUserMessageService returns nil when capabilities disable messaging or service initialization fails.
-func loadUserMessageService(capabilities wire.ClientCapabilities, dataDir string) *clientmessage.Service {
+func (r *LocalBackend) loadUserMessageService(capabilities wire.ClientCapabilities, dataDir string) *clientmessage.Service {
 	if capabilities.Version == "" {
 		return nil
 	}
@@ -411,6 +411,10 @@ func loadUserMessageService(capabilities wire.ClientCapabilities, dataDir string
 			clientmessage.Endpoint(common.GetBaseURL()),
 			capabilities,
 		),
+		ImageCardEligible: func() bool {
+			return r.VPNStatus() == vpn.Connected &&
+				(settings.GetBool(settings.UnboundedKey) || settings.GetBool(settings.PeerShareEnabledKey))
+		},
 		ContextProvider: func() clientmessage.ClientContext {
 			return clientmessage.ClientContext{
 				UserID:     settings.GetString(settings.UserIDKey),
@@ -824,6 +828,9 @@ func (r *LocalBackend) Close() {
 
 func (r *LocalBackend) startVPNStatusListeners() {
 	r.startHelperReconcileListener()
+	if r.userMessages != nil {
+		events.SubscribeContext(r.ctx, func(vpn.StatusUpdateEvent) { events.Emit(clientmessage.AvailableEvent{}) })
+	}
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
 		r.updateConnMetrics(evt.Status)
 	})
@@ -1133,6 +1140,11 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 			errs = errors.Join(errs, err)
 		}
 		peerRegistered = registered
+	}
+	// The UI can reflect the toggle before this process has applied it.
+	// Recheck the cached card after the local settings change.
+	if _, changed := diff[settings.UnboundedKey]; r.userMessages != nil && (changed || peerRequested) {
+		events.Emit(clientmessage.AvailableEvent{})
 	}
 	if len(diff) == 0 && patchErr == nil {
 		return errs
