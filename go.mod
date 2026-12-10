@@ -80,11 +80,11 @@ require (
 	github.com/Microsoft/go-winio v0.6.2
 	github.com/alexflint/go-arg v1.6.1
 	github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c
-	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
+	github.com/getlantern/broflake v0.0.0-20261210021434-ba728688e916
 	github.com/getlantern/common v1.2.1-0.20261125180934-59abaebf5feb
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
-	github.com/getlantern/lantern-box v0.0.263
+	github.com/getlantern/lantern-box v0.0.264-0.20261210154202-f569009d7bae
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
