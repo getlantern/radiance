@@ -149,6 +149,11 @@ type LocalBackend struct {
 
 	telemetryCfgSub *events.Subscription[config.NewConfigEvent]
 
+	appEventsMu sync.Mutex
+	// Set by Close so a config event still in flight can't restart app events. Guarded by
+	// appEventsMu.
+	appEventsClosed bool
+
 	// reused across reconnects; fully released only when telemetry shuts down.
 	connObserver    vpn.ConnObserver
 	stopConnMetrics context.CancelFunc
@@ -309,7 +314,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		splitTunnelMgr:    splitTunnelMgr,
 		peerClient:        peerClient,
 		shutdownFuncs: []func() error{
-			telemetry.Close, telemetry.StopAppEvents, kindling.Close,
+			telemetry.Close, kindling.Close,
 		},
 		closeOnce: sync.Once{},
 		deviceID:  platformDeviceID,
@@ -815,6 +820,7 @@ func (r *LocalBackend) Close() {
 			}
 		}
 		r.cancel() // cancels context, unsubscribes all event listeners and stops child goroutines
+		r.stopAppEvents()
 		for _, shutdown := range r.shutdownFuncs {
 			if err := shutdown(); err != nil {
 				slog.Error("Failed to shutdown", "error", err)
@@ -1268,10 +1274,10 @@ func (r *LocalBackend) stopTelemetry() {
 // independent of telemetry consent.
 func (r *LocalBackend) startAppEvents() {
 	if cfg, err := r.confHandler.GetConfig(); err == nil {
-		applyAppEvents(*cfg)
+		r.applyAppEvents(*cfg)
 	}
 	events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
-		applyAppEvents(*evt.New)
+		r.applyAppEvents(*evt.New)
 	})
 }
 
@@ -1279,11 +1285,26 @@ func appEventsEnabled(cfg config.Config) bool {
 	return cfg.Features[telemetry.AppEventsFeature] && cfg.OTEL.Endpoint != ""
 }
 
-func applyAppEvents(cfg config.Config) {
+func (r *LocalBackend) applyAppEvents(cfg config.Config) {
+	r.appEventsMu.Lock()
+	defer r.appEventsMu.Unlock()
+	if r.appEventsClosed {
+		return
+	}
 	if appEventsEnabled(cfg) {
 		telemetry.SetupAppEvents(cfg)
 		return
 	}
+	if err := telemetry.StopAppEvents(); err != nil {
+		slog.Warn("Failed to stop app events", "error", err)
+	}
+}
+
+// stopAppEvents waits out an applyAppEvents in flight and turns away later ones.
+func (r *LocalBackend) stopAppEvents() {
+	r.appEventsMu.Lock()
+	defer r.appEventsMu.Unlock()
+	r.appEventsClosed = true
 	if err := telemetry.StopAppEvents(); err != nil {
 		slog.Warn("Failed to stop app events", "error", err)
 	}

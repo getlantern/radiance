@@ -114,9 +114,7 @@ func SetupAppEvents(cfg config.Config) {
 		OSName:     runtime.GOOS,
 		GeoCountry: cfg.Country,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), appEventShutdownTimeout)
-	defer cancel()
-	next, _, err := newTracerProvider(ctx, res, cfg.OTEL, sdktrace.AlwaysSample())
+	next, _, err := newTracerProvider(context.Background(), res, cfg.OTEL, sdktrace.AlwaysSample())
 	if err != nil {
 		slog.Error("Failed to initialize app events", "error", err)
 		next = nil
