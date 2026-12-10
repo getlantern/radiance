@@ -15,8 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/experimental/libbox"
 	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
 	singjson "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/assert"
@@ -1166,7 +1170,7 @@ const samizdatInboundJSON = `{
 // cycle (rebuild, redeploy, toggle UI, dial-back) — what used to take a
 // 5-minute round-trip is now a 0.1s test failure.
 func TestDefaultBuildBoxService_DecodesSamizdatInbound(t *testing.T) {
-	bs, err := defaultBuildBoxService(context.Background(), `{"inbounds":[`+samizdatInboundJSON+`]}`)
+	bs, err := defaultBuildBoxService(context.Background(), `{"inbounds":[`+samizdatInboundJSON+`]}`, nil)
 	require.NoError(t, err, "defaultBuildBoxService must decode a samizdat inbound — "+
 		"the lantern-box protocol registries have to be in ctx")
 	require.NotNil(t, bs)
@@ -1180,7 +1184,7 @@ func TestDefaultBuildBoxService_BuildsAbuseBlockingLaunchCfg(t *testing.T) {
 	inbound := strings.Replace(samizdatInboundJSON, `"listen_port": 5698`, `"listen_port": 0`, 1)
 	cfg := strings.Replace(minimalValidLaunchCfg, `{"type":"samizdat","tag":"samizdat-in"}`, inbound, 1)
 	require.NotEqual(t, minimalValidLaunchCfg, cfg)
-	bs, err := defaultBuildBoxService(context.Background(), cfg)
+	bs, err := defaultBuildBoxService(context.Background(), cfg, nil)
 	require.NoError(t, err)
 	_ = bs.Close()
 }
@@ -1194,20 +1198,92 @@ func TestDefaultBuildBoxService_DeniesHostAccess(t *testing.T) {
 			`"domain":["example.com"],"api_token":"token","data_directory":"/etc"}]}`,
 	}
 	for name, cfg := range denied {
-		_, err := defaultBuildBoxService(context.Background(), cfg)
+		_, err := defaultBuildBoxService(context.Background(), cfg, nil)
 		assert.ErrorIs(t, err, hostaccess.ErrDenied, name)
 	}
 }
 
+type recordingBoxPlatform struct {
+	libbox.PlatformInterface
+	dns            libbox.LocalDNSTransport
+	starts, closes atomic.Int32
+}
+
+func (p *recordingBoxPlatform) LocalDNSTransport() libbox.LocalDNSTransport { return p.dns }
+func (*recordingBoxPlatform) UseProcFS() bool                               { return false }
+func (*recordingBoxPlatform) UsePlatformAutoDetectInterfaceControl() bool   { return true }
+func (*recordingBoxPlatform) UnderNetworkExtension() bool                   { return false }
+func (*recordingBoxPlatform) IncludeAllNetworks() bool                      { return false }
+func (*recordingBoxPlatform) GetInterfaces() (libbox.NetworkInterfaceIterator, error) {
+	return nil, errors.New("no interfaces")
+}
+func (p *recordingBoxPlatform) StartDefaultInterfaceMonitor(libbox.InterfaceUpdateListener) error {
+	p.starts.Add(1)
+	return nil
+}
+func (p *recordingBoxPlatform) CloseDefaultInterfaceMonitor(libbox.InterfaceUpdateListener) error {
+	p.closes.Add(1)
+	return nil
+}
+
+func TestPeerBoxesUsePlatformMonitor(t *testing.T) {
+	platform := &recordingBoxPlatform{}
+	client, err := NewClient(Config{API: &API{}, BoxPlatform: platform})
+	require.NoError(t, err)
+	opts, err := ensurePeerOutboundsBypassVPN(`{"outbounds":[{"type":"direct","tag":"direct"}]}`)
+	require.NoError(t, err)
+	for range 2 {
+		b, err := client.cfg.BuildBoxService(t.Context(), opts)
+		require.NoError(t, err)
+		require.NoError(t, b.Start())
+		require.NoError(t, b.Close())
+	}
+	assert.Equal(t, int32(2), platform.starts.Load())
+	assert.Equal(t, int32(2), platform.closes.Load())
+}
+
+type peerDNSStub struct{ exchangeErr error }
+
+func (peerDNSStub) Raw() bool { return true }
+func (peerDNSStub) Lookup(*libbox.ExchangeContext, string, string) error {
+	return errors.New("unexpected DNS lookup")
+}
+func (d peerDNSStub) Exchange(*libbox.ExchangeContext, []byte) error { return d.exchangeErr }
+
+func TestPeerBoxUsesPlatformDNS(t *testing.T) {
+	platformErr := errors.New("platform DNS exchange")
+	platform := &recordingBoxPlatform{dns: peerDNSStub{exchangeErr: platformErr}}
+	ctx := service.ContextWithDefaultRegistry(t.Context())
+	b, err := defaultBuildBoxService(ctx, `{"dns":{"servers":[{"type":"local","tag":"system"}]}}`, platform)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+
+	manager := service.FromContext[adapter.DNSTransportManager](ctx)
+	require.NotNil(t, manager)
+	transport, found := manager.Transport("system")
+	require.True(t, found)
+	require.Equal(t, "*libbox.platformTransport", fmt.Sprintf("%T", transport), "never query host DNS in this test")
+	_, err = transport.Exchange(ctx, new(dns.Msg).SetQuestion("peer.test.", dns.TypeA))
+	require.ErrorIs(t, err, platformErr)
+}
+
+func TestPeerBoxCannotOpenPlatformTun(t *testing.T) {
+	ctx := newPeerBoxContext(t.Context(), &recordingBoxPlatform{})
+	platform := service.FromContext[adapter.PlatformInterface](ctx)
+	require.NotNil(t, platform)
+	_, err := platform.OpenInterface(&tun.Options{}, option.TunPlatformOptions{})
+	require.ErrorIs(t, err, hostaccess.ErrDenied)
+}
+
 func TestNewPeerBoxContext_LogFactoryIsRetrievable(t *testing.T) {
-	ctx := newPeerBoxContext(context.Background())
+	ctx := newPeerBoxContext(context.Background(), nil)
 	require.NotNil(t, service.FromContext[sblog.Factory](ctx),
 		"the registered log factory must be readable from the box's context, "+
 			"or this box logs only to stderr")
 }
 
 func TestNewPeerBoxContext_ResolvesInboundRegistry(t *testing.T) {
-	ctx := newPeerBoxContext(context.Background())
+	ctx := newPeerBoxContext(context.Background(), nil)
 	assert.NotNil(t, service.FromContext[option.InboundOptionsRegistry](ctx),
 		"registering the log factory must not displace the protocol registries "+
 			"sing-box needs to decode the samizdat inbound")
@@ -1215,7 +1291,7 @@ func TestNewPeerBoxContext_ResolvesInboundRegistry(t *testing.T) {
 
 func TestNewPeerBoxContext_InheritsCallerCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	boxCtx := newPeerBoxContext(ctx)
+	boxCtx := newPeerBoxContext(ctx, nil)
 	require.NoError(t, boxCtx.Err())
 
 	cancel()
@@ -1232,7 +1308,7 @@ func TestNewPeerBoxContext_RegistryStableAcrossLookups(t *testing.T) {
 	// service.MustRegister mutates whichever registry the context hands back, so
 	// a per-lookup rebuild would write the log factory into an object discarded
 	// before sing-box reads it. Pin that both lookups resolve to one registry.
-	ctx := newPeerBoxContext(context.Background())
+	ctx := newPeerBoxContext(context.Background(), nil)
 	first := service.RegistryFromContext(ctx)
 	second := service.RegistryFromContext(ctx)
 	require.NotNil(t, first)

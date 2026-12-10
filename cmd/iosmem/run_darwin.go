@@ -65,6 +65,9 @@ func cmdRun(args []string) error {
 	if rc.device, err = bootDevice(*device); err != nil {
 		return err
 	}
+	if err := warmUp(rc.device, rc.target); err != nil {
+		return err
+	}
 	for i := 1; i <= *runs; i++ {
 		rc.outDir = filepath.Join(*out, fmt.Sprintf("run-%d", i))
 		progressf("run %d of %d", i, *runs)
@@ -163,6 +166,7 @@ func measure(rc runConfig) (res runResult, err error) {
 	if err := spawn.Start(); err != nil {
 		return res, err
 	}
+	spawned := time.Now()
 	exited := make(chan struct{})
 	var spawnErr error
 	go func() {
@@ -194,6 +198,9 @@ func measure(rc runConfig) (res runResult, err error) {
 	c, err := acceptCtl(ln, exited, &spawnErr)
 	if err != nil {
 		return res, err
+	}
+	if d := time.Since(spawned); d > 5*time.Second {
+		progressf("%s: target took %s to connect", filepath.Base(rc.outDir), d.Round(time.Second))
 	}
 	defer c.close()
 	hello, err := c.do("", 30*time.Second)
@@ -284,6 +291,11 @@ type ctl struct {
 	r    *bufio.Reader
 }
 
+// targetConnectTimeout bounds a target's launch, in a warm-up or a run. A
+// target normally starts within seconds, but its first launch in a freshly
+// booted CI simulator can take minutes.
+const targetConnectTimeout = 5 * time.Minute
+
 // acceptCtl waits for the target to connect, or for it to exit first, in
 // which case *exitErr holds why.
 func acceptCtl(ln *net.UnixListener, exited <-chan struct{}, exitErr *error) (*ctl, error) {
@@ -304,8 +316,8 @@ func acceptCtl(ln *net.UnixListener, exited <-chan struct{}, exitErr *error) (*c
 		return &ctl{conn: a.c, r: bufio.NewReader(a.c)}, nil
 	case <-exited:
 		return nil, fmt.Errorf("target exited before connecting: %v; see target.log", *exitErr)
-	case <-time.After(time.Minute):
-		return nil, errors.New("target did not connect within a minute")
+	case <-time.After(targetConnectTimeout):
+		return nil, fmt.Errorf("target did not connect within %s", targetConnectTimeout)
 	}
 }
 

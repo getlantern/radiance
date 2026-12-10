@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -256,15 +257,15 @@ func readSalt(path string) ([]byte, error) {
 
 // Login logs the user in.
 func (a *Client) Login(ctx context.Context, email, password string) (*UserData, error) {
-	a.setSalt(nil)
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "login")
 	defer span.End()
 
 	lowerCaseEmail := strings.ToLower(email)
-	salt, err := a.getSalt(ctx, lowerCaseEmail)
+	saltResponse, err := a.fetchSalt(ctx, lowerCaseEmail)
 	if err != nil {
 		return nil, traces.RecordError(ctx, err)
 	}
+	salt := saltResponse.Salt
 
 	deviceID := settings.GetString(settings.DeviceIDKey)
 	proof, err := a.clientProof(ctx, lowerCaseEmail, password, salt)
@@ -286,20 +287,23 @@ func (a *Client) Login(ctx context.Context, email, password string) (*UserData, 
 	if err := proto.Unmarshal(resp, &loginResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling login response: %w", err))
 	}
-	//this can be nil if the user has reached the device limit
+	if !loginResp.Success {
+		return &loginResp, nil
+	}
 	if loginResp.LegacyUserData != nil {
 		loginResp.LegacyUserData.DeviceID = deviceID
 	}
 
-	// regardless of state we need to save login information
-	// We have device flow limit on login
 	a.setData(&loginResp)
 	a.setSalt(salt)
 	if saltErr := writeSalt(salt, a.saltPath); saltErr != nil {
 		return nil, traces.RecordError(ctx, saltErr)
 	}
-	settings.Set(settings.OAuthLoginKey, false)
-	settings.Set(settings.OAuthProviderKey, "")
+	if err := settings.Patch(settings.Settings{
+		settings.OAuthLoginKey: false, settings.OAuthProviderKey: "", settings.PendingOAuthProviderKey: "",
+	}); err != nil {
+		return nil, traces.RecordError(ctx, fmt.Errorf("saving password login: %w", err))
+	}
 	return &loginResp, nil
 }
 
@@ -539,8 +543,7 @@ func (a *Client) OAuthLoginURL(ctx context.Context, provider string) (string, er
 	query.Set("proToken", settings.GetString(settings.TokenKey))
 	query.Set("returnTo", "lantern://auth")
 	loginURL.RawQuery = query.Encode()
-	// Persist the provider so it's available after the callback completes.
-	if err := settings.Set(settings.OAuthProviderKey, provider); err != nil {
+	if err := settings.Set(settings.PendingOAuthProviderKey, provider); err != nil {
 		return "", fmt.Errorf("failed to persist OAuth provider: %w", err)
 	}
 	return loginURL.String(), nil
@@ -570,34 +573,66 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		return nil, fmt.Errorf("error getting user data: %w", err)
 	}
 
-	if err := settings.Set(settings.JwtTokenKey, oAuthToken); err != nil {
-		a.logger.Error("Failed to persist JWT token", "error", err)
-		return nil, fmt.Errorf("failed to persist JWT token: %w", err)
+	updates := settings.Settings{
+		settings.JwtTokenKey:             oAuthToken,
+		settings.OAuthLoginKey:           true,
+		settings.PendingOAuthProviderKey: "",
 	}
-	settings.Set(settings.OAuthLoginKey, true)
+	if provider := settings.GetString(settings.PendingOAuthProviderKey); provider != "" {
+		updates[settings.OAuthProviderKey] = provider
+	}
+	if err := settings.Patch(updates); err != nil {
+		return nil, fmt.Errorf("saving OAuth login: %w", err)
+	}
 	user.Id = jwtUserInfo.Email
 	user.EmailConfirmed = true
 	a.setData(user)
 	return user, nil
 }
 
-// OAuthDeviceLimitCallback stores the account identity from a device-limit
-// OAuth callback token so the follow-up device removal authenticates as that
-// account. It does not log the user in.
-func (a *Client) OAuthDeviceLimitCallback(ctx context.Context, oAuthToken string) error {
-	jwtUserInfo, err := decodeJWT(oAuthToken)
-	if err != nil {
-		return fmt.Errorf("%w: error decoding JWT: %w", ErrInvalidToken, err)
-	}
-	if jwtUserInfo.LegacyUserID == 0 || jwtUserInfo.LegacyToken == "" {
-		return fmt.Errorf("%w: device-limit token is missing the account identity", ErrInvalidToken)
-	}
-	return a.storeIdentity(jwtUserInfo.LegacyUserID, jwtUserInfo.LegacyToken)
+// DeviceLimitAuthorization contains either a password login's legacy ID and token or an OAuth callback token.
+type DeviceLimitAuthorization struct {
+	LegacyID    int64  `json:"legacyID,omitempty"`
+	LegacyToken string `json:"legacyToken,omitempty"`
+	OAuthToken  string `json:"oauthToken,omitempty"`
 }
 
-// ErrInvalidToken distinguishes an unusable OAuth callback token from a
-// failure persisting its claims, so transports can map it to a client error.
-var ErrInvalidToken = errors.New("invalid OAuth token")
+func (auth DeviceLimitAuthorization) removalHeaders() (map[string]string, error) {
+	id, token := auth.LegacyID, auth.LegacyToken
+	if auth.OAuthToken != "" {
+		if id != 0 || token != "" {
+			return nil, ErrInvalidToken
+		}
+		info, err := decodeJWT(auth.OAuthToken)
+		if err != nil {
+			return nil, fmt.Errorf("%w: error decoding JWT", ErrInvalidToken)
+		}
+		id, token = info.LegacyUserID, info.LegacyToken
+	}
+	if id <= 0 || token == "" {
+		return nil, fmt.Errorf("%w: missing the account identity", ErrInvalidToken)
+	}
+	return map[string]string{
+		common.UserIDHeader:   strconv.FormatInt(id, 10),
+		common.ProTokenHeader: token,
+	}, nil
+}
+
+// ErrInvalidToken indicates missing, invalid, or conflicting device-limit credentials.
+var ErrInvalidToken = errors.New("invalid device-limit credentials")
+
+// ErrDeviceLimitClient indicates that a client must upgrade to remove a device during sign-in.
+var ErrDeviceLimitClient = errors.New("device-limit removal requires an updated client")
+
+// OAuthDeviceLimitCallback returns ErrInvalidToken or ErrDeviceLimitClient without changing the account.
+//
+// Deprecated: Use RemoveDeviceForLogin when a device is selected.
+func (a *Client) OAuthDeviceLimitCallback(ctx context.Context, oAuthToken string) error {
+	if _, err := (DeviceLimitAuthorization{OAuthToken: oAuthToken}).removalHeaders(); err != nil {
+		return err
+	}
+	return ErrDeviceLimitClient
+}
 
 type LinkResponse struct {
 	*protos.BaseResponse `json:",inline"`
@@ -606,13 +641,26 @@ type LinkResponse struct {
 
 // RemoveDevice removes a device from the user's account.
 func (a *Client) RemoveDevice(ctx context.Context, deviceID string) (*LinkResponse, error) {
+	return a.removeDevice(ctx, deviceID, nil)
+}
+
+// RemoveDeviceForLogin uses the pending sign-in credentials only for the selected device removal.
+func (a *Client) RemoveDeviceForLogin(ctx context.Context, deviceID string, auth DeviceLimitAuthorization) (*LinkResponse, error) {
+	headers, err := auth.removalHeaders()
+	if err != nil {
+		return nil, err
+	}
+	return a.removeDevice(ctx, deviceID, headers)
+}
+
+func (a *Client) removeDevice(ctx context.Context, deviceID string, headers map[string]string) (*LinkResponse, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "remove_device")
 	defer span.End()
 
 	data := map[string]string{
 		"deviceId": deviceID,
 	}
-	resp, err := a.sendProRequest(ctx, "POST", "/user-link-remove", nil, nil, data)
+	resp, err := a.sendProRequest(ctx, "POST", "/user-link-remove", nil, headers, data)
 	if err != nil {
 		return nil, traces.RecordError(ctx, err)
 	}
@@ -827,6 +875,7 @@ func (a *Client) ClearUser() {
 		settings.DevicesKey,
 		settings.JwtTokenKey,
 		settings.UserDataKey,
+		settings.PendingOAuthProviderKey,
 	)
 	if err != nil {
 		a.logger.Warn("failed to clear user info", "error", err)
