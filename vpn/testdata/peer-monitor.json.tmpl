@@ -1,0 +1,28 @@
+{
+  "inbounds": [{
+    "type": "samizdat",
+    "tag": "samizdat-in",
+    "listen": "127.0.0.1",
+    "listen_port": %d,
+    "private_key": "%x",
+    "short_ids": ["%x"],
+    "cert_pem": %q,
+    "key_pem": %q,
+    "masquerade_domain": "example.com",
+    "masquerade_addr": "%s"
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rule_set": [
+      {"type": "inline", "tag": "geosite-malware", "rules": [{"domain": ["malware.invalid"]}]},
+      {"type": "inline", "tag": "geoip-malware", "rules": [{"ip_cidr": ["192.0.2.1/32"]}]},
+      {"type": "inline", "tag": "geosite-phishing", "rules": [{"domain": ["phishing.invalid"]}]},
+      {"type": "inline", "tag": "geosite-cryptominers", "rules": [{"domain": ["miner.invalid"]}]}
+    ],
+    "rules": [
+      {"action": "reject", "rule_set": ["geosite-malware", "geoip-malware", "geosite-phishing", "geosite-cryptominers"]},
+      {"action": "reject", "ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]},
+      {"action": "reject", "port": [25, 465, 587]}
+    ]
+  }
+}

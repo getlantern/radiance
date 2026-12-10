@@ -1,11 +1,26 @@
 package vpn
 
 import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/getlantern/radiance/common/env"
+	"github.com/getlantern/radiance/peer"
+	"github.com/getlantern/samizdat"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -208,6 +223,158 @@ func TestVPNClientSharesBoxPlatform(t *testing.T) {
 	require.NotNil(t, p)
 	assert.Same(t, p, c.BoxPlatform(), "one shared platform per client")
 	assert.Same(t, c.shared, c.boxPlatform, "the tunnel runs on the shared platform")
+}
+
+type peerMonitorPlatform struct {
+	monitorCapturePlatform
+	network   net.Interface
+	protected atomic.Int32
+}
+
+type peerInterfaceIterator struct{ next *libbox.NetworkInterface }
+
+func (i *peerInterfaceIterator) HasNext() bool { return i.next != nil }
+func (i *peerInterfaceIterator) Next() *libbox.NetworkInterface {
+	n := i.next
+	i.next = nil
+	return n
+}
+
+func (p *peerMonitorPlatform) GetInterfaces() (libbox.NetworkInterfaceIterator, error) {
+	return &peerInterfaceIterator{next: &libbox.NetworkInterface{
+		Name: p.network.Name, Index: int32(p.network.Index), MTU: int32(p.network.MTU),
+		Flags: int32(net.FlagUp), Type: libbox.InterfaceTypeWIFI,
+	}}, nil
+}
+
+func (p *peerMonitorPlatform) StartDefaultInterfaceMonitor(l libbox.InterfaceUpdateListener) error {
+	if err := p.monitorCapturePlatform.StartDefaultInterfaceMonitor(l); err != nil {
+		return err
+	}
+	l.UpdateDefaultInterface(p.network.Name, int32(p.network.Index), false, false)
+	return nil
+}
+
+func (*peerMonitorPlatform) ReadWIFIState() *libbox.WIFIState { return nil }
+func (*peerMonitorPlatform) ClearDNSCache()                   {}
+
+func (*peerMonitorPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
+func (p *peerMonitorPlatform) AutoDetectInterfaceControl(fd int32) error {
+	if fd < 0 {
+		return errors.New("invalid socket")
+	}
+	p.protected.Add(1)
+	return nil
+}
+
+func TestPeerAndTunnelShareAndroidMonitor(t *testing.T) {
+	prev := sharePlatformMonitor
+	t.Cleanup(func() { sharePlatformMonitor = prev })
+	sharePlatformMonitor = func() bool { return true }
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+	native := &peerMonitorPlatform{}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 && iface.Flags&net.FlagUp != 0 {
+			native.network = iface
+			break
+		}
+	}
+	require.NotEmpty(t, native.network.Name)
+	vpn := NewVPNClient(t.TempDir(), nil, native)
+
+	mux := http.NewServeMux()
+	checkTraffic := registerMonitorTestPeer(t, mux)
+	for _, path := range []string{"/peer/verify", "/peer/deregister"} {
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
+	client, err := peer.NewClient(peer.Config{
+		API:         peer.NewAPI(api.Client(), api.URL, "test-device"),
+		BoxPlatform: vpn.BoxPlatform(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() {
+		require.NoError(t, client.Stop(context.WithoutCancel(t.Context())))
+		assert.EqualValues(t, 1, native.starts.Load())
+		assert.EqualValues(t, 1, native.closes.Load())
+	})
+	require.EqualValues(t, 1, native.starts.Load())
+	checkTraffic(t)
+	t.Run("tunnel connects and disconnects while sharing", func(t *testing.T) {
+		_, forwarder := platformTunnel(t, vpn, &native.monitorCapturePlatform)
+		tunnelMonitor := vpn.tunnel.boxInstance.Network().InterfaceMonitor().(libbox.InterfaceUpdateListener)
+		require.True(t, vpn.shared.forwardsTo(forwarder, tunnelMonitor))
+		require.EqualValues(t, 1, native.starts.Load())
+		require.Zero(t, native.closes.Load())
+		checkTraffic(t)
+		forwarder.UpdateDefaultInterface("", -1, false, false)
+		forwarder.UpdateDefaultInterface(native.network.Name, int32(native.network.Index), true, false)
+		checkTraffic(t)
+	})
+	require.Zero(t, native.closes.Load())
+	checkTraffic(t)
+	require.Positive(t, native.protected.Load())
+}
+
+func registerMonitorTestPeer(t *testing.T, mux *http.ServeMux) func(*testing.T) {
+	t.Helper()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	}))
+	t.Cleanup(origin.Close)
+	fixture, err := os.ReadFile("testdata/peer-monitor.json.tmpl")
+	require.NoError(t, err)
+	privateKey, publicKey, err := samizdat.GenerateKeyPair()
+	require.NoError(t, err)
+	shortID, err := samizdat.GenerateShortID()
+	require.NoError(t, err)
+	cert := origin.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	require.NoError(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	peerAddress := listener.Addr().String()
+	port := listener.Addr().(*net.TCPAddr).Port
+	t.Setenv(env.PeerExternalPort.String(), strconv.Itoa(port))
+	config := fmt.Sprintf(string(fixture), port, privateKey, shortID, certPEM, keyPEM, origin.Listener.Addr())
+	require.NoError(t, listener.Close())
+	mux.HandleFunc("POST /peer/register", func(w http.ResponseWriter, r *http.Request) {
+		var req peer.RegisterRequest
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.EqualValues(t, port, req.InternalPort) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.NoError(t, json.NewEncoder(w).Encode(peer.RegisterResponse{RouteID: "test-route", ServerConfig: config}))
+	})
+	return func(t *testing.T) {
+		t.Helper()
+		consumer, err := samizdat.NewClient(samizdat.ClientConfig{
+			ServerAddr: peerAddress,
+			ServerName: "example.com",
+			PublicKey:  publicKey,
+			ShortID:    shortID,
+		})
+		require.NoError(t, err)
+		defer consumer.Close()
+		transport := origin.Client().Transport.(*http.Transport).Clone()
+		transport.DialContext = consumer.DialContext
+		defer transport.CloseIdleConnections()
+		httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		res, err := httpClient.Get(origin.URL + "/through-peer")
+		require.NoError(t, err)
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		require.Equal(t, "/through-peer", string(body))
+	}
 }
 
 func TestSharedPlatformIgnoresARetiredForwarder(t *testing.T) {

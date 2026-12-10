@@ -1,0 +1,123 @@
+{
+  "country": "US",
+  "features": {
+    "direct_exit": false,
+    "helper_invites": true,
+    "helper_reverse": true,
+    "otel.logs": false,
+    "otel.metrics": false,
+    "otel.traces": false,
+    "personal_proxies_intro": true,
+    "private.gcp": false,
+    "proxyless": false,
+    "unbounded": false
+  },
+  "poll_interval_seconds": 180,
+  "smart_routing": [
+    {
+      "category": "direct",
+      "outbounds": [
+        "direct"
+      ],
+      "rule_sets": [
+        {
+          "tag": "smart-routing-us-common-direct",
+          "url": "https://raw.githubusercontent.com/getlantern/rulesets/refs/heads/main/srs/common.srs"
+        }
+      ]
+    }
+  ],
+  "ad_block": [
+    {
+      "tag": "acl-ban-ad",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/ACL4SSR/BanAD.srs"
+    },
+    {
+      "tag": "acl-ban-program-ad",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/ACL4SSR/BanProgramAD.srs"
+    },
+    {
+      "tag": "acl-ban-company-ad",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/ACL4SSR/BanADCompany.srs"
+    },
+    {
+      "tag": "geosite-category-ads",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geosite/category-ads.srs"
+    },
+    {
+      "tag": "geosite-malware",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geosite/malware.srs"
+    },
+    {
+      "tag": "geosite-phishing",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geosite/phishing.srs"
+    },
+    {
+      "tag": "geoip-malware",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geoip/malware.srs"
+    },
+    {
+      "tag": "geoip-phishing",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geoip/phishing.srs"
+    },
+    {
+      "tag": "geosite-cryptominers",
+      "url": "https://raw.githubusercontent.com/KaringX/karing-ruleset/sing/geo/geosite/cryptominers.srs"
+    }
+  ],
+  "options": {
+    "dns": {
+      "final": "dns_remote",
+      "rules": [
+        {
+          "query_type": [
+            "A",
+            "AAAA"
+          ],
+          "server": "dns_fakeip"
+        },
+        {
+          "action": "predefined",
+          "query_type": [
+            "HTTPS",
+            "SVCB"
+          ],
+          "rcode": "NOERROR"
+        }
+      ],
+      "servers": [
+        {
+          "detour": "auto",
+          "path": "/dns-query",
+          "server": "9.9.9.9",
+          "server_port": 443,
+          "tag": "dns_remote",
+          "type": "https"
+        },
+        {
+          "path": "/dns-query",
+          "server": "9.9.9.9",
+          "server_port": 443,
+          "tag": "dns_local",
+          "type": "https"
+        },
+        {
+          "inet4_range": "198.18.0.0/15",
+          "inet6_range": "fc00::/18",
+          "tag": "dns_fakeip",
+          "type": "fakeip"
+        }
+      ]
+    },
+    "route": {
+      "default_domain_resolver": "dns_local",
+      "final": "auto",
+      "rules": [
+        {
+          "ip_cidr": "9.9.9.9/32",
+          "outbound": "direct"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,100 @@
+name: iOS memory
+
+# Measures the iOS extension's memory footprint for a pull request's head and
+# its base in the iOS simulator (cmd/iosmem), and fails when the head regresses.
+# It takes about 25 minutes of a macOS runner, so it runs only on request: label
+# a pull request "ios-memory", or dispatch it with the refs to compare. A
+# dispatch with head_only measures the head alone.
+on:
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Baseline ref
+        required: true
+        default: main
+      head:
+        description: Candidate ref
+        required: true
+      head_only:
+        description: Measure the head alone, without a baseline
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'ios-memory') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ios-memory'))
+    # At job level, so a run whose job is skipped cancels nothing.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HEAD_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.head_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.head }}
+          path: head
+          persist-credentials: false
+
+      - if: env.HEAD_ONLY != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.base }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: head/go.mod
+          cache-dependency-path: head/go.sum
+
+      # The head's iosmem builds and measures every tree, so they use the same
+      # scenario, servers and target code.
+      - name: Build iosmem
+        working-directory: head
+        run: go build -o "$RUNNER_TEMP/iosmem" ./cmd/iosmem
+
+      - name: Build simulator targets
+        run: |
+          if [ "$HEAD_ONLY" != true ]; then
+            "$RUNNER_TEMP/iosmem" build -src base -o "$RUNNER_TEMP/target-base"
+          fi
+          "$RUNNER_TEMP/iosmem" build -src head -o "$RUNNER_TEMP/target-head"
+
+      - name: Measure
+        if: env.HEAD_ONLY == 'true'
+        run: |
+          set -o pipefail
+          status=0
+          sudo "$RUNNER_TEMP/iosmem" run -target "$RUNNER_TEMP/target-head" -runs 5 -out iosmem-out \
+            | tee "$RUNNER_TEMP/results.txt" || status=$?
+          { echo '```'; cat "$RUNNER_TEMP/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Compare
+        if: env.HEAD_ONLY != 'true'
+        run: |
+          status=0
+          sudo "$RUNNER_TEMP/iosmem" compare -a "$RUNNER_TEMP/target-base" -b "$RUNNER_TEMP/target-head" \
+            -runs 5 -out iosmem-out || status=$?
+          if [ -f iosmem-out/report.txt ]; then
+            { echo '```'; cat iosmem-out/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iosmem-out
+          path: iosmem-out
+          if-no-files-found: ignore

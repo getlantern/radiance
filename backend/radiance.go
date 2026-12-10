@@ -284,7 +284,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		}
 	}, func() bool {
 		return backend != nil && backend.peerForPairings.Load()
-	}, vpnClient.PhysicalInterfaceControl)
+	}, vpnClient)
 	if err != nil {
 		slog.Error("Loading peer client", "error", err)
 	}
@@ -2891,12 +2891,18 @@ func (r *LocalBackend) RemoveDevice(ctx context.Context, deviceID string) (*acco
 	return r.accountClient.RemoveDevice(ctx, deviceID)
 }
 
+// RemoveDeviceForLogin authorizes the removal without switching the active account.
+func (r *LocalBackend) RemoveDeviceForLogin(ctx context.Context, deviceID string, auth account.DeviceLimitAuthorization) (*account.LinkResponse, error) {
+	return r.accountClient.RemoveDeviceForLogin(ctx, deviceID, auth)
+}
+
 func (r *LocalBackend) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*account.UserData, error) {
 	return r.accountClient.OAuthLoginCallback(ctx, oAuthToken)
 }
 
-// OAuthDeviceLimitCallback stores the account identity from a device-limit
-// OAuth token without logging the user in.
+// OAuthDeviceLimitCallback rejects the legacy device-limit flow.
+//
+// Deprecated: Use RemoveDeviceForLogin when a device is selected.
 func (r *LocalBackend) OAuthDeviceLimitCallback(ctx context.Context, oAuthToken string) error {
 	return r.accountClient.OAuthDeviceLimitCallback(ctx, oAuthToken)
 }

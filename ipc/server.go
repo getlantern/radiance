@@ -106,20 +106,23 @@ const (
 	splitTunnelEndpoint = "/split-tunnel"
 
 	// Account endpoints
-	accountNewUserEndpoint          = "/account/new-user"
-	accountLoginEndpoint            = "/account/login"
-	accountLogoutEndpoint           = "/account/logout"
-	accountUserDataEndpoint         = "/account/user"
-	accountDevicesEndpoint          = "/account/devices/"
-	accountSignupEndpoint           = "/account/signup/"
-	accountVerifyPasswordEndpoint   = "/account/verify-password"
-	accountEmailEndpoint            = "/account/email"
-	accountRecoveryEndpoint         = "/account/recovery"
-	accountDeleteEndpoint           = "/account/delete"
-	accountOAuthEndpoint            = "/account/oauth"
-	accountOAuthDeviceLimitEndpoint = "/account/oauth/device-limit"
-	accountDataCapEndpoint          = "/account/datacap"
-	accountDataCapStreamEndpoint    = "/account/datacap/stream"
+	accountNewUserEndpoint            = "/account/new-user"
+	accountLoginEndpoint              = "/account/login"
+	accountScopedLoginEndpoint        = "/account/login/scoped"
+	accountLogoutEndpoint             = "/account/logout"
+	accountUserDataEndpoint           = "/account/user"
+	accountDevicesEndpoint            = "/account/devices/"
+	accountDeviceLimitRemovalEndpoint = "/account/device-limit/remove"
+	accountSignupEndpoint             = "/account/signup/"
+	accountVerifyPasswordEndpoint     = "/account/verify-password"
+	accountEmailEndpoint              = "/account/email"
+	accountRecoveryEndpoint           = "/account/recovery"
+	accountDeleteEndpoint             = "/account/delete"
+	accountOAuthEndpoint              = "/account/oauth"
+	accountScopedOAuthEndpoint        = "/account/oauth/scoped"
+	accountOAuthDeviceLimitEndpoint   = "/account/oauth/device-limit"
+	accountDataCapEndpoint            = "/account/datacap"
+	accountDataCapStreamEndpoint      = "/account/datacap/stream"
 
 	// Subscription endpoints
 	subscriptionActivationEndpoint         = "/subscription/activation"
@@ -329,15 +332,18 @@ func newLocalAPI(b *backend.LocalBackend, withAuth bool) *localapi {
 	// Account
 	mux.HandleFunc("POST "+accountNewUserEndpoint, traced(s.accountNewUserHandler))
 	mux.HandleFunc("POST "+accountLoginEndpoint, traced(s.accountLoginHandler))
+	mux.HandleFunc("POST "+accountScopedLoginEndpoint, traced(s.accountLoginHandler))
 	mux.HandleFunc("POST "+accountLogoutEndpoint, traced(s.accountLogoutHandler))
 	mux.HandleFunc("GET "+accountUserDataEndpoint, traced(s.accountUserDataHandler))
 	mux.HandleFunc(accountDevicesEndpoint+"{deviceID...}", traced(s.accountDevicesHandler))
+	mux.HandleFunc("POST "+accountDeviceLimitRemovalEndpoint, traced(s.accountDeviceLimitRemovalHandler))
 	mux.HandleFunc("POST "+accountSignupEndpoint+"{action...}", traced(s.accountSignupHandler))
 	mux.HandleFunc("POST "+accountVerifyPasswordEndpoint, traced(s.accountVerifyPasswordHandler))
 	mux.HandleFunc("POST "+accountEmailEndpoint+"/{action}", traced(s.accountEmailHandler))
 	mux.HandleFunc("POST "+accountRecoveryEndpoint+"/{action}", traced(s.accountRecoveryHandler))
 	mux.HandleFunc("DELETE "+accountDeleteEndpoint, traced(s.accountDeleteHandler))
 	mux.HandleFunc(accountOAuthEndpoint, traced(s.accountOAuthHandler))
+	mux.HandleFunc("GET "+accountScopedOAuthEndpoint, traced(s.accountOAuthHandler))
 	mux.HandleFunc("POST "+accountOAuthDeviceLimitEndpoint, traced(s.accountOAuthDeviceLimitHandler))
 	mux.HandleFunc("GET "+accountDataCapEndpoint, traced(s.accountDataCapHandler))
 
@@ -1164,6 +1170,11 @@ func (s *localapi) accountLoginHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
+	// Older clients follow a blocked login with an unscoped removal from the active account.
+	if !userData.Success && r.URL.Path == accountLoginEndpoint {
+		http.Error(w, account.ErrDeviceLimitClient.Error(), http.StatusConflict)
+		return
+	}
 	writeJSON(w, http.StatusOK, userData)
 }
 
@@ -1213,6 +1224,24 @@ func (s *localapi) accountDevicesHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, devices)
+}
+
+func (s *localapi) accountDeviceLimitRemovalHandler(w http.ResponseWriter, r *http.Request) {
+	var req deviceLimitRemovalRequest
+	if err := decodeJSON(r, &req); err != nil || req.DeviceID == "" {
+		http.Error(w, "invalid device-limit authorization", http.StatusBadRequest)
+		return
+	}
+	resp, err := s.backend(r.Context()).RemoveDeviceForLogin(r.Context(), req.DeviceID, req.DeviceLimitAuthorization)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, account.ErrInvalidToken) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // accountSignupHandler handles POST /account/signup, /account/signup/confirm, and /account/signup/resend.
@@ -1342,7 +1371,6 @@ func (s *localapi) accountDeleteHandler(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, userData)
 }
 
-// accountOAuthHandler handles GET /account/oauth (login URL) and POST /account/oauth (callback).
 func (s *localapi) accountOAuthHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		var req OAuthTokenRequest
@@ -1382,7 +1410,7 @@ func (s *localapi) accountOAuthDeviceLimitHandler(w http.ResponseWriter, r *http
 		return
 	}
 	if err := s.backend(r.Context()).OAuthDeviceLimitCallback(r.Context(), req.OAuthToken); err != nil {
-		status := http.StatusInternalServerError
+		status := http.StatusConflict
 		if errors.Is(err, account.ErrInvalidToken) {
 			status = http.StatusBadRequest
 		}

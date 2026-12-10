@@ -36,6 +36,11 @@ type OAuthTokenRequest struct {
 	OAuthToken string `json:"oAuthToken"`
 }
 
+type deviceLimitRemovalRequest struct {
+	DeviceID string `json:"deviceID"`
+	account.DeviceLimitAuthorization
+}
+
 type CodeRequest struct {
 	Code    string `json:"code"`
 	Channel string `json:"channel"`
