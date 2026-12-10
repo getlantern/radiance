@@ -138,17 +138,20 @@ func CloseContext(ctx context.Context) error {
 	return errs
 }
 
-func buildResources(serviceName string, a Attributes) []attribute.KeyValue {
-	e := "prod"
+func deploymentEnvironment() string {
 	if v := env.GetString(env.ENV); v != "" {
-		e = v
+		return v
 	}
+	return "prod"
+}
+
+func buildResources(serviceName string, a Attributes) []attribute.KeyValue {
 	return []attribute.KeyValue{
 		semconv.ServiceNameKey.String(serviceName),
 		semconv.ServiceVersionKey.String(a.AppVersion),
 		semconv.VCSRefHeadRevisionKey.String(a.BuildCommit),
 		semconv.BuildTimeKey.String(a.BuildTime),
-		semconv.DeploymentEnvironmentNameKey.String(e),
+		semconv.DeploymentEnvironmentNameKey.String(deploymentEnvironment()),
 		semconv.OSNameKey.String(a.OSName),
 		semconv.OSVersionKey.String(a.OSVersion),
 		semconv.HostArchKey.String(a.OSArch),
@@ -248,14 +251,14 @@ func NewTracerProvider(ctx context.Context, serviceName, deviceID string, cfg co
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
-	tracerProvider, _, err := newTracerProvider(ctx, res, cfg.OTEL)
+	tracerProvider, _, err := newTracerProvider(ctx, res, cfg.OTEL, ratioSampler(cfg.OTEL))
 	return tracerProvider, err
 }
 
 // newTracerProvider is the exporter and provider both Initialize and
 // NewTracerProvider build; shutting the provider down also stops the
 // exporter.
-func newTracerProvider(ctx context.Context, res *resource.Resource, cfg common.OTEL) (*sdktrace.TracerProvider, *otlptrace.Exporter, error) {
+func newTracerProvider(ctx context.Context, res *resource.Resource, cfg common.OTEL, sampler sdktrace.Sampler) (*sdktrace.TracerProvider, *otlptrace.Exporter, error) {
 	exporter, err := otlptrace.New(
 		ctx,
 		otlptracegrpc.NewClient(
@@ -268,15 +271,19 @@ func newTracerProvider(ctx context.Context, res *resource.Resource, cfg common.O
 		return nil, nil, fmt.Errorf("failed to create exporter: %w", err)
 	}
 	tracerProvider := sdktrace.NewTracerProvider(
-		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.TracesSampleRate))),
+		sdktrace.WithSampler(sampler),
 		sdktrace.WithBatcher(newRedactingExporter(exporter)),
 		sdktrace.WithResource(res),
 	)
 	return tracerProvider, exporter, nil
 }
 
+func ratioSampler(cfg common.OTEL) sdktrace.Sampler {
+	return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.TracesSampleRate))
+}
+
 func initTracer(ctx context.Context, res *resource.Resource, cfg common.OTEL) (func(context.Context) error, error) {
-	tracerProvider, exporter, err := newTracerProvider(ctx, res, cfg)
+	tracerProvider, exporter, err := newTracerProvider(ctx, res, cfg, ratioSampler(cfg))
 	if err != nil {
 		return nil, err
 	}

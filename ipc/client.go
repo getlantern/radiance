@@ -27,6 +27,7 @@ import (
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/peer"
 	"github.com/getlantern/radiance/servers"
+	"github.com/getlantern/radiance/telemetry"
 	"github.com/getlantern/radiance/unbounded"
 	"github.com/getlantern/radiance/usermessage"
 	"github.com/getlantern/radiance/vpn"
@@ -765,6 +766,14 @@ func (c *Client) SubscriptionPaymentRedirectURL(ctx context.Context, data accoun
 	var resp URLResponse
 	err := c.doJSON(ctx, http.MethodPost, subscriptionPaymentRedirectURLEndpoint, data, &resp)
 	return resp.URL, err
+}
+
+// RecordAppEvent reports a client UI event; see [telemetry.RecordAppEvent]. A malformed
+// event fails with a 400 [Error], and a daemon older than this endpoint answers with a 404
+// [Error].
+func (c *Client) RecordAppEvent(ctx context.Context, e telemetry.AppEvent) error {
+	_, err := c.do(ctx, http.MethodPost, telemetryEventEndpoint, e)
+	return err
 }
 
 // SubscriptionPlans returns available subscription plans for the given channel.
