@@ -31,7 +31,7 @@ func TestFetchConfig(t *testing.T) {
 	privateKey, err := wgtypes.GenerateKey()
 	require.NoError(t, err)
 
-	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs}
+	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName}
 	tests := []struct {
 		name               string
 		preferredServerLoc *C.ServerLocation
@@ -130,6 +130,10 @@ func TestFetchConfig(t *testing.T) {
 				"the server sends the Unbounded outbound's direct_exit only to clients advertising this")
 			assert.NotContains(t, confReq.Capabilities, C.CapabilityUnboundedDirectExit,
 				"the server sends nothing for the pre-obfuscation capability")
+			assert.Equal(t, "ech_outer_server_name", C.CapabilityECHOuterServerName,
+				"the server matches this exact wire string")
+			assert.Contains(t, confReq.Capabilities, C.CapabilityECHOuterServerName,
+				"the server assigns Cloudflare-fronted tracks only to clients advertising this")
 			if tt.preferredServerLoc != nil {
 				assert.Equal(t, tt.preferredServerLoc, confReq.PreferredLocation)
 			}

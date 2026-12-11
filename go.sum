@@ -255,8 +255,8 @@ github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c h1:ZzxuhIWO295y4eE6
 github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c/go.mod h1:b5teAOFT+vpBqc2CHoz74QTEM15iOv1PLdQogwXcfrM=
 github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037 h1:8CDn3kCdkvV3UQfLijaOnehkZXO7iI/cMRDPBhH+hmU=
 github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037/go.mod h1:zWl6uq4JmhRaBTL4DqTmk8H/2qFp9hgMpB/jV9VPuHk=
-github.com/getlantern/common v1.2.1-0.20261125180934-59abaebf5feb h1:U/QLnrvj1gBxUWdYC9rxm7olq4hSCPesZnnLuo5G+XU=
-github.com/getlantern/common v1.2.1-0.20261125180934-59abaebf5feb/go.mod h1:onc8RLtYJudY+vr/f6yIoHkrjI2BVZzw+jiOCL3jjd8=
+github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4 h1:AcyTXvBZYUSOa51pWXNH6/btnVASGyDyy0Re5CsG/xI=
+github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4/go.mod h1:onc8RLtYJudY+vr/f6yIoHkrjI2BVZzw+jiOCL3jjd8=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201 h1:oEZYEpZo28Wdx+5FZo4aU7JFXu0WG/4wJWese5reQSA=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201/go.mod h1:Y9WZUHEb+mpra02CbQ/QczLUe6f0Dezxaw5DCJlJQGo=
 github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b h1:Cvm2HlpOXuIMjngMJheLn4Y8dDg9stVT42fHkzDFflg=
