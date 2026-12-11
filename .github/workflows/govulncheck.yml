@@ -1,0 +1,33 @@
+name: govulncheck
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/govulncheck.yml'
+  pull_request:
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/govulncheck.yml'
+  # Catches newly published vulnerabilities in unchanged dependencies.
+  schedule:
+    - cron: "0 14 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Scan reachable vulnerabilities
+        run: CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 -tags with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme ./...
