@@ -2,9 +2,6 @@ package backend
 
 import (
 	"context"
-	"io"
-	"log/slog"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,17 +34,6 @@ func TestAppEventsNeedAnEndpointAndOnlyTheirOwnFeature(t *testing.T) {
 func TestAppEventsFollowCurrentConfigUntilClose(t *testing.T) {
 	require.NoError(t, telemetry.StopAppEvents())
 	t.Cleanup(func() { _ = telemetry.StopAppEvents() })
-	var starts atomic.Int32
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.MessageKey && a.Value.String() == "App events initialized" {
-				starts.Add(1)
-			}
-			return a
-		},
-	})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	cfg := cachedConfig()
 	cfg.Features = map[string]bool{telemetry.AppEventsFeature: true}
@@ -56,16 +42,16 @@ func TestAppEventsFollowCurrentConfigUntilClose(t *testing.T) {
 	r.ctx, r.cancel = context.WithCancel(r.ctx)
 	t.Cleanup(r.Close)
 	r.startAppEvents()
-	require.EqualValues(t, 1, starts.Load())
+	require.True(t, telemetry.AppEventsRunning())
 
 	require.NoError(t, telemetry.StopAppEvents())
 	events.Emit(config.NewConfigEvent{New: cachedConfig()})
-	require.Eventually(t, func() bool { return starts.Load() == 2 }, 2*time.Second, 10*time.Millisecond,
+	require.Eventually(t, telemetry.AppEventsRunning, 2*time.Second, 10*time.Millisecond,
 		"the current config enables app events even though the delayed notification does not")
 
 	r.Close()
 	r.applyAppEvents()
-	require.EqualValues(t, 2, starts.Load(), "a late callback must not restart the closed backend's pipeline")
+	require.False(t, telemetry.AppEventsRunning(), "a late callback must not restart the closed backend's pipeline")
 }
 
 func deviceTracingRunning() bool {

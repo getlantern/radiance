@@ -154,4 +154,5 @@ func TestStopAppEventsDrainsQueuedEvents(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, "funnel.viewed", spans[0].Name)
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}), "a stopped recorder drops events")
+	assert.Len(t, rec.GetSpans(), 1)
 }
