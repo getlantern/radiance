@@ -86,6 +86,11 @@ func RecordAppEvent(e AppEvent) error {
 	return nil
 }
 
+// AppEventsRunning reports whether the app event pipeline is running.
+func AppEventsRunning() bool {
+	return appEventProvider.Load() != nil
+}
+
 // appEventResource omits the device ID and anything else that could single out a device.
 func appEventResource(a Attributes) *resource.Resource {
 	return resource.NewSchemaless(

@@ -1273,26 +1273,25 @@ func (r *LocalBackend) stopTelemetry() {
 // startAppEvents keeps the app event pipeline following the config for the backend's lifetime,
 // independent of telemetry consent.
 func (r *LocalBackend) startAppEvents() {
-	if cfg, err := r.confHandler.GetConfig(); err == nil {
-		r.applyAppEvents(*cfg)
-	}
-	events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
-		r.applyAppEvents(*evt.New)
-	})
+	events.SubscribeContext(r.ctx, func(config.NewConfigEvent) { r.applyAppEvents() })
+	r.applyAppEvents()
 }
 
 func appEventsEnabled(cfg config.Config) bool {
 	return cfg.Features[telemetry.AppEventsFeature] && cfg.OTEL.Endpoint != ""
 }
 
-func (r *LocalBackend) applyAppEvents(cfg config.Config) {
+// applyAppEvents reads the current config under the lock so a delayed callback
+// can't undo a newer update.
+func (r *LocalBackend) applyAppEvents() {
 	r.appEventsMu.Lock()
 	defer r.appEventsMu.Unlock()
 	if r.appEventsClosed {
 		return
 	}
-	if appEventsEnabled(cfg) {
-		telemetry.SetupAppEvents(cfg)
+	cfg, err := r.confHandler.GetConfig()
+	if err == nil && appEventsEnabled(*cfg) {
+		telemetry.SetupAppEvents(*cfg)
 		return
 	}
 	if err := telemetry.StopAppEvents(); err != nil {
