@@ -354,6 +354,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
 	bOptions.Options.Services = allowedServices(bOptions.Options.Services)
+	bOptions.Options.Services = omitSpentEvalServices(bOptions.Options.Services, bOptions.BasePath)
 	if err := hostaccess.CheckOptions(bOptions.Options); err != nil {
 		return O.Options{}, "", err
 	}

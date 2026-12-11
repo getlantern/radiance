@@ -329,6 +329,9 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 			if err := c.restoreProxylessLocked(boxOptions.Proxyless); err != nil {
 				c.logger.Warn("Failed to restore the proxyless state on the new tunnel", "error", err)
 			}
+			if err := recordSpentEvalTokens(options, boxOptions.BasePath); err != nil {
+				c.logger.Warn("Failed to record the outbound evaluation token as used", "error", err)
+			}
 			c.setStatus(Connected, nil)
 			c.logger.Debug("Tunnel started")
 			return nil

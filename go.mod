@@ -84,7 +84,7 @@ require (
 	github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
-	github.com/getlantern/lantern-box v0.0.263
+	github.com/getlantern/lantern-box v0.0.267-0.20261211173457-7e3fa3f6c9f7
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
@@ -188,7 +188,7 @@ require (
 	github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b // indirect
 	github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e // indirect
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395 // indirect
-	github.com/getlantern/twiddle v0.0.0-20261209015903-5ae3a73f64d0 // indirect
+	github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41 // indirect
 	github.com/go-chi/chi/v5 v5.2.5 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
 	github.com/go-llsqlite/adapter v0.0.0-20230927005056-7f5ce7f0c916 // indirect
