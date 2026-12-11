@@ -128,7 +128,7 @@ func TestCloseContextLeavesAppEventsRunning(t *testing.T) {
 }
 
 type shutdownRecorder struct {
-	sdktrace.SpanProcessor
+	*tracetest.InMemoryExporter
 	shutdownCtxErrs []error
 }
 
@@ -137,13 +137,21 @@ func (r *shutdownRecorder) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func TestStopAppEventsShutsDownTheProcessors(t *testing.T) {
-	rec := &shutdownRecorder{SpanProcessor: sdktrace.NewSimpleSpanProcessor(tracetest.NewInMemoryExporter())}
-	appEventProvider.Store(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+func TestStopAppEventsDrainsQueuedEvents(t *testing.T) {
+	rec := &shutdownRecorder{InMemoryExporter: tracetest.NewInMemoryExporter()}
+	appEventProvider.Store(sdktrace.NewTracerProvider(sdktrace.WithBatcher(rec,
+		sdktrace.WithBatchTimeout(time.Hour), sdktrace.WithMaxExportBatchSize(32))))
+	t.Cleanup(func() { _ = StopAppEvents() })
+
+	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}))
+	require.Empty(t, rec.GetSpans())
 
 	require.NoError(t, StopAppEvents())
 
 	assert.Nil(t, appEventProvider.Load())
-	assert.Equal(t, []error{nil}, rec.shutdownCtxErrs, "the processor is shut down once, on a live context")
+	assert.Equal(t, []error{nil}, rec.shutdownCtxErrs, "the exporter is shut down once, on a live context")
+	spans := rec.GetSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "funnel.viewed", spans[0].Name)
 	require.NoError(t, RecordAppEvent(AppEvent{Name: "funnel.viewed"}), "a stopped recorder drops events")
 }
