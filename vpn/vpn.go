@@ -73,6 +73,8 @@ func (s *VPNStatus) String() string {
 // VPNClient manages the lifecycle of the VPN tunnel.
 type VPNClient struct {
 	tunnel *tunnel
+	// A detached tunnel can still own the cache lock and TUN after a close timeout.
+	closing atomic.Bool
 	// boxCtx is tunnel's sing-box context, read lock-free so the Unbounded
 	// widget's sockets never wait out a connect.
 	boxCtx atomic.Pointer[context.Context]
@@ -245,6 +247,7 @@ func NewVPNClient(dataPath string, logger *slog.Logger, platformIfce PlatformInt
 	return c
 }
 
+// Connect starts the tunnel unless a previous tunnel is still releasing its resources.
 func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "connect")
 	defer span.End()
@@ -265,6 +268,9 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closing.Load() {
+		return errors.New("previous tunnel is still closing")
+	}
 	if c.tunnel != nil {
 		switch status := c.Status(); status {
 		case Connected:
@@ -353,14 +359,19 @@ func (c *VPNClient) close() error {
 
 	c.logger.Debug("Closing tunnel")
 	c.setStatus(Disconnecting, nil)
+	c.closing.Store(true)
+	t.closers = append(t.closers, closerFunc(func() error {
+		if c.platformIfce != nil {
+			c.platformIfce.PostServiceClose()
+		}
+		c.closing.Store(false)
+		return nil
+	}))
 	if err := t.close(); err != nil {
 		c.setStatus(ErrorStatus, err)
 		return err
 	}
 	c.setStatus(Disconnected, nil)
-	if c.platformIfce != nil {
-		c.platformIfce.PostServiceClose()
-	}
 	c.logger.Debug("Tunnel closed")
 	runtime.GC()
 	return nil
@@ -843,15 +854,15 @@ func (c *VPNClient) ActiveConnectionCount() int64 {
 	return c.tunnel.connTracker.activeConnectionCount()
 }
 
-// ClearTunnelCache removes the tunnel cache file at dataPath. If the tunnel is active it records
+// ClearTunnelCache removes the tunnel cache file at dataPath. If the file is in use it records
 // a marker so the next tunnel start can retry the deletion. The returned flag reports whether
 // the caller should restart the tunnel now to apply a deferred clear.
 func (c *VPNClient) ClearTunnelCache(dataPath string) (shouldRestart bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.tunnel != nil {
-		return true, writeCacheClearMarker(dataPath)
+	if c.tunnel != nil || c.closing.Load() {
+		return c.tunnel != nil, writeCacheClearMarker(dataPath)
 	}
 
 	if err := removeCacheFile(dataPath); err != nil {
@@ -1132,7 +1143,7 @@ func (c *VPNClient) AutoSelectedChangeListener(ctx context.Context) <-chan struc
 }
 
 // RunOfflineURLTests probes outbounds that pass the host-access check while disconnected.
-// It returns [ErrTunnelAlreadyConnected] if the tunnel is connected.
+// It returns [ErrTunnelAlreadyConnected] while a tunnel is active or still closing.
 //
 // Tests are cancelled and results discarded if ctx is cancelled or
 // [VPNClient.Connect] is called while they are running.
@@ -1145,7 +1156,7 @@ func (c *VPNClient) RunOfflineURLTests(ctx context.Context, basePath string, out
 	defer recoverToError(&err, "running offline URL tests")
 
 	c.mu.Lock()
-	if c.tunnel != nil {
+	if c.tunnel != nil || c.closing.Load() {
 		c.mu.Unlock()
 		return nil, ErrTunnelAlreadyConnected
 	}

@@ -254,7 +254,8 @@ func TestDisconnectDoesNotBlockReverseUpdatesOnNextTunnel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	old := &tunnel{ctx: ctx, cancel: cancel, closeTimeout: 50 * time.Millisecond}
-	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	platform := &stubPlatform{}
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), platform)
 	c.setTunnelLocked(old)
 	c.status.Store(Connected)
 
@@ -268,6 +269,15 @@ func TestDisconnectDoesNotBlockReverseUpdatesOnNextTunnel(t *testing.T) {
 	go func() { stopped <- c.Disconnect() }()
 	require.ErrorContains(t, awaitVPNResult(t, stopped), "timeout waiting for tunnel to close")
 
+	require.ErrorContains(t, c.Connect(t.Context(), BoxOptions{}), "previous tunnel is still closing")
+	_, err := c.RunOfflineURLTests(t.Context(), "", nil, nil, nil)
+	require.ErrorIs(t, err, ErrTunnelAlreadyConnected)
+
+	release()
+	require.NoError(t, awaitVPNResult(t, first))
+	require.Eventually(t, func() bool { return !c.closing.Load() }, 2*time.Second, time.Millisecond)
+	assert.True(t, platform.postCloseCalled)
+
 	next := startPersonalProxiesTestTunnel(t)
 	c.mu.Lock()
 	c.setTunnelLocked(next)
@@ -277,8 +287,6 @@ func TestDisconnectDoesNotBlockReverseUpdatesOnNextTunnel(t *testing.T) {
 	second := make(chan error, 1)
 	go func() { second <- c.SetReverseOutbounds([]string{tag}) }()
 	require.NoError(t, awaitVPNResult(t, second))
-	release()
-	require.NoError(t, awaitVPNResult(t, first))
 	assert.Equal(t, []string{tag}, c.ReverseOutbounds())
 	assert.Equal(t, []string{tag}, personalProxiesMembers(next))
 }
