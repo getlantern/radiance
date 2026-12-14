@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -879,4 +880,20 @@ func TestUsageStatsRepairLeavesALinkedFileAlone(t *testing.T) {
 	info, err := os.Stat(target)
 	require.NoError(t, err)
 	assert.Equal(t, otherUsageMode(), info.Mode().Perm())
+}
+
+type sumCounter struct{ n atomic.Int64 }
+
+func (c *sumCounter) Add(n int64) { c.n.Add(n) }
+
+func TestUsageLanternCounterGetsOnlyLanternBytes(t *testing.T) {
+	s := NewUsageStats(filepath.Join(t.TempDir(), "usage-stats.json"))
+	c := &sumCounter{}
+	s.SetLanternCounter(c)
+	for cat := usageNone; cat < usageCategories; cat++ {
+		s.count(cat, true, 1)
+		s.count(cat, false, 10)
+	}
+	s.count(usageLantern, true, 100)
+	assert.Equal(t, int64(111), c.n.Load(), "sent and received bytes to Lantern's servers, nothing else")
 }

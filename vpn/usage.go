@@ -113,6 +113,9 @@ type UsageStats struct {
 	loc  func() *time.Location
 
 	pending [usageCategories]struct{ up, down atomic.Int64 }
+	// lantern also receives every byte counted to Lantern's servers; nil
+	// for none.
+	lantern ByteCounter
 	// pendingFrom is when the pending totals last went from empty to not,
 	// in Unix nanoseconds, or 0 while they're empty. A save compares it with
 	// a reset another store made, to keep bytes counted after the reset.
@@ -149,9 +152,25 @@ func NewUsageStats(path string) *UsageStats {
 	return &UsageStats{path: path, now: time.Now, loc: helper.LocalZone, since: readUsage(path).Since}
 }
 
+// ByteCounter receives a count of bytes on the data path. Add is called
+// concurrently and must not block.
+type ByteCounter interface {
+	Add(n int64)
+}
+
+// SetLanternCounter makes the store also pass every byte it counts to
+// Lantern's servers, sent or received, to c. It is not safe to call while a
+// tunnel counts.
+func (s *UsageStats) SetLanternCounter(c ByteCounter) {
+	s.lantern = c
+}
+
 // count adds n bytes, sent if up, to c's pending total. It runs on the data
 // path. usageNone's slot is never read.
 func (s *UsageStats) count(c usageCategory, up bool, n int64) {
+	if c == usageLantern && s.lantern != nil {
+		s.lantern.Add(n)
+	}
 	if up {
 		s.pending[c].up.Add(n)
 	} else {

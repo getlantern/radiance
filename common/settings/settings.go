@@ -91,6 +91,9 @@ const (
 	SelectedServerKey _key = "selected_server" // [servers.Server] Server.Options is not stored
 
 	PreferredLocationKey _key = "preferred_location" // [common.PreferredLocation]
+	// DataCapWarningsKey is the highest datacap warning level acknowledged in one
+	// allotment.
+	DataCapWarningsKey _key = "datacap_warnings" // [datacap.warningRecord]
 
 	settingsFileName = "settings.json"
 	// legacySettingsFileName is what v9.0.x called the same file (it was

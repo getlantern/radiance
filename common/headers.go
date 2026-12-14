@@ -98,13 +98,24 @@ func NewRequestWithHeaders(ctx context.Context, method, url string, body io.Read
 	req.Header.Set(PlatformHeader, Platform)
 	req.Header.Set(AppNameHeader, Name)
 	req.Header.Set(DeviceIDHeader, settings.GetString(settings.DeviceIDKey))
-	if tz := LocalTimeZone(); tz != "" {
-		req.Header.Set(TimeZoneHeader, tz)
-	}
-	if ip := publicIP.Load().ip; ip != "" {
-		req.Header.Set(ClientIPHeader, ip)
+	for k, v := range LocationHeaders() {
+		req.Header.Set(k, v)
 	}
 	return req, nil
+}
+
+// LocationHeaders returns the headers the API uses to place a client whose
+// request reaches it through a proxy or front: its time zone and last known
+// public IP, each omitted when unknown.
+func LocationHeaders() map[string]string {
+	h := make(map[string]string, 2)
+	if tz := LocalTimeZone(); tz != "" {
+		h[TimeZoneHeader] = tz
+	}
+	if ip := publicIP.Load().ip; ip != "" {
+		h[ClientIPHeader] = ip
+	}
+	return h
 }
 
 // randomizedString returns a random string to avoid consistent packet lengths censors

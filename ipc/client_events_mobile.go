@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/backend"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/peer"
 	"github.com/getlantern/radiance/unbounded"
@@ -140,13 +140,36 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 	})
 }
 
-// DataCapStream streams data-cap updates while the VPN is connected. Blocks until ctx is cancelled.
-func (c *Client) DataCapStream(ctx context.Context, handler func(account.DataCapInfo)) error {
+// DataCapStream streams the datacap estimate: the current one on subscribing
+// and each time the stream connects, then each change. Blocks until ctx is
+// cancelled.
+func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
+	// The bus worker, this goroutine and the SSE stream all call handler.
+	var mu sync.Mutex
+	send := func(info datacap.Info) {
+		mu.Lock()
+		defer mu.Unlock()
+		handler(info)
+	}
+	sendLocal := func() {
+		if info, ok := c.localDataCapEstimate(); ok {
+			send(*info)
+		}
+	}
+	// The bus subscription is not redundant with SSE: when the tunnel process is down,
+	// the client's fallback LocalBackend emits InfoEvents on the in-process bus.
+	events.SubscribeContext(ctx, func(datacap.InfoEvent) { sendLocal() })
+	sendLocal()
 	if c.localOnly {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return c.dataCapStream(ctx, handler)
+	return c.sseRetryLoop(ctx, accountDataCapStreamEndpoint, func(data []byte) {
+		var info datacap.Info
+		if err := json.Unmarshal(data, &info); err == nil {
+			send(info)
+		}
+	})
 }
 
 // PeerStatusEvents streams peer-share lifecycle status changes. Frames may

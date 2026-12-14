@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/issue"
 	rlog "github.com/getlantern/radiance/log"
@@ -706,11 +706,21 @@ func (c *Client) OAuthDeviceLimitCallback(context.Context, string) error {
 	return account.ErrDeviceLimitClient
 }
 
-// DataCapInfo returns the current data cap information as a JSON string.
-func (c *Client) DataCapInfo(ctx context.Context) (*account.DataCapInfo, error) {
-	var resp account.DataCapInfo
+// DataCapInfo returns the device's datacap usage as the daemon's estimator
+// reports it, after a fresh reading unless one was tried recently or the last
+// one shows the allotment spent. If the reading fails, it is the last estimate.
+func (c *Client) DataCapInfo(ctx context.Context) (*datacap.Info, error) {
+	var resp datacap.Info
 	err := c.doJSON(ctx, http.MethodGet, accountDataCapEndpoint, nil, &resp)
 	return &resp, err
+}
+
+// AckDataCapWarning records that the app has shown the datacap warnings up to
+// level for the allotment ending at allotmentEnd, so they are not sent again.
+// It accepts levels the daemon has not raised.
+func (c *Client) AckDataCapWarning(ctx context.Context, level int, allotmentEnd string) error {
+	return c.doJSON(ctx, http.MethodPost, accountDataCapWarningAckEndpoint,
+		DataCapWarningAck{Level: level, AllotmentEndTime: allotmentEnd}, nil)
 }
 
 ///////////////////
@@ -848,57 +858,6 @@ func (c *Client) sseRetryLoop(ctx context.Context, endpoint string, handler func
 		bo.Wait(ctx)
 	}
 	return ctx.Err()
-}
-
-// dataCapStream runs the data-cap SSE stream only while the VPN is connected. Blocks until ctx
-// is cancelled.
-func (c *Client) dataCapStream(ctx context.Context, handler func(account.DataCapInfo)) error {
-	var (
-		mu       sync.Mutex
-		cancelFn context.CancelFunc
-	)
-
-	decode := func(data []byte) {
-		var info account.DataCapInfo
-		if err := json.Unmarshal(data, &info); err == nil {
-			handler(info)
-		}
-	}
-
-	start := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if cancelFn != nil {
-			return
-		}
-		subCtx, cancel := context.WithCancel(ctx)
-		cancelFn = cancel
-		go c.sseRetryLoop(subCtx, accountDataCapStreamEndpoint, decode)
-	}
-
-	stop := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if cancelFn != nil {
-			cancelFn()
-			cancelFn = nil
-		}
-	}
-	defer stop()
-
-	// check if VPN is already connected before starting the stream, otherwise we might miss the
-	// "connected" event that triggers the stream start
-	if status, err := c.VPNStatus(ctx); err == nil && status == vpn.Connected {
-		start()
-	}
-
-	return c.VPNStatusEvents(ctx, func(evt vpn.StatusUpdateEvent) {
-		if evt.Status == vpn.Connected {
-			start()
-		} else {
-			stop()
-		}
-	})
 }
 
 /////////////

@@ -34,6 +34,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/config"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
@@ -159,9 +160,7 @@ type LocalBackend struct {
 	stopConnMetrics context.CancelFunc
 	connMetricsMu   sync.Mutex
 
-	dataCapCh   chan *account.DataCapInfo // latest datacap update; nil when stream not running
-	stopDataCap context.CancelFunc
-	dataCapMu   sync.Mutex
+	dataCap *datacap.Estimator
 
 	stopSelectionHistoryListener context.CancelFunc
 	selectionHistoryMu           sync.Mutex
@@ -318,7 +317,6 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		},
 		closeOnce: sync.Once{},
 		deviceID:  platformDeviceID,
-		dataCapCh: make(chan *account.DataCapInfo, 1),
 	}
 	r.helperUsage = &helper.Usage{}
 	r.helperPairingKeys = &helper.PairingKeys{}
@@ -341,6 +339,10 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	backend = r
 	r.helperActivity = helper.NewActivityTracker(filepath.Join(dataDir, "helper-activity.json"), r.sharingCounters)
 	r.usageStats = vpn.NewUsageStats(filepath.Join(dataDir, "usage-stats.json"))
+	dataCapMeter := datacap.NewMeter()
+	r.usageStats.SetLanternCounter(dataCapMeter)
+	r.dataCap = datacap.New(dataCapMeter, readDataCap(accountClient.DataCapInfo))
+	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.dataCap.Close(); return nil })
 	vpnClient.SetUsageStats(r.usageStats, r.isPrivateServer)
 	r.sessionHistory = vpn.NewSessionHistory(slog.Default().With("service", "session_history"), r.sessionInfo())
 	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.sessionHistory.Close(); return nil })
@@ -460,6 +462,7 @@ func (r *LocalBackend) Start() {
 	}
 	r.startAppEvents()
 	r.startVPNStatusListeners()
+	r.startDataCapListeners()
 	r.startReverse()
 	r.startAutoSelectedListener()
 	r.startSessionAutoSelectListener()
@@ -861,9 +864,6 @@ func (r *LocalBackend) startVPNStatusListeners() {
 	r.startHelperReconcileListener()
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
 		r.updateConnMetrics(evt.Status)
-	})
-	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
-		r.updateDataCapStream(evt.Status)
 	})
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
 		r.updateSelectionHistoryListener(evt.Status)
@@ -2979,47 +2979,65 @@ func (r *LocalBackend) ValidateEmailRecoveryCode(ctx context.Context, email, cod
 	return r.accountClient.ValidateEmailRecoveryCode(ctx, email, code)
 }
 
-func (r *LocalBackend) DataCapInfo(ctx context.Context) (*account.DataCapInfo, error) {
-	return r.accountClient.DataCapInfo(ctx)
+// DataCapInfo returns the device's datacap usage, as
+// [datacap.Estimator.Read] returns it.
+func (r *LocalBackend) DataCapInfo(ctx context.Context) (*datacap.Info, error) {
+	return r.dataCap.Read(ctx)
 }
 
-// DataCapUpdates returns the channel that receives datacap updates from the
-// upstream SSE stream. The stream runs while the VPN is connected; the channel
-// is never closed so callers should select on it alongside a context or other
-// signal.
-func (r *LocalBackend) DataCapUpdates() <-chan *account.DataCapInfo {
-	return r.dataCapCh
+// DataCapEstimate returns the current datacap estimate, as
+// [datacap.Estimator.Info] returns it.
+func (r *LocalBackend) DataCapEstimate() (*datacap.Info, bool) {
+	return r.dataCap.Info()
 }
 
-func (r *LocalBackend) updateDataCapStream(status vpn.VPNStatus) {
-	r.dataCapMu.Lock()
-	defer r.dataCapMu.Unlock()
-	if status == vpn.Connected {
-		if r.stopDataCap != nil {
-			return // already running
+// AckDataCapWarning records that the app has shown the datacap warnings up
+// to level for the allotment ending at allotmentEnd. It returns
+// datacap.ErrInvalidLevel or datacap.ErrInvalidAllotmentEnd for invalid
+// arguments.
+func (r *LocalBackend) AckDataCapWarning(level int, allotmentEnd string) error {
+	return r.dataCap.Ack(level, allotmentEnd)
+}
+
+// readDataCap returns a ReadFunc that reads with read, except that a Pro user
+// has no cap and makes no request.
+func readDataCap(read datacap.ReadFunc) datacap.ReadFunc {
+	return func(ctx context.Context) (*datacap.Info, error) {
+		if settings.IsPro() {
+			return &datacap.Info{}, nil
 		}
-		ctx, cancel := context.WithCancel(r.ctx)
-		r.stopDataCap = cancel
-		go func() {
-			_ = r.accountClient.DataCapStream(ctx, func(info *account.DataCapInfo) {
-				// Non-blocking send; drops stale updates if the reader is slow.
-				select {
-				case r.dataCapCh <- info:
-				default:
-					select {
-					case <-r.dataCapCh:
-					default:
-					}
-					r.dataCapCh <- info
-				}
-			})
-		}()
-		slog.Debug("Started datacap SSE stream")
-	} else if r.stopDataCap != nil {
-		r.stopDataCap()
-		r.stopDataCap = nil
-		slog.Debug("Stopped datacap SSE stream")
+		return read(ctx)
 	}
+}
+
+// UseDataCapForTest sets the estimator the datacap methods use, for tests of
+// the IPC endpoints.
+func (r *LocalBackend) UseDataCapForTest(e *datacap.Estimator) {
+	r.dataCap = e
+}
+
+// startDataCapListeners tells the datacap estimator when the VPN connects and
+// disconnects, and refreshes its reading when the user or their Pro status
+// changes, since the cap depends on both.
+func (r *LocalBackend) startDataCapListeners() {
+	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
+		r.dataCap.SetConnected(evt.Status == vpn.Connected)
+	})
+	type dataCapAccount struct {
+		id  int64
+		pro bool
+	}
+	current := func() dataCapAccount {
+		return dataCapAccount{settings.GetInt64(settings.UserIDKey), settings.IsPro()}
+	}
+	// A subscriber's callbacks run one at a time, so last needs no lock.
+	last := current()
+	events.SubscribeContext(r.ctx, func(account.UserChangeEvent) {
+		if now := current(); now != last {
+			last = now
+			r.dataCap.Refresh()
+		}
+	})
 }
 
 func (r *LocalBackend) RemoveDevice(ctx context.Context, deviceID string) (*account.LinkResponse, error) {

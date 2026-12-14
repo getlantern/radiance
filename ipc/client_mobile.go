@@ -19,6 +19,7 @@ import (
 
 	"github.com/getlantern/radiance/backend"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/issue"
 	rlog "github.com/getlantern/radiance/log"
 )
@@ -198,6 +199,22 @@ func (c *Client) reportIssue(ctx context.Context, issueType issue.IssueType, des
 	}
 	c.mu.RUnlock()
 	return be.ReportIssue(ctx, issueType, description, email, additionalAttachments, attachments)
+}
+
+// localDataCapEstimate returns the in-process fallback backend's datacap
+// estimate without taking a reading, or false if that backend isn't running or
+// has no estimate.
+func (c *Client) localDataCapEstimate() (*datacap.Info, bool) {
+	var be *backend.LocalBackend
+	c.mu.RLock()
+	if c.localapi != nil {
+		be = c.localapi.be.Load()
+	}
+	c.mu.RUnlock()
+	if be == nil {
+		return nil, false
+	}
+	return be.DataCapEstimate()
 }
 
 // doLocal serves the request through the given in-process handler.

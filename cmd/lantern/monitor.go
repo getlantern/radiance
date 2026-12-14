@@ -16,9 +16,9 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/ipc"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
@@ -53,7 +53,7 @@ type monitorSnapshot struct {
 	Status           statusSnapshot         `json:"status"`
 	Mode             string                 `json:"mode"`
 	Throughput       vpn.ThroughputSnapshot `json:"throughput"`
-	DataCap          *account.DataCapInfo   `json:"data_cap,omitempty"`
+	DataCap          *datacap.Info          `json:"data_cap,omitempty"`
 	DataCapStreaming bool                   `json:"data_cap_streaming"`
 	DataCapAgeMs     int64                  `json:"data_cap_age_ms,omitempty"`
 	Settings         map[string]any         `json:"settings"`
@@ -653,7 +653,7 @@ func isGroupTag(tag string) bool {
 
 type monitorState struct {
 	mu          sync.Mutex
-	dataCap     atomic.Pointer[account.DataCapInfo]
+	dataCap     atomic.Pointer[datacap.Info]
 	dataCapAt   atomic.Int64 // unix nanoseconds of last update; 0 if never
 	logCapacity int
 	logs        []logEvent
@@ -665,7 +665,7 @@ func newMonitorState(logCapacity int) *monitorState {
 	return &monitorState{logCapacity: logCapacity}
 }
 
-func (s *monitorState) setDataCap(info account.DataCapInfo) {
+func (s *monitorState) setDataCap(info datacap.Info) {
 	cp := info
 	s.dataCap.Store(&cp)
 	s.dataCapAt.Store(time.Now().UnixNano())

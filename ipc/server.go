@@ -19,6 +19,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/config"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal/hostaccess"
@@ -123,6 +124,7 @@ const (
 	accountOAuthDeviceLimitEndpoint   = "/account/oauth/device-limit"
 	accountDataCapEndpoint            = "/account/datacap"
 	accountDataCapStreamEndpoint      = "/account/datacap/stream"
+	accountDataCapWarningAckEndpoint  = "/account/datacap/warnings/ack"
 
 	// Subscription endpoints
 	subscriptionActivationEndpoint         = "/subscription/activation"
@@ -346,6 +348,7 @@ func newLocalAPI(b *backend.LocalBackend, withAuth bool) *localapi {
 	mux.HandleFunc("GET "+accountScopedOAuthEndpoint, traced(s.accountOAuthHandler))
 	mux.HandleFunc("POST "+accountOAuthDeviceLimitEndpoint, traced(s.accountOAuthDeviceLimitHandler))
 	mux.HandleFunc("GET "+accountDataCapEndpoint, traced(s.accountDataCapHandler))
+	mux.HandleFunc("POST "+accountDataCapWarningAckEndpoint, traced(s.accountDataCapWarningAckHandler))
 
 	// SSE routes skip the tracer middleware since it buffers the entire response body.
 	mux.HandleFunc("GET "+accountDataCapStreamEndpoint, s.accountDataCapStreamHandler)
@@ -1429,25 +1432,36 @@ func (s *localapi) accountDataCapHandler(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, info)
 }
 
+// accountDataCapStreamHandler streams the datacap estimate on subscribe and
+// whenever it changes.
 func (s *localapi) accountDataCapStreamHandler(w http.ResponseWriter, r *http.Request) {
-	flusher := sseWriter(w)
-	if flusher == nil {
+	sseStateStream[datacap.InfoEvent](w, r, func() (*datacap.Info, bool) {
+		return s.backend(r.Context()).DataCapEstimate()
+	})
+}
+
+// DataCapWarningAck acknowledges the datacap warnings up to Level for the
+// allotment ending at AllotmentEndTime.
+type DataCapWarningAck struct {
+	Level            int    `json:"level"`
+	AllotmentEndTime string `json:"allotmentEndTime"`
+}
+
+func (s *localapi) accountDataCapWarningAckHandler(w http.ResponseWriter, r *http.Request) {
+	var req DataCapWarningAck
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	ch := s.backend(r.Context()).DataCapUpdates()
-	for {
-		select {
-		case info := <-ch:
-			data, err := json.Marshal(info)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			flusher.Flush()
-		case <-r.Context().Done():
-			return
+	if err := s.backend(r.Context()).AckDataCapWarning(req.Level, req.AllotmentEndTime); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, datacap.ErrInvalidLevel) || errors.Is(err, datacap.ErrInvalidAllotmentEnd) {
+			status = http.StatusBadRequest
 		}
+		http.Error(w, err.Error(), status)
+		return
 	}
+	w.WriteHeader(http.StatusOK)
 }
 
 ///////////////////
