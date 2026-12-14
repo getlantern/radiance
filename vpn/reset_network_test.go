@@ -141,8 +141,10 @@ func TestResetNetworkForMonitorRejectsReplacementAfterWaitingForLock(t *testing.
 
 func TestResetNetworkForMonitorHoldsTunnelUntilResetCompletes(t *testing.T) {
 	oldTunnel, oldRouter := resetTestTunnel(t)
-	newTunnel, _ := resetTestTunnel(t)
-	client := &VPNClient{tunnel: oldTunnel}
+	oldTunnel.ctx, oldTunnel.cancel = context.WithCancel(t.Context())
+	client := NewVPNClient(t.TempDir(), nil, nil)
+	client.setTunnelLocked(oldTunnel)
+	client.status.Store(Connected)
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
@@ -159,20 +161,30 @@ func TestResetNetworkForMonitorHoldsTunnelUntilResetCompletes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("reset did not reach the current tunnel")
 	}
-	locked := client.mu.TryLock()
-	if locked {
-		client.mu.Unlock()
+	stopped := make(chan error, 1)
+	go func() { stopped <- client.Disconnect() }()
+	select {
+	case <-oldTunnel.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("reset prevented tunnel cancellation")
 	}
-	require.False(t, locked, "replacement must wait for reset to finish")
+	select {
+	case err := <-stopped:
+		t.Fatalf("disconnect finished before reset: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
 	unblock()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("reset did not finish")
 	}
-	client.mu.Lock()
-	client.tunnel = newTunnel
-	client.mu.Unlock()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("disconnect did not finish after reset")
+	}
 }
 
 func TestResetNetworkForMonitorAllowsMonitorCallbacks(t *testing.T) {

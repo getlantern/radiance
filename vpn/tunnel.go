@@ -115,8 +115,9 @@ type tunnel struct {
 	// if any, was created with. Guarded by outboundMu.
 	portalMasquerade string
 
-	// outboundMu serializes the outbound mutators.
-	outboundMu sync.Mutex
+	// outboundMu serializes outbound changes and mode-dependent reads.
+	outboundMu  sync.Mutex
+	outboundOps sync.WaitGroup
 	// replacedHelpers holds the helper tags whose outbound addOutboundsLocked
 	// replaced under the same tag since the last syncPersonalProxiesLocked,
 	// which swaps them into the personal proxies group. Guarded by outboundMu.
@@ -623,6 +624,9 @@ func (t *tunnel) selectOutbound(tag string) error {
 	// in the manual selector, which restores its selection, cannot interleave.
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return ErrTunnelNotConnected
+	}
 	if friend, ok := ParsePersonalProxySelection(tag); ok {
 		return t.selectPersonalProxyLocked(friend)
 	}
@@ -653,6 +657,9 @@ func (t *tunnel) selectOutbound(tag string) error {
 func (t *tunnel) selectAuto() error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return ErrTunnelNotConnected
+	}
 	if err := t.selectMode(AutoSelectTag); err != nil {
 		return err
 	}
@@ -846,6 +853,10 @@ func (t *tunnel) createPersonalProxiesLocked(helpers []string) error {
 	return nil
 }
 
+func (t *tunnel) closing() bool {
+	return t.ctx != nil && t.ctx.Err() != nil
+}
+
 // close withdraws this tunnel's published proxy addresses before closing its
 // resources. It returns their joined errors or a timeout while cleanup continues.
 func (t *tunnel) close() error {
@@ -867,13 +878,14 @@ func (t *tunnel) close() error {
 	closers := t.closers
 	recovery := t.netRecovery
 	t.closers = nil
-	t.boxInstance = nil
 
 	done := make(chan error, 1)
 	go func() {
 		if recovery != nil {
 			recovery.stop()
 		}
+		// Manager shutdown must not overlap a replacement, even after timeout.
+		t.outboundOps.Wait()
 		var errs []error
 		for _, closer := range closers {
 			slog.Log(nil, rlog.LevelTrace, "Closing tunnel resource", "type", fmt.Sprintf("%T", closer))
@@ -902,6 +914,7 @@ func (t *tunnel) close() error {
 		slog.Warn("Timed out waiting for tunnel to close; closers still running")
 		return errors.New("timeout waiting for tunnel to close")
 	case err := <-done:
+		t.boxInstance = nil
 		return err
 	}
 }
@@ -975,6 +988,9 @@ func (t *tunnel) applyProbeTimeoutsLocked(list servers.ServerList) {
 // those whose options changed, and with applyOverrides sets list's bandit URL
 // overrides on the auto group. The caller must hold t.outboundMu.
 func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides bool) error {
+	if t.closing() {
+		return errLibboxClosed
+	}
 	list = allowedServers(list)
 	// Before any member joins the auto-select group: adding one probes it at
 	// once, with whatever timeouts the group has then.
@@ -1012,9 +1028,15 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 	for _, outbound := range newOutbounds {
 		logger := t.logFactory.NewLogger("outbound/" + loggableTag(outbound.Tag) + "[" + outbound.Type + "]")
 		prev := t.liveOutbound(outbound.Tag)
+		if ctx.Err() != nil {
+			return errLibboxClosed
+		}
 		err := mutGrpMgr.CreateOutboundForGroup(
 			ctx, router, logger, ManualSelectTag, outbound.Tag, outbound.Type, outbound.Options,
 		)
+		if ctx.Err() != nil {
+			return errLibboxClosed
+		}
 		// An outbound with new options replaces the one under its tag. The
 		// selection groups skip a tag they already hold, so the manual
 		// selector refused it; it is swapped into both groups below.
@@ -1058,7 +1080,7 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 	}
 
 	if contextDone(ctx) {
-		return ctx.Err()
+		return errLibboxClosed
 	}
 
 	for _, endpoint := range newEndpoints {
@@ -1066,6 +1088,9 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 		err := mutGrpMgr.CreateEndpointForGroup(
 			ctx, router, logger, ManualSelectTag, endpoint.Tag, endpoint.Type, endpoint.Options,
 		)
+		if ctx.Err() != nil {
+			return errLibboxClosed
+		}
 		if err == nil {
 			err = mutGrpMgr.AddToGroup(AutoSelectTag, endpoint.Tag)
 		}
@@ -1119,6 +1144,9 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 func (t *tunnel) updateNonSelectableOutbounds(list servers.ServerList) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return errLibboxClosed
+	}
 	return t.updateNonSelectableOutboundsLocked(list)
 }
 
@@ -1136,6 +1164,9 @@ func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) err
 
 	var errs []error
 	for tag := range t.nonSelectableTags {
+		if ctx.Err() != nil {
+			return errLibboxClosed
+		}
 		if _, keep := next[tag]; keep {
 			continue
 		}
@@ -1153,6 +1184,9 @@ func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) err
 	newOutbounds := removeDuplicates(ctx, t.optsMap, list).Outbounds()
 	t.prefetchInviterTickets(newOutbounds)
 	for _, outbound := range newOutbounds {
+		if ctx.Err() != nil {
+			return errLibboxClosed
+		}
 		logger := t.logFactory.NewLogger("outbound/" + outbound.Tag + "[" + outbound.Type + "]")
 		if err := t.outboundMgr.Create(ctx, router, logger, outbound.Tag, outbound.Type, outbound.Options); err != nil {
 			slog.Warn("Failed to load non-selectable outbound",
@@ -1175,6 +1209,9 @@ func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) err
 func (t *tunnel) reconcileHelpers(helpers servers.ServerList) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return errLibboxClosed
+	}
 	if t.mutGrpMgr == nil {
 		return nil
 	}
@@ -1229,6 +1266,9 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 		errs      []error
 	)
 	for _, tag := range tags {
+		if t.closing() {
+			return errLibboxClosed
+		}
 		if tag == PersonalProxiesTag || tag == PersonalProxyTag {
 			continue // the tunnel's own groups: syncPersonalProxiesLocked manages them
 		}
@@ -1316,6 +1356,9 @@ func (t *tunnel) canJoinSmartRoutingGroup(tag string) bool {
 func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return errLibboxClosed
+	}
 
 	var errs []error
 	outbounds := list.Outbounds()
@@ -1333,10 +1376,6 @@ func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 	if !selectorExists || !autoSelectExists {
 		slog.Error("Selector or auto-select group not found when updating outbounds")
 		return errors.New("selector or auto-select group not found")
-	}
-
-	if contextDone(t.ctx) {
-		return t.ctx.Err()
 	}
 
 	// collect tags present in the current group but absent from the new config

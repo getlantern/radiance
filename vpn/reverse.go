@@ -37,6 +37,9 @@ type reversePortal interface {
 func (t *tunnel) setReversePortal(cfg *samizdatreverse.PortalConfig, masqueradeDomain string) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return ErrTunnelNotConnected
+	}
 	if cfg == nil {
 		err := t.setReverseOutboundsLocked(nil)
 		if errors.Is(err, errLibboxClosed) {
@@ -96,6 +99,9 @@ func (t *tunnel) removeReversePortalLocked() error {
 func (t *tunnel) rebindReversePortal() error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return nil
+	}
 	inbounds := service.FromContext[adapter.InboundManager](t.ctx)
 	if inbounds == nil {
 		return nil
@@ -149,6 +155,9 @@ func (t *tunnel) reverseSessionLive(reverseTag string) bool {
 func (t *tunnel) setReverseOutbounds(tags []string) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
+	if t.closing() {
+		return ErrTunnelNotConnected
+	}
 	return t.setReverseOutboundsLocked(tags)
 }
 

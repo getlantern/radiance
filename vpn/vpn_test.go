@@ -151,6 +151,123 @@ func TestDisconnect_NoTunnel(t *testing.T) {
 	assert.NoError(t, c.Disconnect())
 }
 
+type stalledOutbound struct {
+	adapter.Outbound
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (o *stalledOutbound) Close() error {
+	close(o.entered)
+	<-o.release
+	if closer, ok := o.Outbound.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func TestDisconnectDuringOutboundReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh func(*VPNClient, servers.ServerList) error
+	}{
+		{"update", (*VPNClient).UpdateOutbounds},
+		{"add", (*VPNClient).AddOutbounds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tun := startPersonalProxiesTestTunnel(t)
+			c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+			c.setTunnelLocked(tun)
+			c.status.Store(Connected)
+
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			registerWrappedDirect(tun.ctx, "stall", func(_ context.Context, ob adapter.Outbound) adapter.Outbound {
+				return &stalledOutbound{ob, entered, release}
+			})
+			router := service.FromContext[adapter.Router](tun.ctx)
+			require.NoError(t, tun.outboundMgr.Create(tun.ctx, router, tun.logFactory.Logger(), "lantern-2", "stall", &O.DirectOutboundOptions{}))
+
+			updated := make(chan error, 1)
+			go func() { updated <- tc.refresh(c, serverList(nil, "lantern-2", "lantern-3")) }()
+			select {
+			case <-entered:
+			case err := <-updated:
+				t.Fatalf("refresh did not replace the outbound: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("replacement never started")
+			}
+
+			stopped := make(chan error, 1)
+			go func() { stopped <- c.Disconnect() }()
+			select {
+			case <-tun.ctx.Done():
+				assert.Equal(t, Disconnecting, c.Status())
+			case <-time.After(2 * time.Second):
+				t.Error("disconnect waited for the replacement before canceling the tunnel")
+			}
+			unblock()
+			assert.ErrorIs(t, <-updated, ErrTunnelNotConnected)
+			require.NoError(t, <-stopped)
+			assert.Equal(t, Disconnected, c.Status())
+			_, created := tun.optsMap.Load("lantern-3")
+			assert.False(t, created, "refresh continued after cancellation")
+		})
+	}
+}
+
+type stalledSelection struct {
+	adapter.OutboundManager
+	entered, release chan struct{}
+}
+
+func (m *stalledSelection) Outbound(string) (adapter.Outbound, bool) {
+	close(m.entered)
+	<-m.release
+	return stubGroup{now: "old"}, true
+}
+
+func TestDisconnectBoundsStalledSelectionPoll(t *testing.T) {
+	mgr := &stalledSelection{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tun := &tunnel{ctx: ctx, cancel: cancel, outboundMgr: mgr, closeTimeout: 50 * time.Millisecond}
+	closed := make(chan struct{})
+	tun.closers = []io.Closer{closerFunc(func() error { close(closed); return nil })}
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	c.setTunnelLocked(tun)
+	c.status.Store(Connected)
+	polled := make(chan string, 1)
+	go func() {
+		tag, _ := c.CurrentAutoSelectedServer()
+		polled <- tag
+	}()
+	<-mgr.entered
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Disconnect() }()
+	select {
+	case err := <-stopped:
+		assert.ErrorContains(t, err, "timeout waiting for tunnel to close")
+		assert.Equal(t, ErrorStatus, c.Status())
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Error("poll prevented the close timeout from starting")
+	}
+	select {
+	case <-closed:
+		t.Error("manager closed during poll")
+	default:
+	}
+	close(mgr.release)
+	assert.Empty(t, <-polled, "a detached tunnel's selection must not be reported")
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not resume after the poll finished")
+	}
+}
+
 func TestRestart(t *testing.T) {
 	t.Run("no tunnel", func(t *testing.T) {
 		c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
@@ -297,7 +414,7 @@ func (o *offlinePanicOutbound) Close() error {
 }
 
 func registerWrappedDirect(ctx context.Context, typ string, wrap func(context.Context, adapter.Outbound) adapter.Outbound) {
-	registry := service.FromContext[adapter.OutboundRegistry](ctx).(*outbound.Registry)
+	registry := service.FromContext[O.OutboundOptionsRegistry](ctx).(*outbound.Registry)
 	outbound.Register[O.DirectOutboundOptions](registry, typ,
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts O.DirectOutboundOptions) (adapter.Outbound, error) {
 			ob, err := direct.NewOutbound(ctx, router, logger, tag, opts)
