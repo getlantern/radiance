@@ -63,6 +63,8 @@ const (
 	OAuthLoginKey           _key = "oauth_login"    // bool
 	OAuthProviderKey        _key = "oauth_provider" // string (e.g. "google", "apple", "email")
 	PendingOAuthProviderKey _key = "pending_oauth_provider"
+	// SkipDeviceRecoveryKey stays set until a new identity is saved after logout.
+	SkipDeviceRecoveryKey _key = "skip_device_recovery"
 
 	// VPN related keys.
 	SmartRoutingKey      _key = "smart_routing"       // bool
@@ -646,11 +648,7 @@ func ResetTelemetryConsentOnce() error {
 }
 
 func Clear(keys ..._key) error {
-	updates := make(map[string]pendingWrite, len(keys))
-	for _, key := range keys {
-		updates[key.String()] = pendingWrite{deleted: true}
-	}
-	return mutate(writesProducer(updates))
+	return PatchAndClear(nil, keys...)
 }
 
 type Settings map[_key]any
@@ -697,9 +695,17 @@ func GetAllFor(keys ..._key) Settings {
 
 // Patch takes a map of settings to update and applies them all at once.
 func Patch(updates Settings) error {
-	writes := make(map[string]pendingWrite, len(updates))
+	return PatchAndClear(updates)
+}
+
+// PatchAndClear applies updates and deletions in one write, with deletions taking precedence.
+func PatchAndClear(updates Settings, keys ..._key) error {
+	writes := make(map[string]pendingWrite, len(updates)+len(keys))
 	for key, value := range updates {
 		writes[key.String()] = pendingWrite{value: value}
+	}
+	for _, key := range keys {
+		writes[key.String()] = pendingWrite{deleted: true}
 	}
 	return mutate(writesProducer(writes))
 }

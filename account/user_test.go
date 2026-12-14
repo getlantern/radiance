@@ -367,6 +367,78 @@ func TestLogout(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestLogoutRecoveredDevice(t *testing.T) {
+	ac, _ := newTestClient(t)
+	const email = "recovered@example.com"
+	require.NoError(t, settings.Set(settings.DeviceIDKey, "device"))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/user-create", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Lantern-Skip-Device-Recovery") == "true" {
+			writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 2, Token: "fresh"})
+			return
+		}
+		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 1, Token: "recovered", Email: email, UserLevel: "pro"})
+	})
+	mux.HandleFunc("/users/logout", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "true", r.Header.Get("X-Lantern-Skip-Device-Recovery"))
+		var req protos.LogoutRequest
+		assert.NoError(t, readProtoRequest(r, &req))
+		assert.Empty(t, req.Token)
+		assert.Equal(t, "recovered", req.LegacyToken)
+		assert.Equal(t, int64(1), req.LegacyUserID)
+		assert.Equal(t, "device", req.DeviceId)
+		if req.Email != email {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		writeProtoResponse(w, &protos.EmptyResponse{})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	ac.proURL, ac.authURL = ts.URL, ts.URL
+
+	ctx := context.Background()
+	recovered, err := ac.NewUser(ctx)
+	require.NoError(t, err)
+	require.Equal(t, email, recovered.LegacyUserData.Email)
+	_, err = ac.Logout(ctx, "other@example.com")
+	require.ErrorContains(t, err, "403")
+	require.Equal(t, "recovered", settings.GetString(settings.TokenKey))
+	fresh, err := ac.Logout(ctx, email)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), fresh.LegacyID)
+	require.NoError(t, settings.Reload())
+	require.Empty(t, settings.GetString(settings.EmailKey))
+	require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
+	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
+func TestLogoutRejectsRecoveryUntilAnonymousUserIsSaved(t *testing.T) {
+	ac, _ := newTestClient(t)
+	ac.setData(&UserData{LegacyID: 1, LegacyToken: "previous"})
+	linked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 2, Token: "other", Email: "other@example.com"})
+	}))
+	defer linked.Close()
+	ac.proURL = linked.URL
+	ctx := context.Background()
+	_, err := ac.Logout(ctx, "test@example.com")
+	require.ErrorContains(t, err, "unexpected account recovery")
+	require.NoError(t, settings.Reload())
+	require.Empty(t, settings.GetString(settings.TokenKey))
+
+	retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "true", r.Header.Get("X-Lantern-Skip-Device-Recovery"))
+		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 3, Token: "fresh"})
+	}))
+	defer retry.Close()
+	ac.proURL = retry.URL
+	_, err = ac.NewUser(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
+	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
 func TestLogoutOmitsCredentials(t *testing.T) {
 	const (
 		legacyToken = "legacy-token-value"
