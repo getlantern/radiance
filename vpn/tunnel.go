@@ -115,7 +115,8 @@ type tunnel struct {
 	// if any, was created with. Guarded by outboundMu.
 	portalMasquerade string
 
-	// outboundMu serializes outbound changes and mode-dependent reads.
+	// outboundMu serializes the outbound mutators.
+	// Readers hold it to get the mode and selected tag together.
 	outboundMu  sync.Mutex
 	outboundOps sync.WaitGroup
 	// replacedHelpers holds the helper tags whose outbound addOutboundsLocked
@@ -618,6 +619,8 @@ func (t *tunnel) selectMode(mode string) error {
 // PersonalProxiesTag while the device has no helper outbound.
 var ErrPersonalProxiesUnavailable = errors.New("personal proxies unavailable")
 
+// selectOutbound returns ErrTunnelNotConnected if shutdown begins while
+// the selection is waiting for a server update.
 func (t *tunnel) selectOutbound(tag string) error {
 	// Held to the selection, so the personal proxies group cannot be removed
 	// between its check and its selection, and a swap of a replaced outbound
@@ -853,6 +856,7 @@ func (t *tunnel) createPersonalProxiesLocked(helpers []string) error {
 	return nil
 }
 
+// closing reports whether shutdown has canceled the tunnel's context.
 func (t *tunnel) closing() bool {
 	return t.ctx != nil && t.ctx.Err() != nil
 }
@@ -1353,6 +1357,8 @@ func (t *tunnel) canJoinSmartRoutingGroup(tag string) bool {
 	return !isGroup
 }
 
+// updateOutbounds keeps manual selections from interleaving with the
+// addition and removal of servers in a single refresh.
 func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()

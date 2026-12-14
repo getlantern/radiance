@@ -113,6 +113,8 @@ type VPNClient struct {
 	reverseApplyMu sync.Mutex
 	// proxyless is the last state SetProxylessEnabled asked for, applied to
 	// each tunnel as it starts; nil until the backend first sets it.
+	// Live updates read it under the tunnel's outboundMu because a
+	// stale apply could otherwise land after a newer one.
 	proxyless atomic.Pointer[bool]
 
 	// staleSource is the stale source restart state, shared across tunnels
@@ -525,6 +527,8 @@ func (c *VPNClient) acquireOutbounds() *tunnel {
 	return c.acquireOutboundsLocked()
 }
 
+// acquireOutboundsLocked is acquireOutbounds for callers already holding
+// c.mu for reading or writing.
 func (c *VPNClient) acquireOutboundsLocked() *tunnel {
 	t := c.tunnel
 	if t != nil {
@@ -583,6 +587,8 @@ func (c *VPNClient) PersonalProxyMember(friend string) PersonalProxyMember {
 	return t.personalProxyMember(friend)
 }
 
+// withOutbounds returns ErrTunnelNotConnected if no tunnel is running or
+// shutdown cancels the tunnel during fn.
 func (c *VPNClient) withOutbounds(fn func(*tunnel) error) error {
 	t := c.acquireOutbounds()
 	if t == nil {
@@ -596,10 +602,13 @@ func (c *VPNClient) withOutbounds(fn func(*tunnel) error) error {
 	return err
 }
 
+// UpdateOutbounds refreshes the running tunnel's servers, keeping the old
+// set if none of the requested tags are available for selection.
 func (c *VPNClient) UpdateOutbounds(list servers.ServerList) error {
 	return c.withOutbounds(func(t *tunnel) error { return t.updateOutbounds(list) })
 }
 
+// AddOutbounds adds or replaces servers by tag without removing unlisted servers.
 func (c *VPNClient) AddOutbounds(list servers.ServerList) error {
 	return c.withOutbounds(func(t *tunnel) error { return t.addOutbounds(list) })
 }
@@ -799,6 +808,8 @@ func (c *VPNClient) restoreReverseLocked() error {
 	return errors.Join(errs...)
 }
 
+// RemoveOutbounds withdraws the tagged servers from selection before
+// queuing them for teardown.
 func (c *VPNClient) RemoveOutbounds(tags []string) error {
 	return c.withOutbounds(func(t *tunnel) error { return t.removeOutbounds(tags) })
 }

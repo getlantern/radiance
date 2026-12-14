@@ -96,6 +96,7 @@ func (t *tunnel) removeReversePortalLocked() error {
 	return nil
 }
 
+// rebindReversePortal is a no-op if the portal is absent or the tunnel is closing.
 func (t *tunnel) rebindReversePortal() error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
@@ -152,6 +153,8 @@ func (t *tunnel) reverseSessionLive(reverseTag string) bool {
 	return live
 }
 
+// setReverseOutbounds returns ErrTunnelNotConnected if shutdown begins
+// before it can lock the outbounds.
 func (t *tunnel) setReverseOutbounds(tags []string) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()

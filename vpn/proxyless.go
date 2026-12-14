@@ -171,6 +171,8 @@ func (c *VPNClient) SetProxylessEnabled(enabled bool) error {
 	return c.applyLatestProxyless(t)
 }
 
+// applyLatestProxyless applies the latest requested proxyless state and
+// releases the caller's reference to the tunnel.
 func (c *VPNClient) applyLatestProxyless(t *tunnel) error {
 	if t == nil {
 		return ErrTunnelNotConnected
