@@ -116,9 +116,10 @@ type tunnel struct {
 	portalMasquerade string
 
 	// outboundMu serializes the outbound mutators.
-	// Readers hold it to get the mode and selected tag together.
 	outboundMu  sync.Mutex
 	outboundOps sync.WaitGroup
+	// reverseDone tracks the last portal or tag update under VPNClient.mu.
+	reverseDone chan struct{}
 	// replacedHelpers holds the helper tags whose outbound addOutboundsLocked
 	// replaced under the same tag since the last syncPersonalProxiesLocked,
 	// which swaps them into the personal proxies group. Guarded by outboundMu.
@@ -640,17 +641,19 @@ func (t *tunnel) selectOutbound(tag string) error {
 	if tag == PersonalProxiesTag && !t.offersPersonalProxies() {
 		return ErrPersonalProxiesUnavailable
 	}
-	if err := t.selectMode(ManualSelectTag); err != nil {
-		return err
-	}
-
-	outboundMgr := service.FromContext[adapter.OutboundManager](t.ctx)
-	outbound, loaded := outboundMgr.Outbound(ManualSelectTag)
+	outbound, loaded := t.mutGrpMgr.OutboundGroup(ManualSelectTag)
 	if !loaded {
 		return fmt.Errorf("manual select group not found")
 	}
-	if !outbound.(Selector).SelectOutbound(tag) && tag == PersonalProxiesTag {
-		return ErrPersonalProxiesUnavailable
+	if !outbound.(Selector).SelectOutbound(tag) {
+		if tag == PersonalProxiesTag {
+			return ErrPersonalProxiesUnavailable
+		}
+		return errors.New("server unavailable in manual selector")
+	}
+	// Publish manual mode only once its selector points at the requested tag.
+	if err := t.selectMode(ManualSelectTag); err != nil {
+		return err
 	}
 	return t.deselectPersonalProxyLocked()
 }
@@ -915,7 +918,7 @@ func (t *tunnel) close() error {
 	}
 	select {
 	case <-time.After(timeout):
-		slog.Warn("Timed out waiting for tunnel to close; closers still running")
+		slog.Warn("Timed out waiting for tunnel to close; cleanup still pending")
 		return errors.New("timeout waiting for tunnel to close")
 	case err := <-done:
 		t.boxInstance = nil
@@ -952,9 +955,15 @@ func (t *tunnel) deviceWake() {
 	}
 }
 
+// resetNetwork restarts stale source checks only if the tunnel is still live
+// after the reset.
 func (t *tunnel) resetNetwork() {
-	if t.boxInstance != nil {
-		t.boxInstance.Network().ResetNetwork(t.ctx)
+	if t.boxInstance == nil || t.closing() {
+		return
+	}
+	t.boxInstance.Network().ResetNetwork(t.ctx)
+	if !t.closing() {
+		t.restartStaleSourceSchedule()
 	}
 }
 

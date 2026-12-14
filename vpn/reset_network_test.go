@@ -142,6 +142,13 @@ func TestResetNetworkForMonitorRejectsReplacementAfterWaitingForLock(t *testing.
 func TestResetNetworkForMonitorHoldsTunnelUntilResetCompletes(t *testing.T) {
 	oldTunnel, oldRouter := resetTestTunnel(t)
 	oldTunnel.ctx, oldTunnel.cancel = context.WithCancel(t.Context())
+	var rescheduled atomic.Bool
+	oldTunnel.staleSourceUpdate = func() { rescheduled.Store(true) }
+	closed := make(chan struct{})
+	oldTunnel.closers = append(oldTunnel.closers, closerFunc(func() error {
+		close(closed)
+		return nil
+	}))
 	client := NewVPNClient(t.TempDir(), nil, nil)
 	client.setTunnelLocked(oldTunnel)
 	client.status.Store(Connected)
@@ -169,8 +176,8 @@ func TestResetNetworkForMonitorHoldsTunnelUntilResetCompletes(t *testing.T) {
 		t.Fatal("reset prevented tunnel cancellation")
 	}
 	select {
-	case err := <-stopped:
-		t.Fatalf("disconnect finished before reset: %v", err)
+	case <-closed:
+		t.Fatal("tunnel resources closed during reset")
 	case <-time.After(20 * time.Millisecond):
 	}
 	unblock()
@@ -179,12 +186,8 @@ func TestResetNetworkForMonitorHoldsTunnelUntilResetCompletes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("reset did not finish")
 	}
-	select {
-	case err := <-stopped:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("disconnect did not finish after reset")
-	}
+	require.NoError(t, awaitVPNResult(t, stopped))
+	require.False(t, rescheduled.Load(), "reset restarted checks on a canceled tunnel")
 }
 
 func TestResetNetworkForMonitorAllowsMonitorCallbacks(t *testing.T) {

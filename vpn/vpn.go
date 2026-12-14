@@ -109,8 +109,6 @@ type VPNClient struct {
 	reversePortal     *samizdatreverse.PortalConfig
 	reverseMasquerade string
 	reverseTags       atomic.Pointer[[]string]
-	// reverseApplyMu keeps live portal and tag updates in the order they were saved.
-	reverseApplyMu sync.Mutex
 	// proxyless is the last state SetProxylessEnabled asked for, applied to
 	// each tunnel as it starts; nil until the backend first sets it.
 	// Live updates read it under the tunnel's outboundMu because a
@@ -432,7 +430,6 @@ func (c *VPNClient) ResetNetwork() {
 	}
 	defer t.outboundOps.Done()
 	t.resetNetwork()
-	t.restartStaleSourceSchedule()
 }
 
 // ResetNetworkForMonitor resets connections, and starts the stale source checks
@@ -456,8 +453,7 @@ func (c *VPNClient) ResetNetworkForMonitor(listener libbox.InterfaceUpdateListen
 	if current != listener && (c.shared == nil || !c.shared.forwardsTo(listener, current)) {
 		return
 	}
-	network.ResetNetwork(t.ctx)
-	t.restartStaleSourceSchedule()
+	t.resetNetwork()
 }
 
 // Pause pauses the tunnel for a device sleep. No-op if the tunnel is not running.
@@ -542,24 +538,21 @@ func (c *VPNClient) acquireOutboundsLocked() *tunnel {
 // AutoSelectTag or the empty string, the tunnel will switch to auto-select mode and automatically
 // choose the best server.
 func (c *VPNClient) SelectServer(tag string) error {
-	t := c.acquireOutbounds()
-	if t == nil {
-		return ErrTunnelNotConnected
-	}
-	defer t.outboundOps.Done()
-	if !c.isOpen() {
-		return ErrTunnelNotConnected
-	}
-	if tag == AutoSelectTag || tag == "" {
-		return t.selectAuto()
-	}
+	return c.withOutbounds(func(t *tunnel) error {
+		if !c.isOpen() {
+			return ErrTunnelNotConnected
+		}
+		if tag == AutoSelectTag || tag == "" {
+			return t.selectAuto()
+		}
 
-	c.logger.Info("Selecting server", "tag", tag)
-	if err := t.selectOutbound(tag); err != nil {
-		c.logger.Error("Failed to select server", "tag", tag, "error", err)
-		return fmt.Errorf("failed to select server %s: %w", tag, err)
-	}
-	return nil
+		c.logger.Info("Selecting server", "tag", tag)
+		if err := t.selectOutbound(tag); err != nil {
+			c.logger.Error("Failed to select server", "tag", tag, "error", err)
+			return fmt.Errorf("failed to select server %s: %w", tag, err)
+		}
+		return nil
+	})
 }
 
 // SelectedPersonalProxy returns the friend whose personal proxy group the
@@ -584,7 +577,11 @@ func (c *VPNClient) PersonalProxyMember(friend string) PersonalProxyMember {
 	if !c.isOpen() {
 		return PersonalProxyMember{}
 	}
-	return t.personalProxyMember(friend)
+	member := t.personalProxyMember(friend)
+	if t.closing() {
+		return PersonalProxyMember{}
+	}
+	return member
 }
 
 // withOutbounds returns ErrTunnelNotConnected if no tunnel is running or
@@ -639,8 +636,6 @@ func (c *VPNClient) ReconcileHelpers(helpers servers.ServerList) error {
 // tunnel running they are only kept, and SetReversePortal returns nil. A
 // configure error leaves them kept.
 func (c *VPNClient) SetReversePortal(cfg *samizdatreverse.PortalConfig, masqueradeDomain string) error {
-	c.reverseApplyMu.Lock()
-	defer c.reverseApplyMu.Unlock()
 	c.mu.Lock()
 	if cfg == nil {
 		c.reversePortal, c.reverseMasquerade = nil, ""
@@ -661,13 +656,7 @@ func (c *VPNClient) SetReversePortal(cfg *samizdatreverse.PortalConfig, masquera
 		c.reversePortal, c.reverseMasquerade = &kept, masqueradeDomain
 	}
 	portal, domain := c.reversePortal, c.reverseMasquerade
-	t := c.acquireOutboundsLocked()
-	c.mu.Unlock()
-	if t == nil {
-		return nil
-	}
-	defer t.outboundOps.Done()
-	return t.setReversePortal(portal, domain)
+	return c.applyReverseLocked(func(t *tunnel) error { return t.setReversePortal(portal, domain) })
 }
 
 // SetReverseOutbounds makes the reverse outbounds exactly this set of
@@ -682,17 +671,32 @@ func (c *VPNClient) SetReverseOutbounds(tags []string) error {
 		}
 	}
 	tags = slices.Compact(slices.Sorted(slices.Values(tags)))
-	c.reverseApplyMu.Lock()
-	defer c.reverseApplyMu.Unlock()
 	c.mu.Lock()
 	c.reverseTags.Store(&tags)
+	return c.applyReverseLocked(func(t *tunnel) error { return t.setReverseOutbounds(tags) })
+}
+
+// applyReverseLocked releases c.mu and applies saved updates in order
+// within one tunnel, so a replacement never waits on its predecessor.
+func (c *VPNClient) applyReverseLocked(apply func(*tunnel) error) error {
 	t := c.acquireOutboundsLocked()
-	c.mu.Unlock()
 	if t == nil {
+		c.mu.Unlock()
 		return nil
 	}
+	prev := t.reverseDone
+	done := make(chan struct{})
+	t.reverseDone = done
+	c.mu.Unlock()
 	defer t.outboundOps.Done()
-	return t.setReverseOutbounds(tags)
+	defer close(done)
+	if prev != nil {
+		<-prev
+	}
+	if t.closing() {
+		return nil
+	}
+	return apply(t)
 }
 
 // ReverseOutbounds returns the reverse tags last given to SetReverseOutbounds,
@@ -725,7 +729,7 @@ func (c *VPNClient) ReversePortalListening() bool {
 		return false
 	}
 	defer t.outboundOps.Done()
-	return t.reversePortalListening()
+	return t.reversePortalListening() && !t.closing()
 }
 
 // ReverseSessionLive reports whether the running tunnel's portal holds a
@@ -738,7 +742,7 @@ func (c *VPNClient) ReverseSessionLive(reverseTag string) bool {
 		return false
 	}
 	defer t.outboundOps.Done()
-	return t.reverseSessionLive(reverseTag)
+	return t.reverseSessionLive(reverseTag) && !t.closing()
 }
 
 // PhysicalInterfaceControl returns a socket control that binds a dial to the
@@ -943,9 +947,25 @@ type URLTestCompleteEvent struct {
 	Results map[string]uint16 `json:"results"`
 }
 
+// CurrentAutoSelectedServer returns the auto group's last selection even
+// when the tunnel is in manual mode.
 func (c *VPNClient) CurrentAutoSelectedServer() (string, error) {
 	_, tag, err := c.currentAutoSelected()
 	return tag, err
+}
+
+// selectedTag reads a fixed selection group without waiting for the
+// outbound manager to finish replacing a server.
+func (t *tunnel) selectedTag(mode string) (string, error) {
+	group, ok := t.mutGrpMgr.OutboundGroup(mode)
+	if !ok {
+		return "", fmt.Errorf("%s group not found", mode)
+	}
+	tag := group.Now()
+	if t.closing() {
+		return "", ErrTunnelNotConnected
+	}
+	return tag, nil
 }
 
 // currentAutoSelected also returns the tunnel the selection was read from, nil when the tunnel
@@ -960,13 +980,9 @@ func (c *VPNClient) currentAutoSelected() (*tunnel, string, error) {
 		return nil, "", ErrTunnelNotConnected
 	}
 	defer t.outboundOps.Done()
-	outbound, loaded := t.outboundMgr.Outbound(AutoSelectTag)
-	if !loaded {
-		return nil, "", fmt.Errorf("auto select group not found")
-	}
-	tag := outbound.(adapter.OutboundGroup).Now()
-	if t.closing() {
-		return nil, "", ErrTunnelNotConnected
+	tag, err := t.selectedTag(AutoSelectTag)
+	if err != nil {
+		return nil, "", err
 	}
 	return t, tag, nil
 }
@@ -993,48 +1009,37 @@ func (c *VPNClient) AnnouncedAutoSelectedServer() string {
 // whichever selector mode (auto or manual) the tunnel is in. Returns an empty
 // string with a nil error when the tunnel is not running.
 func (c *VPNClient) CurrentSelectedServer() (string, error) {
+	_, tag, err := c.currentSelection()
+	return tag, err
+}
+
+// currentSelection reads the mode and tag together without waiting for
+// an outbound refresh.
+func (c *VPNClient) currentSelection() (mode, tag string, err error) {
 	if !c.isOpen() {
-		return "", nil
+		return "", "", nil
 	}
 	t := c.acquireOutbounds()
 	if t == nil {
-		return "", ErrTunnelNotConnected
+		return "", "", ErrTunnelNotConnected
 	}
 	defer t.outboundOps.Done()
-	t.outboundMu.Lock()
-	defer t.outboundMu.Unlock()
-	if t.closing() {
-		return "", ErrTunnelNotConnected
-	}
-	mode := t.clashModeManager.selectedMode()
-	outbound, loaded := t.outboundMgr.Outbound(mode)
-	if !loaded {
-		return "", fmt.Errorf("%s group not found", mode)
-	}
-	return outbound.(adapter.OutboundGroup).Now(), nil
+	m := t.clashModeManager
+	// Both groups read their tags atomically, so the mode lock stays brief.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tag, err = t.selectedTag(m.mode)
+	return m.mode, tag, err
 }
 
 // ManualSelection returns the manual selector's choice and true while the
 // tunnel is in manual mode, and "" and false in auto mode or with no tunnel.
 func (c *VPNClient) ManualSelection() (string, bool) {
-	if !c.isOpen() {
+	mode, tag, err := c.currentSelection()
+	if err != nil || mode != ManualSelectTag {
 		return "", false
 	}
-	t := c.acquireOutbounds()
-	if t == nil {
-		return "", false
-	}
-	defer t.outboundOps.Done()
-	t.outboundMu.Lock()
-	defer t.outboundMu.Unlock()
-	if t.closing() || t.clashModeManager.selectedMode() != ManualSelectTag {
-		return "", false
-	}
-	outbound, loaded := t.outboundMgr.Outbound(ManualSelectTag)
-	if !loaded {
-		return "", false
-	}
-	return outbound.(adapter.OutboundGroup).Now(), true
+	return tag, true
 }
 
 const (

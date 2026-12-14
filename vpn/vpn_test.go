@@ -12,6 +12,8 @@ import (
 	"time"
 
 	box "github.com/getlantern/lantern-box"
+	lbA "github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/adapter/groups"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/experimental/libbox"
@@ -179,6 +181,7 @@ func TestDisconnectDuringOutboundReplacement(t *testing.T) {
 			c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
 			c.setTunnelLocked(tun)
 			c.status.Store(Connected)
+			require.NoError(t, c.SelectServer("lantern-1"))
 
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
@@ -199,6 +202,24 @@ func TestDisconnectDuringOutboundReplacement(t *testing.T) {
 				t.Fatal("replacement never started")
 			}
 
+			type selection struct {
+				current, manual string
+				pinned          bool
+				err             error
+			}
+			polled := make(chan selection, 1)
+			go func() {
+				_, autoErr := c.CurrentAutoSelectedServer()
+				current, err := c.CurrentSelectedServer()
+				manual, pinned := c.ManualSelection()
+				polled <- selection{current, manual, pinned, errors.Join(autoErr, err)}
+			}()
+			got := awaitVPNResult(t, polled)
+			assert.NoError(t, got.err)
+			assert.Equal(t, "lantern-1", got.current)
+			assert.True(t, got.pinned)
+			assert.Equal(t, "lantern-1", got.manual)
+
 			stopped := make(chan error, 1)
 			go func() { stopped <- c.Disconnect() }()
 			select {
@@ -208,8 +229,8 @@ func TestDisconnectDuringOutboundReplacement(t *testing.T) {
 				t.Error("disconnect waited for the replacement before canceling the tunnel")
 			}
 			unblock()
-			assert.ErrorIs(t, <-updated, ErrTunnelNotConnected)
-			require.NoError(t, <-stopped)
+			assert.ErrorIs(t, awaitVPNResult(t, updated), ErrTunnelNotConnected)
+			require.NoError(t, awaitVPNResult(t, stopped))
 			assert.Equal(t, Disconnected, c.Status())
 			_, created := tun.optsMap.Load("lantern-3")
 			assert.False(t, created, "refresh continued after cancellation")
@@ -217,55 +238,116 @@ func TestDisconnectDuringOutboundReplacement(t *testing.T) {
 	}
 }
 
+func awaitVPNResult[T any](t *testing.T, result <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-result:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("VPN operation did not finish")
+		var zero T
+		return zero
+	}
+}
+
+func TestDisconnectDoesNotBlockReverseUpdatesOnNextTunnel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	old := &tunnel{ctx: ctx, cancel: cancel, closeTimeout: 50 * time.Millisecond}
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	c.setTunnelLocked(old)
+	c.status.Store(Connected)
+
+	old.outboundMu.Lock()
+	release := sync.OnceFunc(old.outboundMu.Unlock)
+	defer release()
+	first := make(chan error, 1)
+	go func() { first <- c.SetReverseOutbounds([]string{lbA.ReverseHelperTag(testHelper1)}) }()
+	require.Eventually(t, func() bool { return len(c.ReverseOutbounds()) == 1 }, 2*time.Second, time.Millisecond)
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Disconnect() }()
+	require.ErrorContains(t, awaitVPNResult(t, stopped), "timeout waiting for tunnel to close")
+
+	next := startPersonalProxiesTestTunnel(t)
+	c.mu.Lock()
+	c.setTunnelLocked(next)
+	c.status.Store(Connected)
+	c.mu.Unlock()
+	tag := lbA.ReverseHelperTag(testHelper2)
+	second := make(chan error, 1)
+	go func() { second <- c.SetReverseOutbounds([]string{tag}) }()
+	require.NoError(t, awaitVPNResult(t, second))
+	release()
+	require.NoError(t, awaitVPNResult(t, first))
+	assert.Equal(t, []string{tag}, c.ReverseOutbounds())
+	assert.Equal(t, []string{tag}, personalProxiesMembers(next))
+}
+
 type stalledSelection struct {
-	adapter.OutboundManager
+	stubGroup
 	entered, release chan struct{}
 }
 
-func (m *stalledSelection) Outbound(string) (adapter.Outbound, bool) {
-	close(m.entered)
-	<-m.release
-	return stubGroup{now: "old"}, true
+func (g *stalledSelection) Now() string {
+	close(g.entered)
+	<-g.release
+	return "old"
 }
 
 func TestDisconnectBoundsStalledSelectionPoll(t *testing.T) {
-	mgr := &stalledSelection{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Run("auto", func(t *testing.T) {
+		testStalledSelectionPoll(t, AutoSelectTag, (*VPNClient).CurrentAutoSelectedServer, ErrTunnelNotConnected)
+	})
+	t.Run("current", func(t *testing.T) {
+		testStalledSelectionPoll(t, ManualSelectTag, (*VPNClient).CurrentSelectedServer, ErrTunnelNotConnected)
+	})
+	t.Run("manual", func(t *testing.T) {
+		testStalledSelectionPoll(t, ManualSelectTag, (*VPNClient).ManualSelection, false)
+	})
+}
+
+func testStalledSelectionPoll[T any](t *testing.T, mode string, read func(*VPNClient) (string, T), want T) {
+	g := &stalledSelection{stubGroup: stubGroup{tag: mode}, entered: make(chan struct{}), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(g.release) })
+	defer unblock()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	tun := &tunnel{ctx: ctx, cancel: cancel, outboundMgr: mgr, closeTimeout: 50 * time.Millisecond}
+	tun := newModeTestTunnel(t)
+	tun.ctx, tun.cancel = ctx, cancel
+	tun.mutGrpMgr = testSelectionGroups(t, g)
+	tun.closeTimeout = 50 * time.Millisecond
+	_, err := tun.clashModeManager.SetMode(mode)
+	require.NoError(t, err)
 	closed := make(chan struct{})
 	tun.closers = []io.Closer{closerFunc(func() error { close(closed); return nil })}
 	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
 	c.setTunnelLocked(tun)
 	c.status.Store(Connected)
-	polled := make(chan string, 1)
+	type result struct {
+		tag    string
+		status T
+	}
+	polled := make(chan result, 1)
 	go func() {
-		tag, _ := c.CurrentAutoSelectedServer()
-		polled <- tag
+		tag, status := read(c)
+		polled <- result{tag, status}
 	}()
-	<-mgr.entered
+	awaitVPNResult(t, g.entered)
 	stopped := make(chan error, 1)
 	go func() { stopped <- c.Disconnect() }()
-	select {
-	case err := <-stopped:
-		assert.ErrorContains(t, err, "timeout waiting for tunnel to close")
-		assert.Equal(t, ErrorStatus, c.Status())
-		assert.ErrorIs(t, ctx.Err(), context.Canceled)
-	case <-time.After(2 * time.Second):
-		t.Error("poll prevented the close timeout from starting")
-	}
+	assert.ErrorContains(t, awaitVPNResult(t, stopped), "timeout waiting for tunnel to close")
+	assert.Equal(t, ErrorStatus, c.Status())
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
 	select {
 	case <-closed:
 		t.Error("manager closed during poll")
 	default:
 	}
-	close(mgr.release)
-	assert.Empty(t, <-polled, "a detached tunnel's selection must not be reported")
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("cleanup did not resume after the poll finished")
-	}
+	unblock()
+	got := awaitVPNResult(t, polled)
+	assert.Empty(t, got.tag, "a detached tunnel's selection must not be reported")
+	assert.Equal(t, want, got.status)
+	awaitVPNResult(t, closed)
 }
 
 func TestRestart(t *testing.T) {
@@ -541,17 +623,23 @@ func (m stubOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
 }
 
 type stubGroup struct {
-	adapter.OutboundGroup
-	now string
+	lbA.MutableOutboundGroup
+	tag, now string
 }
 
+func (g stubGroup) Tag() string { return g.tag }
 func (g stubGroup) Now() string { return g.now }
+
+func testSelectionGroups(t *testing.T, members ...lbA.MutableOutboundGroup) *groups.MutableGroupManager {
+	t.Helper()
+	mgr := groups.NewMutableGroupManager(log.NewNOPFactory().Logger(), nil, nil, nil, members)
+	t.Cleanup(mgr.Close)
+	return mgr
+}
 
 func TestCurrentSelectedServer_WhileRejecting(t *testing.T) {
 	tun := newModeTestTunnel(t)
-	tun.outboundMgr = stubOutboundManager{outbounds: map[string]adapter.Outbound{
-		AutoSelectTag: stubGroup{now: "srv-a"},
-	}}
+	tun.mutGrpMgr = testSelectionGroups(t, stubGroup{tag: AutoSelectTag, now: "srv-a"})
 	tun.clashModeManager.setRejectMode(true)
 	c := &VPNClient{tunnel: tun}
 	c.status.Store(Connected)
@@ -581,10 +669,10 @@ func TestManualSelectionIsModeAware(t *testing.T) {
 	assert.False(t, ok, "no tunnel")
 
 	tun := newModeTestTunnel(t)
-	tun.outboundMgr = stubOutboundManager{outbounds: map[string]adapter.Outbound{
-		AutoSelectTag:   stubGroup{now: "srv-a"},
-		ManualSelectTag: stubGroup{now: "srv-a"},
-	}}
+	tun.mutGrpMgr = testSelectionGroups(t,
+		stubGroup{tag: AutoSelectTag, now: "srv-a"},
+		stubGroup{tag: ManualSelectTag, now: "srv-a"},
+	)
 	c := &VPNClient{tunnel: tun}
 	c.status.Store(Connected)
 	_, ok = c.ManualSelection()
@@ -595,6 +683,18 @@ func TestManualSelectionIsModeAware(t *testing.T) {
 	tag, ok := c.ManualSelection()
 	assert.True(t, ok)
 	assert.Equal(t, "srv-a", tag)
+}
+
+func TestMissingServerLeavesAutoSelected(t *testing.T) {
+	tun := startPersonalProxiesTestTunnel(t)
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	c.setTunnelLocked(tun)
+	c.status.Store(Connected)
+
+	require.Error(t, c.SelectServer("missing"))
+	assert.Equal(t, AutoSelectTag, tun.clashModeManager.selectedMode())
+	_, pinned := c.ManualSelection()
+	assert.False(t, pinned)
 }
 
 func TestBoxContextWithoutATunnel(t *testing.T) {

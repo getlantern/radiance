@@ -38,7 +38,7 @@ func (t *tunnel) setReversePortal(cfg *samizdatreverse.PortalConfig, masqueradeD
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
 	if t.closing() {
-		return ErrTunnelNotConnected
+		return nil
 	}
 	if cfg == nil {
 		err := t.setReverseOutboundsLocked(nil)
@@ -153,13 +153,12 @@ func (t *tunnel) reverseSessionLive(reverseTag string) bool {
 	return live
 }
 
-// setReverseOutbounds returns ErrTunnelNotConnected if shutdown begins
-// before it can lock the outbounds.
+// setReverseOutbounds skips the live update if the tunnel is closing.
 func (t *tunnel) setReverseOutbounds(tags []string) error {
 	t.outboundMu.Lock()
 	defer t.outboundMu.Unlock()
 	if t.closing() {
-		return ErrTunnelNotConnected
+		return nil
 	}
 	return t.setReverseOutboundsLocked(tags)
 }
