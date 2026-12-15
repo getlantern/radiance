@@ -152,8 +152,6 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	}
 	result.userID = userID
 	result.retainEvaluation = headers.Get("X-Lantern-Eval-Retain") == "1"
-	// The body hash cannot distinguish a pause from a withdrawal with
-	// the same VPN config. Fetch the next disposition unconditionally.
 	if !result.retainEvaluation {
 		f.hasEvaluation = result.evaluation != nil
 	}
@@ -213,8 +211,10 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
-	// Kindling may retry this POST on another transport. Cloud reuses a
-	// matching evaluation grant instead of issuing new work on each retry.
+	// Mark this POST as idempotent so Kindling's raceTransport can try
+	// another transport on a network error or 5xx. Otherwise one failing
+	// fronting CDN can block the whole fetch. A retry is safe because
+	// Cloud reuses a matching evaluation grant rather than issuing another.
 	req.Header.Set(kindling.IdempotentHeader, "1")
 
 	if val := env.GetString(env.Country); val != "" {
@@ -226,6 +226,10 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 		req.Header.Set("X-Lantern-Feature-Override", val)
 	}
 
+	// The first fetch has no validators, so it requests the full config.
+	// Also skip both validators after X-Lantern-Eval-Retain tells us to
+	// keep an existing grant. Withdrawal can change only that header, not
+	// the body or its ETag, and we'd miss it if we got a 304.
 	if !f.unconditional {
 		if !f.lastModified.IsZero() {
 			req.Header.Set("If-Modified-Since", f.lastModified.UTC().Format(http.TimeFormat))
@@ -249,7 +253,10 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
 		return buf, resp.Header, nil
-	case http.StatusNotModified, http.StatusNoContent:
+	case http.StatusNotModified:
+		slog.Debug("Config is not modified")
+		return nil, nil, nil
+	case http.StatusNoContent:
 		return nil, nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
