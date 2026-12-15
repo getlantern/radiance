@@ -3,6 +3,7 @@ package settings
 
 import (
 	"context"
+	"crypto/rand"
 	jsonpkg "encoding/json"
 	"errors"
 	"fmt"
@@ -53,10 +54,11 @@ const (
 	TelemetryConsentSettledKey _key = "telemetry_consent_settled" // bool
 
 	// User account related keys.
-	EmailKey                _key = "email"          // string
-	UserIDKey               _key = "user_id"        // string
-	UserLevelKey            _key = "user_level"     // string
-	TokenKey                _key = "token"          // string
+	EmailKey                _key = "email"      // string
+	UserIDKey               _key = "user_id"    // string
+	UserLevelKey            _key = "user_level" // string
+	TokenKey                _key = "token"      // string
+	sessionGenerationKey    _key = "session_generation"
 	JwtTokenKey             _key = "jwt_token"      // string
 	DevicesKey              _key = "devices"        // []Device
 	UserDataKey             _key = "user_data"      // [account.UserData]
@@ -371,7 +373,10 @@ func Get(key _key) any {
 // GetString returns the value of key, which must hold a scalar, as a string. A float64
 // is truncated to an integer.
 func GetString(key _key) string {
-	value := Get(key)
+	return scalarString(Get(key))
+}
+
+func scalarString(value any) string {
 	if value == nil {
 		return ""
 	}
@@ -645,8 +650,17 @@ func ResetTelemetryConsentOnce() error {
 	return mutateWith(func(*koanf.Koanf) (map[string]pendingWrite, error) { return nil, nil }, true)
 }
 
+// ClearAccount invalidates private handoffs in the same write as logout,
+// even if a subsequent login restores the same credentials.
+func ClearAccount(keys ..._key) error {
+	return clearKeys(map[string]pendingWrite{sessionGenerationKey.String(): {value: rand.Text()}}, keys)
+}
+
 func Clear(keys ..._key) error {
-	updates := make(map[string]pendingWrite, len(keys))
+	return clearKeys(make(map[string]pendingWrite, len(keys)), keys)
+}
+
+func clearKeys(updates map[string]pendingWrite, keys []_key) error {
 	for _, key := range keys {
 		updates[key.String()] = pendingWrite{deleted: true}
 	}
@@ -737,7 +751,7 @@ func Reset() {
 func Reload() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	err := reloadLocked()
+	_, err := reloadLocked()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -752,40 +766,60 @@ func ReloadSharedIdentity(dir string) (bool, error) {
 	if k.initialized && k.filePath != filepath.Join(dir, settingsFileName) {
 		return false, nil
 	}
-	if err := reloadLocked(); err != nil {
+	matches, err := reloadLocked()
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-	for _, key := range []_key{UserIDKey, TokenKey, DeviceIDKey} {
-		if _, pending := k.pending[key.String()]; pending {
-			return false, nil
-		}
-	}
-	return true, nil
+	return matches, nil
 }
 
-func reloadLocked() error {
+// AccountIdentity is a single settings snapshot, never a mix of two logins.
+type AccountIdentity struct {
+	UserID                      int64
+	DeviceID, Token, Generation string
+}
+
+func accountIdentity(s *koanf.Koanf) AccountIdentity {
+	return AccountIdentity{
+		UserID:     s.Int64(UserIDKey.String()),
+		DeviceID:   scalarString(s.Get(DeviceIDKey.String())),
+		Token:      scalarString(s.Get(TokenKey.String())),
+		Generation: scalarString(s.Get(sessionGenerationKey.String())),
+	}
+}
+
+func Identity() AccountIdentity {
+	return accountIdentity(snapshot())
+}
+
+func reloadLocked() (bool, error) {
 	if !k.initialized {
-		return errors.New("settings not initialized")
+		return false, errors.New("settings not initialized")
 	}
 	next := defaultSnapshot()
 	if err := loadInto(next, k.filePath); err != nil {
-		return fmt.Errorf("reloading settings: %w", err)
+		return false, fmt.Errorf("reloading settings: %w", err)
 	}
-	if err := applyWrites(next, k.pending); err != nil {
-		return err
+	matches := true
+	if len(k.pending) != 0 {
+		stored := accountIdentity(next)
+		if err := applyWrites(next, k.pending); err != nil {
+			return false, err
+		}
+		matches = stored == accountIdentity(next)
 	}
 	if k.resetOwed {
 		if next.Bool(TelemetryConsentSettledKey.String()) {
 			k.resetOwed = false
 		} else if err := applyWrites(next, owedResetWrites(next)); err != nil {
-			return err
+			return false, err
 		}
 	}
 	k.k.Store(next)
-	return nil
+	return matches, nil
 }
 
 func IsPro() bool {

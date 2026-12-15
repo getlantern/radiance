@@ -567,6 +567,36 @@ Token: tok
 	})
 }
 
+func TestSharedIdentityPendingWrites(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	dir := t.TempDir()
+	require.NoError(t, InitSettings(dir))
+	require.NoError(t, Patch(Settings{UserIDKey: 123, DeviceIDKey: "device", TokenKey: "token"}))
+	ok, err := ReloadSharedIdentity(t.TempDir())
+	require.NoError(t, err)
+	require.False(t, ok)
+	path := filepath.Join(dir, settingsFileName)
+	// A directory in place of the file forces a failed write even as root.
+	failWrite := func(key _key, value string) {
+		t.Helper()
+		require.NoError(t, os.Rename(path, path+".saved"))
+		require.NoError(t, os.Mkdir(path, 0700))
+		require.Error(t, Set(key, value))
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.Rename(path+".saved", path))
+	}
+	failWrite(DeviceIDKey, "device")
+	ok, err = ReloadSharedIdentity(dir)
+	require.NoError(t, err)
+	require.True(t, ok)
+	failWrite(TokenKey, "other")
+	ok, err = ReloadSharedIdentity(dir)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, "other", GetString(TokenKey))
+}
+
 func TestReload(t *testing.T) {
 	initSettingsAt := func(t *testing.T, contents string) string {
 		t.Helper()

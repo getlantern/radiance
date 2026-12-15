@@ -867,7 +867,7 @@ func (a *Client) ClearUser() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	hadIdentity := settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != ""
-	err := settings.Clear(
+	err := settings.ClearAccount(
 		settings.UserIDKey,
 		settings.TokenKey,
 		settings.UserLevelKey,

@@ -40,12 +40,15 @@ func TestSharedWithdrawal(t *testing.T) {
 
 	lock := flock.New(filepath.Join(base, GrantFile+".lock"))
 	require.NoError(t, lock.Lock())
-	current := RequestSession("456", "9007199254740993", "new")
+	current := RequestSession(settings.AccountIdentity{UserID: 456, DeviceID: "9007199254740993", Token: "new"})
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan bool, 1)
 		go func() { done <- save(ctx, base, current, nil, true) }()
 		synctest.Wait()
+		start := time.Now()
+		Load(base)
+		require.Equal(t, start, time.Now(), "a contended writer must not block local reads")
 		cancel()
 		synctest.Wait()
 		select {
@@ -61,7 +64,10 @@ func TestSharedWithdrawal(t *testing.T) {
 	require.NoFileExists(t, grant)
 
 	require.NoError(t, os.WriteFile(grant, []byte("current"), 0600))
-	require.NoError(t, settings.Clear(settings.UserIDKey, settings.TokenKey))
+	require.NoError(t, settings.Clear(settings.TokenKey))
+	require.False(t, save(t.Context(), base, [32]byte{}, nil, true))
+	require.FileExists(t, grant)
+	require.NoError(t, settings.ClearAccount(settings.UserIDKey, settings.TokenKey))
 	require.False(t, save(t.Context(), base, old, nil, true))
 	require.FileExists(t, grant)
 	synctest.Test(t, func(t *testing.T) {

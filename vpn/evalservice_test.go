@@ -162,6 +162,27 @@ func TestEvaluationSharedHandoff(t *testing.T) {
 	wait(true)
 }
 
+func TestLogoutInvalidatesGrantAcrossAnonymousLogin(t *testing.T) {
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	dir := filepath.Join(t.TempDir(), ".lantern")
+	require.NoError(t, settings.InitSettings(dir))
+	login := settings.Settings{settings.UserIDKey: 123, settings.DeviceIDKey: "phone", settings.TokenKey: "secret"}
+	require.NoError(t, settings.Patch(login))
+	before := evalconfig.Session()
+	grant := evalGrant(t, time.Now().Add(time.Hour))
+	require.True(t, evalconfig.Save(t.Context(), dir, before, grant))
+	// Leave the ciphertext in place as if cleanup were blocked on the writer.
+	require.NoError(t, settings.ClearAccount(settings.UserIDKey, settings.TokenKey))
+	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 456, settings.TokenKey: "anon"}))
+	require.NoError(t, settings.Patch(login))
+	require.NoError(t, settings.Reload())
+	o, _, _ := evalconfig.Load(dir)
+	require.Empty(t, o.Token)
+	require.False(t, evalconfig.Save(t.Context(), dir, before, grant))
+	require.True(t, evalconfig.Save(t.Context(), dir, evalconfig.Session(), grant))
+}
+
 func TestTunnelEvalLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("private evaluation state requires Unix file modes")

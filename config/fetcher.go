@@ -102,20 +102,21 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
 	}
+	identity := settings.Identity()
 	confReq := C.ConfigRequest{
 		SingboxVersion: singVersion(),
 		Platform:       common.Platform,
 		AppName:        common.Name,
-		DeviceID:       settings.GetString(settings.DeviceIDKey),
-		UserID:         fmt.Sprintf("%d", settings.GetInt64(settings.UserIDKey)),
-		ProToken:       settings.GetString(settings.TokenKey),
+		DeviceID:       identity.DeviceID,
+		UserID:         fmt.Sprintf("%d", identity.UserID),
+		ProToken:       identity.Token,
 		WGPublicKey:    wgPublicKey,
 		Backend:        C.SINGBOX,
 		Locale:         f.locale,
 		Protocols:      supportedProtocols(),
 		Capabilities:   capabilities,
 	}
-	session := evalconfig.RequestSession(confReq.UserID, confReq.DeviceID, confReq.ProToken)
+	session := evalconfig.RequestSession(identity)
 	if session != f.session {
 		f.etag, f.lastModified = "", time.Time{}
 		f.session = session

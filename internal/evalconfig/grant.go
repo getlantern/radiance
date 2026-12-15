@@ -149,16 +149,15 @@ func directory(base string) string {
 // Session derives a key from the existing private account credential. Never
 // persist it with the grant or send it to the runner.
 func Session() [32]byte {
-	id, device, secret := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.DeviceIDKey), settings.GetString(settings.TokenKey)
-	if id <= 0 || device == "" || secret == "" {
-		return [32]byte{}
-	}
-	return RequestSession(strconv.FormatInt(id, 10), device, secret)
+	return RequestSession(settings.Identity())
 }
 
-func RequestSession(id, device, secret string) [32]byte {
-	h := hmac.New(sha256.New, []byte(secret))
-	h.Write([]byte("overlay-client/v1\x00" + origin() + "\x00" + id + "\x00" + device))
+func RequestSession(identity settings.AccountIdentity) [32]byte {
+	if identity.UserID <= 0 || identity.DeviceID == "" || identity.Token == "" {
+		return [32]byte{}
+	}
+	h := hmac.New(sha256.New, []byte(identity.Token))
+	h.Write([]byte("overlay-client/v1\x00" + origin() + "\x00" + strconv.FormatInt(identity.UserID, 10) + "\x00" + identity.DeviceID + "\x00" + identity.Generation))
 	return [32]byte(h.Sum(nil))
 }
 
@@ -175,10 +174,10 @@ func seal(key [32]byte) (cipher.AEAD, error) {
 
 var storage sync.Mutex
 
-// Withdraw retries logout while the private grant is still present. A later
-// login invalidates the zero session key under the same lock as publication.
+// Withdraw cleans up ciphertext after ClearAccount has invalidated its key.
+// Cleanup must not hold up the login event queued immediately after logout.
 func Withdraw(ctx context.Context, base string) {
-	withdraw(ctx, base, runtime.GOOS == "android")
+	go withdraw(ctx, base, runtime.GOOS == "android")
 }
 
 func withdraw(ctx context.Context, base string, shared bool) {
@@ -186,7 +185,10 @@ func withdraw(ctx context.Context, base string, shared bool) {
 	if dir == "" {
 		return
 	}
-	for delay := time.Second; ctx.Err() == nil && Session() == [32]byte{}; delay = min(2*delay, time.Minute) {
+	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
+		if id := settings.Identity(); id.UserID != 0 || id.Token != "" {
+			return
+		}
 		if save(ctx, base, [32]byte{}, nil, shared) {
 			return
 		}
@@ -230,7 +232,11 @@ func save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServ
 	}
 	storage.Lock()
 	defer storage.Unlock()
-	if ctx.Err() != nil || Session() != key {
+	id := settings.Identity()
+	if ctx.Err() != nil || RequestSession(id) != key {
+		return false
+	}
+	if key == [32]byte{} && (id.UserID != 0 || id.Token != "" || o != nil) {
 		return false
 	}
 	path := filepath.Join(dir, GrantFile)
