@@ -83,7 +83,8 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	ch.onUserChange(account.UserChangeEvent{})
 	require.Nil(t, current)
 	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 456, settings.TokenKey: "other"}))
-	require.NoError(t, fetch(200, `{}`, modified, "", "", "", ""))
+	require.NoError(t, fetch(200, `{}`, modified, `"four"`, "1", "", ""))
+	require.NoError(t, fetch(304, "", "", "", "", modified, `"four"`))
 }
 
 func TestRefreshWakesExistingPollLoop(t *testing.T) {

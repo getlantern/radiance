@@ -277,6 +277,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	}
 
 	vpnClient := vpn.NewVPNClient(dataDir, slog.Default().With("service", "vpn"), opts.PlatformInterface)
+	vpnClient.SetEvaluationCountry(deviceCountry)
 
 	// Degraded, not fatal, per the invariant above: a nil peerClient only
 	// disables Share My Connection, and must not cost the user their ability

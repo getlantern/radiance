@@ -2539,6 +2539,7 @@ func TestServerListFromConfig_AutoSelectOptions(t *testing.T) {
 }
 
 func TestGetBoxOptionsCountryCode(t *testing.T) {
+	t.Setenv("RADIANCE_COUNTRY", "")
 	r := proxylessBackend(t, t.TempDir(), cachedConfig())
 
 	require.NoError(t, settings.Set(settings.CountryCodeKey, "RU"))

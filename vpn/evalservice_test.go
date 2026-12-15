@@ -85,18 +85,21 @@ func evalGrant(t *testing.T, expires time.Time) *lbO.OutboundEvalServiceOptions 
 }
 
 func TestTunnelEvalLifecycle(t *testing.T) {
+	t.Setenv("RADIANCE_ENV", "prod")
 	if runtime.GOOS == "windows" {
 		t.Skip("private evaluation state requires Unix file modes")
 	}
 	dir := t.TempDir()
 	client := NewVPNClient(dir, nil, nil)
 	t.Cleanup(func() { require.NoError(t, client.Disconnect()) })
-	manager := connectEvalTunnel(t, client, dir, " nl ")
-	get := func() adapter.Service { s, _ := manager.Get(internal.EvalServiceTag); return s }
-	require.Nil(t, get())
-
+	country := "RU"
+	current := func() string { return country }
+	client.SetEvaluationCountry(current)
 	o := evalGrant(t, time.Now().Add(time.Hour))
 	client.SetEvaluation(o)
+	country = " nl "
+	manager := connectEvalTunnel(t, client, dir, "RU")
+	get := func() adapter.Service { s, _ := manager.Get(internal.EvalServiceTag); return s }
 	first := get()
 	require.NotNil(t, first)
 	opts, _ := evaluationOptions(o)
@@ -118,8 +121,7 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	client.SetEvaluation(other)
 	require.NotSame(t, first, get())
 	require.Len(t, manager.Services(), 1)
-	country := "  "
-	current := func() string { return country }
+	country = "  "
 	require.False(t, client.SetEvaluationCountry(current))
 	require.Nil(t, get())
 	country = "RU"
@@ -137,6 +139,8 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	require.NotNil(t, get())
 	client.SetEvaluation(nil)
 	require.Nil(t, get())
+	client.SetEvaluation(other)
+	require.NotNil(t, get())
 	bad := *other
 	bad.AcquireURL = "https://other.invalid/"
 	client.SetEvaluation(&bad)
