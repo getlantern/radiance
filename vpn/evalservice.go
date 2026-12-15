@@ -61,17 +61,26 @@ func (t *tunnel) startEvaluation() {
 				return
 			}
 		}
-		var active, requestedCountry string
+		var active struct {
+			token                string
+			response, assignment int64
+		}
+		var requestedCountry string
 		stop := func() {
-			if active != "" {
+			if active.token != "" {
 				if err := manager.Remove(evalconfig.Tag); err != nil {
 					slog.Warn("Failed to stop outbound evaluation")
 				}
-				active = ""
+				active.token = ""
 			}
 		}
 		defer stop()
 		for ctx.Err() == nil {
+			if files != nil && settings.Reload() != nil {
+				stop()
+				slog.Warn("Cannot reload evaluation session")
+				return
+			}
 			o, expires, state := evalconfig.Load(t.dataPath)
 			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))
 			if o.CountryCode != "" && o.CountryCode != country && country != "" {
@@ -85,14 +94,15 @@ func (t *tunnel) startEvaluation() {
 			if o.CountryCode != country || state == "" || !expires.After(time.Now()) {
 				o.Token = ""
 			}
-			if active != o.Token {
+			if active.token != o.Token || active.response != o.MaxResponseBytes || active.assignment != o.MaxAssignmentBytes {
 				stop()
 				if o.Token != "" && ctx.Err() == nil {
 					o.CountryCode = country
 					if err := manager.Create(hostaccess.WithEvalStatePath(ctx, state), logger, evalconfig.Tag, LC.TypeOutboundEval, &o); err != nil {
 						slog.Warn("Unable to start optional outbound evaluation")
 					} else {
-						active = o.Token
+						active.token = o.Token
+						active.response, active.assignment = o.MaxResponseBytes, o.MaxAssignmentBytes
 					}
 				}
 			}
@@ -113,7 +123,7 @@ func (t *tunnel) startEvaluation() {
 					if !ok {
 						return
 					}
-					if filepath.Base(e.Name) == evalconfig.GrantFile {
+					if filepath.Base(e.Name) == evalconfig.GrantFile || e.Name == filepath.Join(t.dataPath, "settings.json") {
 						break wait
 					}
 				case _, ok := <-failures:

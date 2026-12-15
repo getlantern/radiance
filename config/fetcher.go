@@ -50,6 +50,9 @@ type fetcher struct {
 	session      [32]byte
 	locale       string
 	etag         string
+	responseETag string
+	retainEval   bool
+	hasGrant     bool
 	baseURL      string
 	apiClient    *account.Client
 	httpClient   *http.Client
@@ -112,7 +115,11 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		Protocols:      supportedProtocols(),
 		Capabilities:   capabilities,
 	}
-	f.session = evalconfig.RequestSession(confReq.UserID, confReq.DeviceID, confReq.ProToken)
+	session := evalconfig.RequestSession(confReq.UserID, confReq.DeviceID, confReq.ProToken)
+	if session != f.session {
+		f.etag, f.lastModified = "", time.Time{}
+		f.session = session
+	}
 	if preferred.Country != "" {
 		confReq.PreferredLocation = &preferred
 	}
@@ -139,7 +146,6 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	}
 	slog.Log(nil, log.LevelTrace, "received config", "bytes", len(buf))
 
-	f.lastModified = time.Now()
 	return buf, nil
 }
 
@@ -218,19 +224,15 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		f.etag = etag
-	}
-
 	// Note that Go's HTTP library should automatically have decompressed the response here.
 	buf, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("could not read response body: %w", err))
 	}
 	switch resp.StatusCode {
-	case http.StatusOK:
-		return buf, nil
-	case http.StatusPartialContent:
+	case http.StatusOK, http.StatusPartialContent:
+		f.responseETag = resp.Header.Get("ETag")
+		f.retainEval = resp.Header.Get("X-Lantern-Eval-Retain") == "1"
 		return buf, nil
 	case http.StatusNotModified:
 		slog.Debug("Config is not modified")

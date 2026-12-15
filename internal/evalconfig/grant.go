@@ -66,6 +66,12 @@ func Watch(base string) (*fsnotify.Watcher, error) {
 		_ = w.Close()
 		return nil, err
 	}
+	if runtime.GOOS == "android" {
+		if err := w.Add(base); err != nil {
+			_ = w.Close()
+			return nil, err
+		}
+	}
 	return w, nil
 }
 
@@ -172,55 +178,71 @@ var storage sync.Mutex
 
 // Save replaces the private handoff only after a successful config response.
 // A nil service is an explicit removal, not a failed fetch or a 304.
-func Save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServiceOptions) {
+// False means the fetcher must not acknowledge the response validator.
+func Save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServiceOptions) bool {
 	dir := directory(base)
 	if dir == "" {
-		return
+		return false
 	}
 	storage.Lock()
 	defer storage.Unlock()
 	if ctx.Err() != nil || Session() != key {
-		return
+		return false
 	}
 	path := filepath.Join(dir, GrantFile)
 	_, _, valid := validate(o, time.Now())
 	if !valid || o.MaxResponseBytes <= 0 || o.MaxAssignmentBytes <= 0 {
-		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
-			events.Emit(Changed{})
+		err := os.Remove(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return true
 		}
-		return
+		events.Emit(Changed{})
+		return err == nil
 	}
 	aead, err := seal(key)
-	if err != nil {
-		return
-	}
-	if os.MkdirAll(dir, 0700) != nil {
-		return
+	if err != nil || os.MkdirAll(dir, 0700) != nil {
+		return false
 	}
 	state := filepath.Join(dir, StateFile)
+	// A withdrawal deletes only the grant. Never mistake lost request keys
+	// or a pending report for a first install, even after a withdrawal.
+	marker := state + ".initialized"
 	if _, err := os.Stat(state); errors.Is(err, os.ErrNotExist) {
-		// Preserve spent digests and in-progress reports when moving out of the config directory.
-		legacy := filepath.Join(base, StateFile)
-		if err := os.Rename(legacy, state); err != nil {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if err := os.Rename(filepath.Join(base, StateFile), state); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return
+				return false
 			}
-			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-				return
+			f, err := os.OpenFile(state, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileperm.Private)
+			if err != nil {
+				return false
 			}
-			if atomicfile.WriteFile(state, []byte("{}"), fileperm.Private) != nil {
-				return
+			_, err = f.WriteString("{}")
+			if f.Close() != nil || err != nil {
+				return false
 			}
 		}
+	} else if err != nil {
+		return false
+	}
+	if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
+		if atomicfile.WriteFile(marker, []byte("1"), fileperm.Private) != nil {
+			return false
+		}
+	} else if err != nil {
+		return false
 	}
 	data, err := json.Marshal(o)
-	if err != nil {
-		return
-	}
-	if atomicfile.WriteFile(path, aead.Seal(nil, nil, data, nil), fileperm.Private) != nil {
-		_ = os.Remove(path)
+	if err != nil || atomicfile.WriteFile(path, aead.Seal(nil, nil, data, nil), fileperm.Private) != nil {
+		return false
 	}
 	events.Emit(Changed{})
+	return true
 }
 
 // Load rejects an unreadable or foreign handoff without touching spent history.
@@ -249,7 +271,7 @@ func Load(base string) (LO.OutboundEvalServiceOptions, time.Time, string) {
 	}
 	cc, expires, ok := validate(&o, time.Now())
 	if err != nil || !ok || o.MaxResponseBytes <= 0 || o.MaxAssignmentBytes <= 0 {
-		_ = os.Remove(path)
+		// A reader may still have the previous session during an account switch.
 		return empty, time.Time{}, ""
 	}
 	if info, err := os.Lstat(state); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {

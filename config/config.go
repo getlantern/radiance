@@ -4,6 +4,7 @@ Package config provides a handler for fetching and storing proxy configurations.
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -140,11 +141,10 @@ func (ch *ConfigHandler) Start() {
 }
 
 func (ch *ConfigHandler) onUserChange(account.UserChangeEvent) {
-	// Drop recovery data sealed for a different account even while disconnected.
-	evalconfig.Load(ch.options.DataPath)
 	events.Emit(evalconfig.Changed{})
 	// Clearing an account must not trigger ensureUser during logout.
 	if settings.GetInt64(settings.UserIDKey) == 0 || settings.GetString(settings.TokenKey) == "" {
+		evalconfig.Save(ch.ctx, ch.options.DataPath, [32]byte{}, nil)
 		return
 	}
 	if err := ch.fetchConfig(); err != nil {
@@ -226,6 +226,12 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 
 	session := evalconfig.Session()
+	f, _ := ch.ftr.(*fetcher)
+	if f != nil && f.hasGrant {
+		if _, _, state := evalconfig.Load(ch.options.DataPath); state == "" {
+			f.etag, f.lastModified = "", time.Time{}
+		}
+	}
 	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String())
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFetchingConfig, err)
@@ -236,20 +242,27 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 	ch.logger.Info("Config fetched from server")
 
+	// A validator acknowledges both halves of the response. A 304 cannot
+	// repair a failed handoff or turn a temporary pause into a withdrawal.
+	if f != nil {
+		session = f.session
+		f.etag, f.lastModified = "", time.Time{}
+	}
 	confResp, eval, err := decodeConfig(resp)
 	if err != nil {
 		return err
 	}
-	if f, ok := ch.ftr.(*fetcher); ok {
-		session = f.session
-	}
-	evalconfig.Save(ch.ctx, ch.options.DataPath, session, eval)
+	saved := (f == nil || !f.retainEval) && evalconfig.Save(ch.ctx, ch.options.DataPath, session, eval)
 	cleanTags(&confResp)
 
 	setWireGuardKeyInOptions(confResp.Options.Endpoints, privateKey)
 	if err := ch.setConfig(&confResp); err != nil {
 		ch.logger.Error("failed to set config", "error", err)
 		return fmt.Errorf("setting config: %w", err)
+	}
+	if f != nil && saved {
+		f.etag, f.lastModified = f.responseETag, time.Now()
+		f.hasGrant = eval != nil
 	}
 	ch.logger.Info("Config fetched")
 	return nil
@@ -379,32 +392,36 @@ func load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
+	// The modern decoder ignores the legacy wrapper as an unknown field.
+	if bytes.Contains(rawConfig, []byte(`"ConfigResponse"`)) {
+		if migrated, err := migrateToNewFmt(rawConfig); err == nil {
+			if err := saveConfig(migrated, path); err != nil {
+				_ = os.Remove(path)
+			}
+			return migrated, nil
+		}
+	}
 	ctx := box.Context(context.Background())
 	cfg, err := singjson.UnmarshalExtendedContext[*Config](ctx, rawConfig)
+	recovered := false
+	if err != nil {
+		if clean, ok := dropMalformedEvaluation(rawConfig); ok {
+			cfg, err = singjson.UnmarshalExtendedContext[*Config](ctx, clean)
+			recovered = err == nil
+		}
+	}
 	if err == nil {
 		if cfg != nil {
 			count := len(cfg.Options.Services)
 			cfg.Options.Services = evalconfig.Without(cfg.Options.Services)
 			cfg.Options.RawMessage = nil
-			if cfg.IP != "" || count != len(cfg.Options.Services) {
+			if recovered || cfg.IP != "" || count != len(cfg.Options.Services) {
 				if err := saveConfig(cfg, path); err != nil {
 					_ = os.Remove(path)
 				}
 			}
 		}
 		return cfg, nil
-	}
-
-	// try to migrate from old format if parsing fails
-	// TODO: remove this migration once the old config format no longer appears
-	// on disk in the field.
-	if migrated, mErr := migrateToNewFmt(rawConfig); mErr == nil {
-		migrated.Options.Services = evalconfig.Without(migrated.Options.Services)
-		migrated.Options.RawMessage = nil
-		if err := saveConfig(migrated, path); err != nil {
-			return nil, fmt.Errorf("saving migrated config: %w", err)
-		}
-		return migrated, nil
 	}
 
 	// Decoder errors and unparsed bytes may both contain credentials.
@@ -422,7 +439,7 @@ func migrateToNewFmt(data []byte) (*Config, error) {
 	if err := json.Unmarshal(data, &tmp); err != nil {
 		return nil, err
 	}
-	opts, err := singjson.UnmarshalExtendedContext[C.ConfigResponse](box.BaseContext(), tmp.ConfigResponse)
+	opts, _, err := decodeConfig(tmp.ConfigResponse)
 	if err != nil {
 		return nil, err
 	}

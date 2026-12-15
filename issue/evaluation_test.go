@@ -32,6 +32,7 @@ func TestEvaluationArchiveExcludesPrivateFiles(t *testing.T) {
 		if entry.name == "attachments/config.json" {
 			found = true
 			require.Contains(t, entry.content, "ordinary")
+			require.JSONEq(t, `{"services":[],"tag":"ordinary"}`, string(entry.content))
 		}
 	}
 	require.True(t, found)

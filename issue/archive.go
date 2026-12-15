@@ -126,10 +126,14 @@ func stubHelpers(v any) any {
 		}
 		return out
 	case []any:
-		for i := range t {
-			t[i] = stubHelpers(t[i])
+		out := t[:0]
+		for _, item := range t {
+			if m, ok := item.(map[string]any); ok && m["type"] == "outbound-eval" {
+				continue
+			}
+			out = append(out, stubHelpers(item))
 		}
-		return t
+		return out
 	case string:
 		if isHelperTag(t) {
 			return "helper"

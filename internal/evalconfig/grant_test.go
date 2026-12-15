@@ -16,7 +16,8 @@ import (
 )
 
 func TestEvalHandoffSurvivesAtomicReplacement(t *testing.T) {
-	base := t.TempDir()
+	base := filepath.Join(t.TempDir(), ".lantern")
+	require.NoError(t, os.Mkdir(base, 0700))
 	watcher, err := Watch(base)
 	require.NoError(t, err)
 	defer watcher.Close()

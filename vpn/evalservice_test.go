@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -80,8 +81,7 @@ func initEvalTunnel(t *testing.T, dataPath string) *tunnel {
 		}
 	})
 	require.NoError(t, tun.init(t.Context(), options, nil))
-	require.NoError(t, tun.boxInstance.Start())
-	tun.startEvaluation()
+	require.NoError(t, tun.connect(t.Context()))
 	return tun
 }
 
@@ -96,7 +96,11 @@ func evalGrant(t *testing.T, expires time.Time) *lbO.OutboundEvalServiceOptions 
 }
 
 func TestTunnelEvalLifecycle(t *testing.T) {
-	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Skip("private evaluation state requires Unix file modes")
+	}
+	dir := filepath.Join(t.TempDir(), ".lantern")
+	require.NoError(t, os.Mkdir(dir, 0700))
 	settings.Reset()
 	t.Cleanup(settings.Reset)
 	require.NoError(t, settings.InitSettings(dir))
@@ -123,6 +127,10 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	require.NotContains(t, string(saved), o.Token)
 	save(o)
 	require.Never(t, func() bool { return get() != first }, 100*time.Millisecond, time.Millisecond)
+	o.MaxResponseBytes = 128 << 10
+	save(o)
+	wait(func() bool { s := get(); return s != nil && s != first })
+	first = get()
 	other := evalGrant(t, time.Now().Add(time.Hour))
 	save(other)
 	wait(func() bool { s := get(); return s != nil && s != first })
@@ -166,11 +174,13 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	require.NoError(t, os.WriteFile(state, []byte("{"), 0600))
 	_, _, path := evalconfig.Load(dir)
 	require.Empty(t, path)
+	save(nil)
 	require.NoError(t, os.Remove(state))
-	save(other)
+	require.False(t, evalconfig.Save(t.Context(), dir, evalconfig.Session(), other))
 	_, _, path = evalconfig.Load(dir)
 	require.Empty(t, path)
 	require.NoError(t, os.WriteFile(state, snapshot, 0600))
+	save(other)
 	tun = initEvalTunnel(t, dir)
 	manager = service.FromContext[adapter.ServiceManager](tun.ctx)
 	wait(func() bool { return get() != nil })
