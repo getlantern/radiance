@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	box "github.com/getlantern/lantern-box"
+	lbC "github.com/getlantern/lantern-box/constant"
+	lbO "github.com/getlantern/lantern-box/option"
 
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
@@ -271,4 +273,24 @@ func TestSweepForgetsDrainedServers(t *testing.T) {
 		tun.sweepDetoursLocked()
 		return len(tun.draining) == 0
 	}, 10*time.Second, 50*time.Millisecond)
+}
+
+// A server dials through a real glamour outbound as its detour, as
+// lantern-cloud sends one: the outbound builds in the tunnel and carries the
+// server's traffic. The server is a plain HTTP proxy, whose CONNECT glamour
+// passes through unshaped, as anything but a TLS ClientHello.
+func TestLiveTunnelDialsThroughAGlamourDetour(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	proxy, dials := connectCounter(t, "shaped")
+	shape := O.Outbound{Type: lbC.TypeGlamour, Tag: "shape", Options: &lbO.GlamourOutboundOptions{
+		Spec: `{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`,
+	}}
+	srv := shapedServer(t, "shaped", proxy, shape)
+	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
+
+	detour, found := tun.outboundMgr.Outbound(srv.Detours[0].Tag)
+	require.True(t, found, "the glamour detour wasn't built")
+	assert.Equal(t, lbC.TypeGlamour, detour.Type())
+	require.Eventually(t, func() bool { return dials.Load() > 0 }, 10*time.Second, 50*time.Millisecond,
+		"the server never dialed through its glamour detour")
 }
