@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -657,6 +658,17 @@ func setCountryCodeFromConfig(cfg *config.Config) bool {
 		slog.Info("Set country code from config", "country_code", cfg.Country)
 	}
 	return settings.GetString(settings.CountryCodeKey) == cfg.Country
+}
+
+// deviceCountry returns this device's country, upper-cased, or "" if it is
+// unknown. A country override wins over the saved country, which can be stale
+// while one is set.
+func deviceCountry() string {
+	c := env.GetString(env.Country)
+	if c == "" {
+		c = settings.GetString(settings.CountryCodeKey)
+	}
+	return strings.ToUpper(strings.TrimSpace(c))
 }
 
 // recheckDirectExit re-checks the widget's direct exit against
