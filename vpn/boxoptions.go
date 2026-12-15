@@ -29,6 +29,7 @@ import (
 	"github.com/getlantern/radiance/common/atomicfile"
 	"github.com/getlantern/radiance/common/fileperm"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/evalconfig"
 	"github.com/getlantern/radiance/internal/hostaccess"
 	"github.com/getlantern/radiance/internal/redact"
 	"github.com/getlantern/radiance/log"
@@ -112,9 +113,6 @@ type BoxOptions struct {
 	// outbounds baked into the initial config get no data-usage attribution.
 	// The Injector covers outbounds only, so endpoint tags have no effect.
 	LanternServerTags []string `json:"lantern_server_tags,omitempty"`
-	// CountryCode is the device's country, which outbound evaluation services
-	// measure for. Those services are dropped unless it is two ASCII letters.
-	CountryCode string `json:"country_code,omitempty"`
 
 	// personalProxyRooms reports whether a rooms consumer may reach the
 	// friend InitialServer selects; the VPN client sets it.
@@ -356,8 +354,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
-	bOptions.Options.Services = allowedServices(bOptions.Options.Services)
-	bOptions.Options.Services = withEvalCountry(bOptions.Options.Services, bOptions.CountryCode)
+	bOptions.Options.Services = allowedServices(evalconfig.Without(bOptions.Options.Services))
 	if err := hostaccess.CheckOptions(bOptions.Options); err != nil {
 		return O.Options{}, "", err
 	}
@@ -487,6 +484,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 
 // jsonRoundTrip marshals and unmarshals the options to let sing-box set defaults and validate it.
 func jsonRoundTrip(path string, opts O.Options) (O.Options, error) {
+	opts.Services = evalconfig.Without(opts.Services)
 	ctx := box.Context(context.Background())
 	buf, err := json.MarshalContext(ctx, opts)
 	if err != nil {

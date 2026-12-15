@@ -35,6 +35,7 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/evalconfig"
 )
 
 const (
@@ -116,6 +117,12 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		ch.logger.Error("creating config directory", "error", err)
 	}
+	// Older builds wrote unfiltered responses and box options.
+	if dir != "" {
+		for _, name := range []string{"config_raw.json", internal.ConfigInvalidFileName, internal.DebugBoxOptionsFileName} {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 	if err := ch.loadConfig(); err != nil {
 		ch.logger.Error("failed to load config", "error", err)
 	}
@@ -128,10 +135,14 @@ func (ch *ConfigHandler) Start() {
 		ch.started.Store(true)
 		go ch.fetchLoop(ch.pollInterval)
 		events.SubscribeContext(ch.ctx, ch.onUserChange)
+		events.SubscribeContext(ch.ctx, func(evalconfig.Refresh) { _ = ch.Fetch() })
 	})
 }
 
 func (ch *ConfigHandler) onUserChange(account.UserChangeEvent) {
+	// Drop recovery data sealed for a different account even while disconnected.
+	evalconfig.Load(ch.options.DataPath)
+	events.Emit(evalconfig.Changed{})
 	// Clearing an account must not trigger ensureUser during logout.
 	if settings.GetInt64(settings.UserIDKey) == 0 || settings.GetString(settings.TokenKey) == "" {
 		return
@@ -214,6 +225,7 @@ func (ch *ConfigHandler) doFetchConfig() error {
 		ch.logger.Error("failed to get preferred location from settings", "error", err)
 	}
 
+	session := evalconfig.Session()
 	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String())
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFetchingConfig, err)
@@ -224,17 +236,14 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 	ch.logger.Info("Config fetched from server")
 
-	// Save the raw config for debugging
-	if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", resp, fileperm.File); writeErr != nil {
-		ch.logger.Error("writing raw config file", "error", writeErr)
-	}
-
-	// On fetch/parse error, retain the last-good config since the failure is often transient.
-	confResp, err := singjson.UnmarshalExtendedContext[C.ConfigResponse](box.BaseContext(), resp)
+	confResp, eval, err := decodeConfig(resp)
 	if err != nil {
-		ch.logger.Error("failed to parse config", "error", err)
-		return fmt.Errorf("parsing config: %w", err)
+		return err
 	}
+	if f, ok := ch.ftr.(*fetcher); ok {
+		session = f.session
+	}
+	evalconfig.Save(ch.ctx, ch.options.DataPath, session, eval)
 	cleanTags(&confResp)
 
 	setWireGuardKeyInOptions(confResp.Options.Endpoints, privateKey)
@@ -373,9 +382,14 @@ func load(path string) (*Config, error) {
 	ctx := box.Context(context.Background())
 	cfg, err := singjson.UnmarshalExtendedContext[*Config](ctx, rawConfig)
 	if err == nil {
-		if cfg != nil && cfg.IP != "" {
-			if err := saveConfig(cfg, path); err != nil {
-				slog.Warn("Failed to remove client IP from saved config", "path", path, "error", err)
+		if cfg != nil {
+			count := len(cfg.Options.Services)
+			cfg.Options.Services = evalconfig.Without(cfg.Options.Services)
+			cfg.Options.RawMessage = nil
+			if cfg.IP != "" || count != len(cfg.Options.Services) {
+				if err := saveConfig(cfg, path); err != nil {
+					_ = os.Remove(path)
+				}
 			}
 		}
 		return cfg, nil
@@ -385,37 +399,18 @@ func load(path string) (*Config, error) {
 	// TODO: remove this migration once the old config format no longer appears
 	// on disk in the field.
 	if migrated, mErr := migrateToNewFmt(rawConfig); mErr == nil {
+		migrated.Options.Services = evalconfig.Without(migrated.Options.Services)
+		migrated.Options.RawMessage = nil
 		if err := saveConfig(migrated, path); err != nil {
 			return nil, fmt.Errorf("saving migrated config: %w", err)
 		}
 		return migrated, nil
 	}
 
-	// The config is unparseable — most likely a downgrade where this build's
-	// sing-box can't decode a newer on-disk config. Quarantine it so it stops
-	// re-failing on every start and is preserved for diagnostics, then start
-	// with no config; the next successful fetch repopulates config.json.
-	slog.Warn("config file is invalid; quarantining and starting without a config",
-		"path", path, "error", err)
-	quarantineInvalidConfig(path, rawConfig)
+	// Decoder errors and unparsed bytes may both contain credentials.
+	slog.Warn("Discarding invalid saved configuration")
+	_ = os.Remove(path)
 	return nil, nil
-}
-
-// quarantineInvalidConfig moves an unparseable config aside to
-// config.invalid.json so it no longer blocks loading on subsequent starts while
-// remaining available for diagnostics.
-func quarantineInvalidConfig(path string, buf []byte) {
-	invalidPath := filepath.Join(filepath.Dir(path), internal.ConfigInvalidFileName)
-	if err := atomicfile.WriteFile(invalidPath, buf, fileperm.File); err != nil {
-		// Keep the original in place when the copy fails so the unparseable
-		// config isn't lost entirely; the next fetch overwrites it regardless.
-		slog.Error("writing invalid config copy; leaving original in place", "path", invalidPath, "error", err)
-		return
-	}
-	slog.Warn("quarantined unparseable config for diagnostics", "path", invalidPath)
-	if err := os.Remove(path); err != nil {
-		slog.Error("removing unparseable config file", "path", path, "error", err)
-	}
 }
 
 func migrateToNewFmt(data []byte) (*Config, error) {
@@ -439,6 +434,7 @@ func migrateToNewFmt(data []byte) (*Config, error) {
 func saveConfig(cfg *Config, path string) error {
 	persisted := *cfg
 	persisted.IP = ""
+	persisted.Options.Services = evalconfig.Without(cfg.Options.Services)
 	buf, err := singjson.Marshal(&persisted)
 	if err != nil {
 		return fmt.Errorf("marshalling config: %w", err)

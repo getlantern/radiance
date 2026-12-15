@@ -27,6 +27,7 @@ import (
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/internal/evalconfig"
 	"github.com/getlantern/radiance/internal/hostaccess"
 	"github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/traces"
@@ -46,6 +47,7 @@ type Fetcher interface {
 // fetcher is responsible for fetching the configuration from the server.
 type fetcher struct {
 	lastModified time.Time
+	session      [32]byte
 	locale       string
 	etag         string
 	baseURL      string
@@ -92,6 +94,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		C.CapabilityECHOuterServerName,
 		// lantern-box v0.0.274+ runs the outbound-eval service.
 		C.CapabilityOutboundEvaluation,
+		"outbound_evaluation_private_v1",
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
@@ -109,6 +112,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		Protocols:      supportedProtocols(),
 		Capabilities:   capabilities,
 	}
+	f.session = evalconfig.RequestSession(confReq.UserID, confReq.DeviceID, confReq.ProToken)
 	if preferred.Country != "" {
 		confReq.PreferredLocation = &preferred
 	}
@@ -234,7 +238,7 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, error) {
 	case http.StatusNoContent:
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("unexpected status code: %d. %s", resp.StatusCode, buf)
+		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 }
 

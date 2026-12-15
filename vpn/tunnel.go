@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"path/filepath"
 	runtimeDebug "runtime/debug"
 	"slices"
 	"strings"
@@ -233,9 +232,6 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	}
 
 	boxCtx := hostaccess.ContextWithDNSTransport(t.ctx, platformIfce)
-	if t.dataPath != "" {
-		boxCtx = hostaccess.WithEvalStatePath(boxCtx, filepath.Join(t.dataPath, evalStateFileName))
-	}
 	if platformIfce != nil {
 		boxCtx = service.ContextWith[adapter.PlatformInterface](boxCtx, libbox.NewPlatformInterfaceWrapper(platformIfce))
 	}
@@ -505,6 +501,7 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 	}, t.closers...)
 
 	t.subscribeExhaustionSignal()
+	t.startEvaluation()
 
 	slog.Info("Tunnel connection established")
 	return nil

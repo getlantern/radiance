@@ -1,14 +1,26 @@
 package vpn
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/events"
+	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/evalconfig"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
+
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -20,55 +32,20 @@ func evalService(tag, token string) O.Service {
 	return O.Service{Type: lbC.TypeOutboundEval, Tag: tag, Options: &lbO.OutboundEvalServiceOptions{Token: token}}
 }
 
-func evalOptions(t *testing.T, services []O.Service, tag string) *lbO.OutboundEvalServiceOptions {
-	t.Helper()
-	for _, s := range services {
-		if s.Tag == tag {
-			options, ok := s.Options.(*lbO.OutboundEvalServiceOptions)
-			require.True(t, ok)
-			return options
-		}
-	}
-	t.Fatalf("no service %q", tag)
-	return nil
-}
-
-func TestWithEvalCountry(t *testing.T) {
-	fromServer := &lbO.OutboundEvalServiceOptions{Token: "token-b", CountryCode: "IR"}
-	other := O.Service{Type: C.TypeResolved, Tag: "resolved", Options: &O.ResolvedServiceOptions{}}
-	services := []O.Service{evalService("a", "token-a"), {Type: lbC.TypeOutboundEval, Tag: "b", Options: fromServer}, other}
-
-	got := withEvalCountry(services, "ru")
-
-	for _, tag := range []string{"a", "b"} {
-		assert.Equal(t, "ru", evalOptions(t, got, tag).CountryCode, tag)
-	}
-	assert.Equal(t, other, got[2])
-	assert.Empty(t, evalOptions(t, services, "a").CountryCode, "the config's own options are left alone")
-	assert.Equal(t, "IR", fromServer.CountryCode)
-}
-
-func TestWithEvalCountryDropsEvalWithoutACountryCode(t *testing.T) {
-	other := O.Service{Type: C.TypeResolved, Tag: "resolved", Options: &O.ResolvedServiceOptions{}}
-	services := []O.Service{evalService("a", "token-a"), other}
-
-	for _, country := range []string{"", "R", "RUS", "--", "R1", "GB-ENG"} {
-		assert.Equal(t, []O.Service{other}, withEvalCountry(services, country), "%q", country)
-	}
-	assert.Len(t, services, 2, "the config's own services are left alone")
-}
-
-func TestBuildOptions_SetsEvalCountry(t *testing.T) {
+func TestBuildOptionsExcludesEval(t *testing.T) {
+	dir := t.TempDir()
 	options, _ := testBoxOptions(t)
-	options.Services = append(options.Services, evalService("eval", "token-a"))
-
-	opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: options, CountryCode: "RU"})
+	options.Services = append(options.Services, evalService("overlay-eval", "canary-credential"))
+	opts, _, err := buildOptions(BoxOptions{BasePath: dir, Options: options})
 	require.NoError(t, err)
-
-	assert.Equal(t, "RU", evalOptions(t, opts.Services, "eval").CountryCode)
+	require.Empty(t, opts.Services)
+	data, err := os.ReadFile(filepath.Join(dir, internal.DebugBoxOptionsFileName))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "canary-credential")
+	require.NotEmpty(t, options.Services)
 }
 
-func initEvalTunnel(t *testing.T, dataPath string) {
+func initEvalTunnel(t *testing.T, dataPath string) *tunnel {
 	t.Helper()
 	options := O.Options{
 		Log: &O.LogOptions{Disabled: true},
@@ -92,35 +69,114 @@ func initEvalTunnel(t *testing.T, dataPath string) {
 				},
 			},
 		}}},
-		Services: []O.Service{{Type: lbC.TypeOutboundEval, Tag: "eval", Options: &lbO.OutboundEvalServiceOptions{
-			AcquireURL:   "https://127.0.0.1/acquire",
-			AttestURL:    "https://127.0.0.1/attest",
-			SubmitURL:    "https://127.0.0.1/submit",
-			Token:        "token",
-			CountryCode:  "RU",
-			PollInterval: badoption.Duration(time.Hour),
-			NTPServer:    "127.0.0.1:1",
-		}}},
 		Experimental: &O.ExperimentalOptions{
 			CacheFile: &O.CacheFileOptions{Enabled: true, Path: filepath.Join(t.TempDir(), "cache.db")},
 		},
 	}
 	tun := &tunnel{dataPath: dataPath, initialMode: ManualSelectTag}
-	t.Cleanup(func() { assert.NoError(t, tun.close()) })
+	t.Cleanup(func() {
+		if tun.boxInstance != nil {
+			assert.NoError(t, tun.close())
+		}
+	})
 	require.NoError(t, tun.init(t.Context(), options, nil))
 	require.NoError(t, tun.boxInstance.Start())
+	tun.startEvaluation()
+	return tun
 }
 
-func TestTunnelKeepsEvalStateInTheDataDirectory(t *testing.T) {
+func evalGrant(t *testing.T, expires time.Time) *lbO.OutboundEvalServiceOptions {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	const origin = "https://api.iantem.io"
+	const base = origin + "/v1/overlays/runner/"
+	token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{"sub": "overlay-client:" + strings.Repeat("a", 64), "jti": uuid.NewString(), "aud": []string{"overlay-runner"}, "iss": origin, "iat": expires.Add(-time.Hour).Unix(), "exp": expires.Unix(), "country": "NL", "runner_type": "client"}).SignedString(key)
+	require.NoError(t, err)
+	return &lbO.OutboundEvalServiceOptions{AcquireURL: base + "assignments:request", AttestURL: base + "exit-attestations", SubmitURL: base + "reports:submit", Token: token, ControlOutboundTag: "direct", MaxResponseBytes: 1 << 20, MaxAssignmentBytes: 32 << 20}
+}
+
+func TestTunnelEvalLifecycle(t *testing.T) {
 	dir := t.TempDir()
-	initEvalTunnel(t, dir)
-
-	assert.Eventually(t, func() bool {
-		_, err := os.Stat(filepath.Join(dir, evalStateFileName))
-		return err == nil
-	}, 5*time.Second, 10*time.Millisecond)
-}
-
-func TestTunnelWithoutADataPathStillRunsEval(t *testing.T) {
-	initEvalTunnel(t, "")
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.InitSettings(dir))
+	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 123, settings.DeviceIDKey: "phone", settings.TokenKey: "secret", settings.CountryCodeKey: "nl"}))
+	tun := initEvalTunnel(t, dir)
+	manager := service.FromContext[adapter.ServiceManager](tun.ctx)
+	get := func() adapter.Service { s, _ := manager.Get(evalconfig.Tag); return s }
+	wait := func(check func() bool) { require.Eventually(t, check, 4*time.Second, 10*time.Millisecond) }
+	save := func(o *lbO.OutboundEvalServiceOptions) { evalconfig.Save(t.Context(), dir, evalconfig.Session(), o) }
+	require.Nil(t, get())
+	o := evalGrant(t, time.Now().Add(time.Hour))
+	save(o)
+	wait(func() bool { return get() != nil })
+	first := get()
+	local, _, state := evalconfig.Load(dir)
+	require.Equal(t, int64(256<<10), local.MaxResponseBytes)
+	require.Equal(t, int64(8<<20), local.MaxAssignmentBytes)
+	wait(func() bool { data, _ := os.ReadFile(state); return strings.Contains(string(data), "request_key") })
+	data, err := os.ReadFile(state)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), o.Token)
+	saved, err := os.ReadFile(filepath.Join(filepath.Dir(state), evalconfig.GrantFile))
+	require.NoError(t, err)
+	require.NotContains(t, string(saved), o.Token)
+	save(o)
+	require.Never(t, func() bool { return get() != first }, 100*time.Millisecond, time.Millisecond)
+	other := evalGrant(t, time.Now().Add(time.Hour))
+	save(other)
+	wait(func() bool { s := get(); return s != nil && s != first })
+	require.Len(t, manager.Services(), 1)
+	refresh := make(chan struct{}, 1)
+	sub := events.Subscribe(func(evalconfig.Refresh) {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
+	})
+	defer sub.Unsubscribe()
+	for _, cc := range []string{"", "RU", "NL"} {
+		require.NoError(t, settings.Set(settings.CountryCodeKey, cc))
+		events.Emit(evalconfig.Changed{})
+		wait(func() bool { return (get() != nil) == (cc == "NL") })
+		if cc == "RU" {
+			wait(func() bool { return len(refresh) > 0 })
+		}
+	}
+	save(nil)
+	wait(func() bool { return get() == nil })
+	save(other)
+	wait(func() bool { return get() != nil })
+	require.NoError(t, tun.close())
+	tun = initEvalTunnel(t, dir)
+	manager = service.FromContext[adapter.ServiceManager](tun.ctx)
+	wait(func() bool { return get() != nil })
+	bad := *other
+	bad.AcquireURL = "https://other.invalid/"
+	save(&bad)
+	wait(func() bool { return get() == nil })
+	save(evalGrant(t, time.Now().Add(2*time.Second)))
+	wait(func() bool { return get() != nil })
+	wait(func() bool { return get() == nil })
+	save(other)
+	wait(func() bool { return get() != nil })
+	require.NoError(t, tun.close())
+	snapshot, err := os.ReadFile(state)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(state, []byte("{"), 0600))
+	_, _, path := evalconfig.Load(dir)
+	require.Empty(t, path)
+	require.NoError(t, os.Remove(state))
+	save(other)
+	_, _, path = evalconfig.Load(dir)
+	require.Empty(t, path)
+	require.NoError(t, os.WriteFile(state, snapshot, 0600))
+	tun = initEvalTunnel(t, dir)
+	manager = service.FromContext[adapter.ServiceManager](tun.ctx)
+	wait(func() bool { return get() != nil })
+	require.NoError(t, settings.Set(settings.TokenKey, ""))
+	events.Emit(evalconfig.Changed{})
+	wait(func() bool { return get() == nil })
+	require.FileExists(t, state)
+	require.NotNil(t, tun.boxInstance)
 }

@@ -1,52 +1,130 @@
 package vpn
 
 import (
+	"context"
+	"io"
 	"log/slog"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
 
-	O "github.com/sagernet/sing-box/option"
+	"github.com/fsnotify/fsnotify"
+	LC "github.com/getlantern/lantern-box/constant"
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/service"
 
-	lbC "github.com/getlantern/lantern-box/constant"
-	lbO "github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/events"
+	"github.com/getlantern/radiance/internal/evalconfig"
+	"github.com/getlantern/radiance/internal/hostaccess"
 )
 
-// evalStateFileName names the outbound-eval service's state file in the data
-// directory. Renaming it orphans the recorded tokens, so a finished token is
-// handed new work and an unfinished assignment is measured again.
-const evalStateFileName = "outbound-eval-state"
-
-// withEvalCountry returns services with each outbound evaluation service's
-// country set to countryCode, replacing any the config named. Unless
-// countryCode is two ASCII letters the services are dropped instead, as
-// lantern-box fails to build one and the tunnel would not start. The config's
-// own options are left unmodified.
-func withEvalCountry(services []O.Service, countryCode string) []O.Service {
-	valid := isCountryCode(countryCode)
-	kept := make([]O.Service, 0, len(services))
-	for _, s := range services {
-		if s.Type == lbC.TypeOutboundEval {
-			if !valid {
-				slog.Warn("Dropping outbound evaluation service: the device's country is not a country code", "tag", s.Tag, "country", countryCode)
-				continue
+// Only the connected user tunnel calls this, after the box has started. Its
+// manager starts replacements before closing the old service, so explicitly
+// remove first. The owner exits before the manager and its outbounds close.
+func (t *tunnel) startEvaluation() {
+	if t.dataPath == "" {
+		return
+	}
+	manager := service.FromContext[adapter.ServiceManager](t.ctx)
+	outbounds := service.FromContext[adapter.OutboundManager](t.ctx)
+	if manager == nil || outbounds == nil {
+		return
+	}
+	direct, ok := outbounds.Outbound("direct")
+	if !ok || direct.Type() != C.TypeDirect {
+		return
+	}
+	if _, exists := manager.Get(evalconfig.Tag); exists {
+		return
+	}
+	logger := t.logFactory.NewLogger("outbound-eval")
+	owner := runUntilClosed(t.ctx, func(ctx context.Context) {
+		changed := make(chan struct{}, 1)
+		sub := events.Subscribe(func(evalconfig.Changed) {
+			select {
+			case changed <- struct{}{}:
+			default:
 			}
-			if options, ok := s.Options.(*lbO.OutboundEvalServiceOptions); ok {
-				device := *options
-				device.CountryCode = countryCode
-				s.Options = &device
+		})
+		defer sub.Unsubscribe()
+		var files <-chan fsnotify.Event
+		var failures <-chan error
+		if runtime.GOOS == "android" {
+			if w, err := evalconfig.Watch(t.dataPath); err == nil {
+				defer w.Close()
+				files, failures = w.Events, w.Errors
+			} else {
+				slog.Warn("Cannot watch private evaluation config")
+				return
 			}
 		}
-		kept = append(kept, s)
-	}
-	return kept
-}
-
-func isCountryCode(code string) bool {
-	if len(code) != 2 {
-		return false
-	}
-	for _, c := range []byte(code) {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z') {
-			return false
+		var active, requestedCountry string
+		stop := func() {
+			if active != "" {
+				if err := manager.Remove(evalconfig.Tag); err != nil {
+					slog.Warn("Failed to stop outbound evaluation")
+				}
+				active = ""
+			}
 		}
-	}
-	return true
+		defer stop()
+		for ctx.Err() == nil {
+			o, expires, state := evalconfig.Load(t.dataPath)
+			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))
+			if o.CountryCode != "" && o.CountryCode != country && country != "" {
+				if requestedCountry != country {
+					requestedCountry = country
+					events.Emit(evalconfig.Refresh{})
+				}
+			} else {
+				requestedCountry = ""
+			}
+			if o.CountryCode != country || state == "" || !expires.After(time.Now()) {
+				o.Token = ""
+			}
+			if active != o.Token {
+				stop()
+				if o.Token != "" && ctx.Err() == nil {
+					o.CountryCode = country
+					if err := manager.Create(hostaccess.WithEvalStatePath(ctx, state), logger, evalconfig.Tag, LC.TypeOutboundEval, &o); err != nil {
+						slog.Warn("Unable to start optional outbound evaluation")
+					} else {
+						active = o.Token
+					}
+				}
+			}
+			var expiry <-chan time.Time
+			if !expires.IsZero() {
+				expiry = time.After(max(time.Until(expires), 0))
+			}
+		wait:
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-changed:
+					break wait
+				case <-expiry:
+					break wait
+				case e, ok := <-files:
+					if !ok {
+						return
+					}
+					if filepath.Base(e.Name) == evalconfig.GrantFile {
+						break wait
+					}
+				case _, ok := <-failures:
+					if !ok {
+						return
+					}
+					// Queue overflow can hide a removal. Reload the current snapshot.
+					break wait
+				}
+			}
+		}
+	})
+	t.closers = append([]io.Closer{owner}, t.closers...)
 }

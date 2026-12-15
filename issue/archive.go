@@ -16,6 +16,7 @@ import (
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 
+	"github.com/getlantern/radiance/internal/evalconfig"
 	"github.com/getlantern/radiance/internal/redact"
 )
 
@@ -109,6 +110,9 @@ func sanitizeJSONAttachment(name string, data []byte) ([]byte, error) {
 func stubHelpers(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
+		if t["type"] == "outbound-eval" {
+			return nil
+		}
 		if tag, ok := t["tag"].(string); ok && isHelperTag(tag) {
 			return helperStub(t)
 		}
@@ -333,6 +337,10 @@ type extraFile struct {
 func readExtraFiles(logger *slog.Logger, paths []string) []extraFile {
 	var files []extraFile
 	for _, p := range paths {
+		name := filepath.Base(p)
+		if strings.HasPrefix(name, evalconfig.StateFile) || strings.HasPrefix(name, evalconfig.GrantFile) {
+			continue
+		}
 		data, err := os.ReadFile(p)
 		if err != nil {
 			logger.Warn("unable to read additional file", "path", p, "error", err)

@@ -75,7 +75,7 @@ func TestLoad_DropsClientIP(t *testing.T) {
 	assert.Empty(t, reloaded.IP)
 }
 
-func TestLoadQuarantinesUnparseableConfig(t *testing.T) {
+func TestLoadDiscardsUnparseableConfig(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, internal.ConfigFileName)
 	// An outbound type this build's sing-box can't decode — the shape a
@@ -89,7 +89,7 @@ func TestLoadQuarantinesUnparseableConfig(t *testing.T) {
 
 	assert.NoFileExists(t, configPath, "unparseable config.json should be moved aside")
 	invalidPath := filepath.Join(tempDir, internal.ConfigInvalidFileName)
-	assert.FileExists(t, invalidPath, "unparseable config should be quarantined for diagnostics")
+	assert.NoFileExists(t, invalidPath, "unparsed config may contain credentials")
 }
 
 func TestGetConfig(t *testing.T) {
@@ -208,7 +208,7 @@ func TestHandlerFetchConfig(t *testing.T) {
 
 		err := ch.fetchConfig()
 		require.Error(t, err, "Should return an error when config parsing fails")
-		assert.Contains(t, err.Error(), "parsing config", "Error message should indicate parsing error")
+		assert.NotContains(t, err.Error(), string(mockFetcher.response))
 	})
 }
 
