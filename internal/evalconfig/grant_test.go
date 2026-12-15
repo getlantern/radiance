@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -33,37 +34,46 @@ func TestSharedWithdrawal(t *testing.T) {
 	path := filepath.Join(base, "settings.json")
 	require.NoError(t, os.Remove(path))
 	require.False(t, save(t.Context(), base, old, nil, true))
-	require.NoError(t, atomicfile.WriteFile(path, []byte(`{"user_id":456,"device_id":"device","token":"new"}`), 0600))
+	require.NoError(t, atomicfile.WriteFile(path, []byte(`{"user_id":456,"device_id":9007199254740993,"token":"new"}`), 0600))
 	require.False(t, save(t.Context(), base, old, nil, true))
 	require.FileExists(t, grant)
 
 	lock := flock.New(filepath.Join(base, GrantFile+".lock"))
 	require.NoError(t, lock.Lock())
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	done := make(chan bool, 1)
-	go func() { done <- save(ctx, base, RequestSession("456", "device", "new"), nil, true) }()
-	select {
-	case saved := <-done:
-		require.False(t, saved)
-		require.FileExists(t, grant)
-	case <-time.After(time.Second):
-		_ = lock.Unlock()
-		t.Fatal("cancellation did not interrupt the contended lock")
-	}
-
-	released := make(chan error, 1)
-	time.AfterFunc(100*time.Millisecond, func() { released <- lock.Unlock() })
-	require.True(t, save(t.Context(), base, RequestSession("456", "device", "new"), nil, true))
-	require.NoError(t, <-released)
+	current := RequestSession("456", "9007199254740993", "new")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan bool, 1)
+		go func() { done <- save(ctx, base, current, nil, true) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case saved := <-done:
+			require.False(t, saved)
+			require.FileExists(t, grant)
+		default:
+			t.Fatal("cancellation did not interrupt the contended lock")
+		}
+	})
+	require.NoError(t, lock.Unlock())
+	require.True(t, save(t.Context(), base, current, nil, true))
 	require.NoFileExists(t, grant)
 
 	require.NoError(t, os.WriteFile(grant, []byte("current"), 0600))
 	require.NoError(t, settings.Clear(settings.UserIDKey, settings.TokenKey))
 	require.False(t, save(t.Context(), base, old, nil, true))
 	require.FileExists(t, grant)
-	require.True(t, save(t.Context(), base, [32]byte{}, nil, true))
-	require.NoFileExists(t, grant)
+	synctest.Test(t, func(t *testing.T) {
+		blocker := flock.New(filepath.Join(base, GrantFile+".lock"))
+		require.NoError(t, blocker.Lock())
+		go withdraw(t.Context(), base, true)
+		time.Sleep(2500 * time.Millisecond)
+		require.FileExists(t, grant)
+		require.NoError(t, blocker.Unlock())
+		time.Sleep(time.Second)
+		require.NoFileExists(t, grant)
+	})
 }
 
 func TestEvalHandoffSurvivesAtomicReplacement(t *testing.T) {

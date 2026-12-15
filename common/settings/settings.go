@@ -737,14 +737,41 @@ func Reset() {
 func Reload() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	err := reloadLocked()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// ReloadSharedIdentity reports whether the reloaded identity can be used for
+// cross-process handoff. Pending local edits must not override another login.
+func ReloadSharedIdentity(dir string) (bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.initialized && k.filePath != filepath.Join(dir, settingsFileName) {
+		return false, nil
+	}
+	if err := reloadLocked(); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, key := range []_key{UserIDKey, TokenKey, DeviceIDKey} {
+		if _, pending := k.pending[key.String()]; pending {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func reloadLocked() error {
 	if !k.initialized {
 		return errors.New("settings not initialized")
 	}
 	next := defaultSnapshot()
-	switch err := loadInto(next, k.filePath); {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case err != nil:
+	if err := loadInto(next, k.filePath); err != nil {
 		return fmt.Errorf("reloading settings: %w", err)
 	}
 	if err := applyWrites(next, k.pending); err != nil {

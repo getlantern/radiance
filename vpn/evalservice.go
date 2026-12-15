@@ -75,19 +75,29 @@ func (t *tunnel) startEvaluation(shared bool) {
 			}
 		}
 		defer stop()
+		retry := time.Second
 		for ctx.Err() == nil {
 			var o LO.OutboundEvalServiceOptions
 			var expires time.Time
 			var state string
 			var wake <-chan time.Time
-			if !shared || evalconfig.ReloadSession(t.dataPath) {
+			ready := true
+			if shared {
+				var err error
+				ready, err = settings.ReloadSharedIdentity(t.dataPath)
+				if err != nil {
+					// Transient read failures need not produce another file event.
+					wake = time.After(retry)
+					retry = min(2*retry, time.Minute)
+				} else {
+					retry = time.Second
+				}
+			}
+			if ready && evalconfig.Session() != [32]byte{} {
 				o, expires, state = evalconfig.Load(t.dataPath)
 				if !expires.IsZero() {
 					wake = time.After(max(time.Until(expires), 0))
 				}
-			} else {
-				// A transient read failure need not be followed by a file event.
-				wake = time.After(time.Second)
 			}
 			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))
 			if o.CountryCode != "" && o.CountryCode != country && country != "" {

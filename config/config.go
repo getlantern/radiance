@@ -148,7 +148,7 @@ func (ch *ConfigHandler) onUserChange(account.UserChangeEvent) {
 	events.Emit(evalconfig.Changed{})
 	// Clearing an account must not trigger ensureUser during logout.
 	if settings.GetInt64(settings.UserIDKey) == 0 || settings.GetString(settings.TokenKey) == "" {
-		evalconfig.Save(ch.ctx, ch.options.DataPath, [32]byte{}, nil)
+		evalconfig.Withdraw(ch.ctx, ch.options.DataPath)
 		return
 	}
 	if err := ch.fetchConfig(); err != nil {

@@ -173,37 +173,33 @@ func seal(key [32]byte) (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
-// ReloadSession checks the persisted identity too: Reload preserves pending
-// writes and treats a missing file as an unchanged in-memory snapshot.
-func ReloadSession(base string) bool {
-	if settings.Reload() != nil {
-		return false
-	}
-	data, err := atomicfile.ReadFile(filepath.Join(base, "settings.json"))
-	if err != nil {
-		return false
-	}
-	var saved struct {
-		ID     json.Number `json:"user_id"`
-		Device string      `json:"device_id"`
-		Token  string      `json:"token"`
-	}
-	if json.Unmarshal(data, &saved) != nil {
-		return false
-	}
-	// ClearUser deletes both fields. Only a matching logged-out writer
-	// can withdraw the previous grant; a stale authenticated response cannot.
-	if saved.ID == "" && saved.Token == "" {
-		return settings.GetInt64(settings.UserIDKey) == 0 && settings.GetString(settings.TokenKey) == ""
-	}
-	id, err := saved.ID.Int64()
-	if err != nil || id <= 0 || saved.Device == "" || saved.Token == "" {
-		return false
-	}
-	return RequestSession(saved.ID.String(), saved.Device, saved.Token) == Session()
+var storage sync.Mutex
+
+// Withdraw retries logout while the private grant is still present. A later
+// login invalidates the zero session key under the same lock as publication.
+func Withdraw(ctx context.Context, base string) {
+	withdraw(ctx, base, runtime.GOOS == "android")
 }
 
-var storage sync.Mutex
+func withdraw(ctx context.Context, base string, shared bool) {
+	dir := directory(base)
+	if dir == "" {
+		return
+	}
+	for delay := time.Second; ctx.Err() == nil && Session() == [32]byte{}; delay = min(2*delay, time.Minute) {
+		if save(ctx, base, [32]byte{}, nil, shared) {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(dir, GrantFile)); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
 
 // Save replaces the private handoff only after a successful config response.
 // A nil service is an explicit removal, not a failed fetch or a 304.
@@ -217,8 +213,6 @@ func save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServ
 	if dir == "" {
 		return false
 	}
-	storage.Lock()
-	defer storage.Unlock()
 	// Serialize handoffs across Android processes. Reload inside the lock:
 	// a late response from the old account must not replace a newer grant.
 	if shared {
@@ -230,10 +224,12 @@ func save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServ
 			return false
 		}
 		defer lock.Unlock()
-		if !ReloadSession(base) {
+		if ok, err := settings.ReloadSharedIdentity(base); err != nil || !ok {
 			return false
 		}
 	}
+	storage.Lock()
+	defer storage.Unlock()
 	if ctx.Err() != nil || Session() != key {
 		return false
 	}
