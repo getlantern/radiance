@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -24,7 +23,7 @@ import (
 // Only the connected user tunnel calls this, after the box has started. Its
 // manager starts replacements before closing the old service, so explicitly
 // remove first. The owner exits before the manager and its outbounds close.
-func (t *tunnel) startEvaluation() {
+func (t *tunnel) startEvaluation(shared bool) {
 	if t.dataPath == "" {
 		return
 	}
@@ -52,7 +51,7 @@ func (t *tunnel) startEvaluation() {
 		defer sub.Unsubscribe()
 		var files <-chan fsnotify.Event
 		var failures <-chan error
-		if runtime.GOOS == "android" {
+		if shared {
 			if w, err := evalconfig.Watch(t.dataPath); err == nil {
 				defer w.Close()
 				files, failures = w.Events, w.Errors
@@ -76,10 +75,16 @@ func (t *tunnel) startEvaluation() {
 		}
 		defer stop()
 		for ctx.Err() == nil {
-			if files != nil && settings.Reload() != nil {
+			if shared && settings.Reload() != nil {
 				stop()
 				slog.Warn("Cannot reload evaluation session")
-				return
+				select {
+				case <-ctx.Done():
+					return
+				case <-changed:
+				case <-time.After(time.Second):
+				}
+				continue
 			}
 			o, expires, state := evalconfig.Load(t.dataPath)
 			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))

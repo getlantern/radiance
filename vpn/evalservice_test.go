@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getlantern/radiance/common/atomicfile"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal"
@@ -48,6 +49,13 @@ func TestBuildOptionsExcludesEval(t *testing.T) {
 
 func initEvalTunnel(t *testing.T, dataPath string) *tunnel {
 	t.Helper()
+	tun := newEvalTunnel(t, dataPath)
+	require.NoError(t, tun.connect(t.Context()))
+	return tun
+}
+
+func newEvalTunnel(t *testing.T, dataPath string) *tunnel {
+	t.Helper()
 	options := O.Options{
 		Log: &O.LogOptions{Disabled: true},
 		Outbounds: []O.Outbound{
@@ -81,7 +89,6 @@ func initEvalTunnel(t *testing.T, dataPath string) *tunnel {
 		}
 	})
 	require.NoError(t, tun.init(t.Context(), options, nil))
-	require.NoError(t, tun.connect(t.Context()))
 	return tun
 }
 
@@ -93,6 +100,56 @@ func evalGrant(t *testing.T, expires time.Time) *lbO.OutboundEvalServiceOptions 
 	token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{"sub": "overlay-client:" + strings.Repeat("a", 64), "jti": uuid.NewString(), "aud": []string{"overlay-runner"}, "iss": origin, "iat": expires.Add(-time.Hour).Unix(), "exp": expires.Unix(), "country": "NL", "runner_type": "client"}).SignedString(key)
 	require.NoError(t, err)
 	return &lbO.OutboundEvalServiceOptions{AcquireURL: base + "assignments:request", AttestURL: base + "exit-attestations", SubmitURL: base + "reports:submit", Token: token, ControlOutboundTag: "direct", MaxResponseBytes: 1 << 20, MaxAssignmentBytes: 32 << 20}
+}
+
+func TestEvaluationSharedHandoff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("private evaluation state requires Unix file modes")
+	}
+	dir := filepath.Join(t.TempDir(), ".lantern")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.InitSettings(dir))
+	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 123, settings.DeviceIDKey: "phone", settings.TokenKey: "secret", settings.CountryCodeKey: "NL"}))
+	legacy := filepath.Join(dir, evalconfig.StateFile)
+	const history = `{"request_key":"unfinished"}`
+	require.NoError(t, os.WriteFile(legacy, []byte(history), 0600))
+	grant := evalGrant(t, time.Now().Add(time.Hour))
+	require.True(t, evalconfig.Save(t.Context(), dir, evalconfig.Session(), grant))
+	_, _, state := evalconfig.Load(dir)
+	require.NoFileExists(t, legacy)
+	data, err := os.ReadFile(state)
+	require.NoError(t, err)
+	require.JSONEq(t, history, string(data))
+	require.NoError(t, os.WriteFile(state, []byte("{}"), 0600))
+
+	tun := newEvalTunnel(t, dir)
+	require.NoError(t, tun.boxInstance.Start())
+	tun.startEvaluation(true)
+	manager := service.FromContext[adapter.ServiceManager](tun.ctx)
+	wait := func(active bool) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			_, ok := manager.Get(evalconfig.Tag)
+			return ok == active
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	wait(true)
+	path := filepath.Join(dir, "settings.json")
+	snapshot, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, atomicfile.WriteFile(path, []byte("{"), 0600))
+	wait(false)
+	require.NoError(t, atomicfile.WriteFile(path, snapshot, 0600))
+	wait(true)
+	path = filepath.Join(filepath.Dir(state), evalconfig.GrantFile)
+	snapshot, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+	wait(false)
+	require.NoError(t, atomicfile.WriteFile(path, snapshot, 0600))
+	wait(true)
 }
 
 func TestTunnelEvalLifecycle(t *testing.T) {

@@ -24,6 +24,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	LC "github.com/getlantern/lantern-box/constant"
 	LO "github.com/getlantern/lantern-box/option"
+	"github.com/gofrs/flock"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/sagernet/sing-box/option"
@@ -66,11 +67,9 @@ func Watch(base string) (*fsnotify.Watcher, error) {
 		_ = w.Close()
 		return nil, err
 	}
-	if runtime.GOOS == "android" {
-		if err := w.Add(base); err != nil {
-			_ = w.Close()
-			return nil, err
-		}
+	if err := w.Add(base); err != nil {
+		_ = w.Close()
+		return nil, err
 	}
 	return w, nil
 }
@@ -186,6 +185,19 @@ func Save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServ
 	}
 	storage.Lock()
 	defer storage.Unlock()
+	// Serialize handoffs across Android processes. Reload inside the lock:
+	// a late response from the old account must not replace a newer grant.
+	if runtime.GOOS == "android" {
+		lock := flock.New(filepath.Join(base, GrantFile+".lock"))
+		locked, err := lock.TryLock()
+		if err != nil || !locked {
+			return false
+		}
+		defer lock.Unlock()
+		if settings.Reload() != nil {
+			return false
+		}
+	}
 	if ctx.Err() != nil || Session() != key {
 		return false
 	}

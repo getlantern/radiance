@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime"
 	runtimeDebug "runtime/debug"
 	"slices"
 	"strings"
@@ -501,7 +502,7 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 	}, t.closers...)
 
 	t.subscribeExhaustionSignal()
-	t.startEvaluation()
+	t.startEvaluation(runtime.GOOS == "android")
 
 	slog.Info("Tunnel connection established")
 	return nil

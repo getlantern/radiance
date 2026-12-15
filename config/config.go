@@ -54,7 +54,7 @@ var (
 	ErrConfigFetchDisabled = errors.New("config fetching is disabled")
 )
 
-// Config includes all configuration data from the Lantern API
+// Config is the public VPN snapshot. It excludes private evaluation grants.
 type Config = C.ConfigResponse
 
 type Options struct {
@@ -120,8 +120,12 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 	}
 	// Older builds wrote unfiltered responses and box options.
 	if dir != "" {
-		for _, name := range []string{"config_raw.json", internal.ConfigInvalidFileName, internal.DebugBoxOptionsFileName} {
+		for _, name := range []string{"config_raw.json", internal.ConfigInvalidFileName} {
 			_ = os.Remove(filepath.Join(dir, name))
+		}
+		debug := filepath.Join(dir, internal.DebugBoxOptionsFileName)
+		if data, err := os.ReadFile(debug); err == nil && bytes.Contains(data, []byte("outbound-eval")) {
+			_ = os.Remove(debug)
 		}
 	}
 	if err := ch.loadConfig(); err != nil {
@@ -396,7 +400,7 @@ func load(path string) (*Config, error) {
 	if bytes.Contains(rawConfig, []byte(`"ConfigResponse"`)) {
 		if migrated, err := migrateToNewFmt(rawConfig); err == nil {
 			if err := saveConfig(migrated, path); err != nil {
-				_ = os.Remove(path)
+				slog.Warn("Cannot replace legacy VPN cache")
 			}
 			return migrated, nil
 		}
@@ -417,7 +421,7 @@ func load(path string) (*Config, error) {
 			cfg.Options.RawMessage = nil
 			if recovered || cfg.IP != "" || count != len(cfg.Options.Services) {
 				if err := saveConfig(cfg, path); err != nil {
-					_ = os.Remove(path)
+					slog.Warn("Cannot replace sanitized VPN cache")
 				}
 			}
 		}
