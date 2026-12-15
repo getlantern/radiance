@@ -19,6 +19,12 @@ const (
 	MemoryDumpFileName         = "lantern-memdump.txt"
 )
 
+// DetourServersFileName holds the servers that dial through detours
+// (servers.Server.Detours), apart from ServersFileName so a build from before
+// them, which would build one without its detours and fail the whole box,
+// never reads one.
+const DetourServersFileName = "servers-detours.json"
+
 func DefaultDataPath() string {
 	switch runtime.GOOS {
 	case "windows":

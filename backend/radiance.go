@@ -734,8 +734,36 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		}
 		srvs = append(srvs, s)
 	}
+	detourPool := make(map[string]option.Outbound, len(nonSelectable))
 	for _, out := range cfg.Options.Outbounds {
+		if _, ok := nonSelectable[out.Tag]; ok {
+			detourPool[out.Tag] = out
+		}
+	}
+	for _, out := range cfg.Options.Outbounds {
+		if _, ok := nonSelectable[out.Tag]; ok {
+			continue
+		}
+		// A server that dials through non-selectable outbounds carries copies
+		// of them, so they are built, kept and removed together. One whose
+		// chain reaches another server is left as the config has it: the copy
+		// would depend on a server retention can drop on its own.
+		var detours []option.Outbound
+		if _, viaNonSelectable := nonSelectable[servers.DetourOf(out)]; viaNonSelectable {
+			if ends := chainReachesServer(out, detourPool, nonSelectable); ends {
+				slog.Debug("Leaving server whose detour chain reaches another server as the config has it", "tag", out.Tag)
+			} else {
+				var err error
+				if out, detours, err = servers.WithDetours(out, detourPool); err != nil {
+					slog.Warn("Dropping server whose detour can't be resolved", "tag", out.Tag, "error", err)
+					continue
+				}
+			}
+		}
 		addSvr(out.Tag, out.Type, out, cfg.OutboundLocations[out.Tag])
+		if len(detours) > 0 {
+			srvs[len(srvs)-1].Detours = detours
+		}
 	}
 	for _, ep := range cfg.Options.Endpoints {
 		addSvr(ep.Tag, ep.Type, ep, cfg.OutboundLocations[ep.Tag])
@@ -1581,16 +1609,23 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 	}
 	// A helper's tag is stable per pairing and route while the credentials in
 	// its options rotate, so a known helper tag with new options replaces the
-	// stored server. Other known tags keep the server first offered.
+	// stored server. So does a server whose detours changed, as new options:
+	// its detour tag names the detour's content (servers.WithDetours), so a
+	// new shaping spec under the same tags is one, and so is dropping the
+	// detours, which ends the shaping. A server that moved to a detour this
+	// client leaves as the config has it keeps the copy it has, which still
+	// carries its own: the new hop comes with the non-selectable outbounds,
+	// after the servers. Other known tags keep the server first offered.
 	var refreshed []*servers.Server
 	offeredTags := make(map[string]struct{}, len(list.Servers))
 	list.Servers = slices.DeleteFunc(list.Servers, func(srv *servers.Server) bool {
 		if _, exists := existingTags[srv.Tag]; exists {
 			offeredTags[srv.Tag] = struct{}{}
 			if stored, found := r.srvManager.GetServerByTag(srv.Tag); found &&
-				stored.IsLantern && lbA.IsHelperTag(srv.Tag) && !r.srvManager.HasOptions(srv) {
+				stored.IsLantern && (lbA.IsHelperTag(srv.Tag) || detoursChanged(stored, srv)) &&
+				!r.srvManager.HasOptions(srv) {
 				if err := srv.CheckHostAccess(); err != nil {
-					slog.Warn("Not refreshing helper server whose options grant host access", "tag", srv.Tag, "error", err)
+					slog.Warn("Not refreshing server whose options grant host access", "tag", srv.Tag, "error", err)
 					return true
 				}
 				refresh := srv.Clone()
@@ -1633,6 +1668,8 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 		if _, err := r.srvManager.RemoveServers(toRemove); err != nil {
 			return fmt.Errorf("remove retained Lantern servers: %w", err)
 		}
+		// An evicted server stays evicted, whatever new options it came with.
+		refreshed = slices.DeleteFunc(refreshed, func(s *servers.Server) bool { return slices.Contains(toRemove, s.Tag) })
 	}
 
 	slog.Debug(
@@ -2229,7 +2266,7 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 		}
 	}
 	managedServers := r.srvManager.AllServers()
-	appendManagedServerOptions(&bOptions.Options, managedServers)
+	appendManagedServerOptions(&bOptions, managedServers)
 	bOptions.LanternServerTags = lanternServerTags(cfg, managedServers)
 
 	seed := make(map[string]lbA.TagHistory)
@@ -2281,9 +2318,35 @@ func lanternServerTags(cfg *config.Config, managed []*servers.Server) []string {
 // the current config options. Config options remain authoritative for duplicate
 // tags, but retained Lantern servers and user servers stay connectable on cold
 // tunnel start.
-func appendManagedServerOptions(options *option.Options, managed []*servers.Server) {
+func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Server) {
+	options := &bOptions.Options
+	// The config's slices: replacing an element in place would change it.
+	options.Outbounds = slices.Clone(options.Outbounds)
+	bOptions.NonSelectableOutbounds = slices.Clone(bOptions.NonSelectableOutbounds)
 	existingTags := optionTagSet(*options)
+	// Tags of the detours added here: a tag names a detour's content, so
+	// another server's detour under it is the same one.
+	detourTags := make(map[string]bool)
 	for _, srv := range managed {
+		// A server's detours go in with it, and stay out of the groups. One
+		// whose detour tag something else already holds is left out, rather
+		// than dial through that.
+		if slices.ContainsFunc(srv.Detours, func(d option.Outbound) bool {
+			_, exists := existingTags[d.Tag]
+			return exists && !detourTags[d.Tag]
+		}) {
+			slog.Warn("Leaving out server whose detour tag another outbound holds", "tag", srv.Tag)
+			continue
+		}
+		for _, d := range srv.Detours {
+			if detourTags[d.Tag] {
+				continue
+			}
+			options.Outbounds = append(options.Outbounds, d)
+			existingTags[d.Tag] = struct{}{}
+			detourTags[d.Tag] = true
+			bOptions.ServerDetours = append(bOptions.ServerDetours, d.Tag)
+		}
 		switch opts := srv.Options.(type) {
 		case option.Outbound:
 			tag := opts.Tag
@@ -2291,6 +2354,14 @@ func appendManagedServerOptions(options *option.Options, managed []*servers.Serv
 				continue
 			}
 			if _, exists := existingTags[tag]; exists {
+				// The config's copy of a server with detours dials through the
+				// config's own; the managed copy, through the ones it carries,
+				// which is what a refresh compares against, so it replaces it.
+				if len(srv.Detours) > 0 {
+					if i := slices.IndexFunc(options.Outbounds, func(o option.Outbound) bool { return o.Tag == tag }); i >= 0 {
+						options.Outbounds[i] = opts
+					}
+				}
 				continue
 			}
 			options.Outbounds = append(options.Outbounds, opts)
@@ -2307,6 +2378,49 @@ func appendManagedServerOptions(options *option.Options, managed []*servers.Serv
 			existingTags[tag] = struct{}{}
 		}
 	}
+}
+
+// detoursChanged reports whether offered should replace stored for its
+// detours: it carries detours, or stored did and offered dials direct.
+func detoursChanged(stored, offered *servers.Server) bool {
+	if len(offered.Detours) > 0 {
+		return true
+	}
+	out, ok := offered.Options.(option.Outbound)
+	return len(stored.Detours) > 0 && ok && servers.DetourOf(out) == ""
+}
+
+// chainReachesServer reports whether o's detour chain through pool, the
+// non-selectable outbounds, reaches an outbound that isn't one of them.
+func chainReachesServer(o option.Outbound, pool map[string]option.Outbound, nonSelectable map[string]struct{}) bool {
+	seen := map[string]bool{o.Tag: true}
+	for d := servers.DetourOf(o); d != "" && !seen[d]; {
+		seen[d] = true
+		if _, ok := nonSelectable[d]; !ok {
+			return true
+		}
+		next, ok := pool[d]
+		if !ok {
+			return false
+		}
+		d = servers.DetourOf(next)
+	}
+	return false
+}
+
+// serverDetours returns the detours the servers carry, each tag once.
+func serverDetours(svrs []*servers.Server) []option.Outbound {
+	var out []option.Outbound
+	seen := make(map[string]bool)
+	for _, srv := range svrs {
+		for _, d := range srv.Detours {
+			if !seen[d.Tag] {
+				seen[d.Tag] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out
 }
 
 // optionTagSet returns the outbound and endpoint tags already present in the
@@ -2612,6 +2726,7 @@ func (r *LocalBackend) RunOfflineURLTests() error {
 		r.ctx,
 		settings.GetString(settings.DataPathKey),
 		servers.ServerList{Servers: svrs}.Outbounds(),
+		serverDetours(svrs),
 		cfg.BanditURLOverrides,
 		vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions),
 	)

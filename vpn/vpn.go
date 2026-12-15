@@ -165,6 +165,7 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		selectionHistorySeed: boxOptions.SelectionHistorySeed,
 		initialLanternTags:   boxOptions.LanternServerTags,
 		initialNonSelectable: boxOptions.NonSelectableOutbounds,
+		initialServerDetours: boxOptions.ServerDetours,
 		initialMode:          initialMode,
 		portalMasquerade:     boxOptions.reverseMasquerade,
 		connObserver:         c.connObserver,
@@ -1075,11 +1076,14 @@ func (c *VPNClient) AutoSelectedChangeListener(ctx context.Context) <-chan struc
 }
 
 // RunOfflineURLTests probes outbounds that pass the host-access check while disconnected.
-// It returns [ErrTunnelAlreadyConnected] if the tunnel is connected.
+// It returns [ErrTunnelAlreadyConnected] if the tunnel is connected. detours are
+// outbounds the probed ones may dial through by detour: those they reach are
+// built but not probed, and an outbound whose detour is in neither list is
+// skipped.
 //
 // Tests are cancelled and results discarded if ctx is cancelled or
 // [VPNClient.Connect] is called while they are running.
-func (c *VPNClient) RunOfflineURLTests(ctx context.Context, basePath string, outbounds []option.Outbound, banditURLs map[string]string, autoSelect *lbO.MutableAutoSelectOutboundOptions) (results map[string]uint16, err error) {
+func (c *VPNClient) RunOfflineURLTests(ctx context.Context, basePath string, outbounds, detours []option.Outbound, banditURLs map[string]string, autoSelect *lbO.MutableAutoSelectOutboundOptions) (results map[string]uint16, err error) {
 	defer func() {
 		if err != nil {
 			results = nil
@@ -1110,12 +1114,13 @@ func (c *VPNClient) RunOfflineURLTests(ctx context.Context, basePath string, out
 	// Extract bandit trace context for distributed tracing
 	traceCtx, hasTrace := traces.ExtractBanditTraceContext(banditURLs)
 
-	outbounds = allowedOutbounds(outbounds)
+	outbounds, via := detoursFor(allowedOutbounds(outbounds), allowedOutbounds(detours))
 	c.logger.Info("Performing offline URL tests", "outbound_count", len(outbounds), "timeout", offlineURLTestTimeout)
 	tags := make([]string, 0, len(outbounds))
 	for _, ob := range outbounds {
 		tags = append(tags, ob.Tag)
 	}
+	outbounds = append(outbounds, via...)
 	outbounds = append(outbounds, urlTestOutbound("offline-test", tags, banditURLs, autoSelect))
 	// CacheFile must stay disabled: enabling it holds an exclusive flock on
 	// a file in the iOS App Group container, which the OS kills across
