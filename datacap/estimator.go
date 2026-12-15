@@ -381,6 +381,11 @@ func (e *Estimator) applyReading(rd *inflight, info *Info, err error) bool {
 		e.pending = 0
 	}
 	e.r = r
+	// evaluate runs only while connected; a reading taken while disconnected
+	// still raises the warnings it shows.
+	if r.capped() && !r.ended && !r.end.IsZero() {
+		e.raiseWarnings(r, e.meter.Total())
+	}
 	e.pushTotal, e.pushAt = total, time.Now()
 	e.pushedExhausted = r.exhausted(total)
 	e.mu.Unlock()

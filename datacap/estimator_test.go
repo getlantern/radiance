@@ -1150,3 +1150,16 @@ func TestAckPublishesClearedWarning(t *testing.T) {
 		assert.Equal(t, before+1, pushes.Load(), "an ack that changes nothing publishes nothing")
 	})
 }
+
+func TestReadingWhileDisconnectedRaisesWarnings(t *testing.T) {
+	initSettings(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &fakeServer{}
+		srv.setCapped(allotment*85/100, time.Now().Add(24*time.Hour))
+		e := newEstimator(t, NewMeter(), srv.read)
+
+		info, err := e.Read(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, LevelHigh, info.PendingWarning, "the reading alone crosses 80%")
+	})
+}
