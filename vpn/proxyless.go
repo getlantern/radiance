@@ -160,34 +160,33 @@ func (c *VPNClient) SetProxylessEnabled(enabled bool) error {
 	c.proxyless.Store(&enabled)
 	if !c.mu.TryRLock() {
 		go func() {
-			if err := c.applyLatestProxyless(c.acquireOutbounds()); err != nil && !errors.Is(err, ErrTunnelNotConnected) {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			if err := c.applyLatestProxylessRLocked(); err != nil && !errors.Is(err, ErrTunnelNotConnected) {
 				c.logger.Warn("Failed to apply the proxyless state", "error", err)
 			}
 		}()
 		return nil
 	}
-	t := c.acquireOutboundsLocked()
-	c.mu.RUnlock()
-	return c.applyLatestProxyless(t)
+	defer c.mu.RUnlock()
+	return c.applyLatestProxylessRLocked()
 }
 
-// applyLatestProxyless applies the latest requested proxyless state and
-// releases the caller's reference to the tunnel.
-func (c *VPNClient) applyLatestProxyless(t *tunnel) error {
-	if t == nil {
-		return ErrTunnelNotConnected
-	}
-	defer t.outboundOps.Done()
-	t.outboundMu.Lock()
-	defer t.outboundMu.Unlock()
-	if t.closing() {
+// applyLatestProxylessRLocked applies the latest requested proxyless state,
+// not the caller's, under proxylessApplyMu: applies run in some order, so
+// whichever runs last must apply the newest state. Caller holds mu for
+// reading.
+func (c *VPNClient) applyLatestProxylessRLocked() error {
+	c.proxylessApplyMu.Lock()
+	defer c.proxylessApplyMu.Unlock()
+	if c.tunnel == nil {
 		return ErrTunnelNotConnected
 	}
 	latest := c.proxyless.Load()
 	if latest == nil {
 		return nil
 	}
-	return t.setProxylessEnabled(*latest)
+	return c.tunnel.setProxylessEnabled(*latest)
 }
 
 // ProxylessEnabled reports the proxyless state last set with
