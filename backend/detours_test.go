@@ -163,3 +163,21 @@ func TestEvictionWinsOverADetourRefresh(t *testing.T) {
 	_, ok = r.srvManager.GetServerByTag("shaped")
 	assert.False(t, ok, "a hard-demoted server came back with its new detours")
 }
+
+// A server whose detours end is refreshed, so turning shaping off reaches the
+// client; one whose new detour this client leaves as the config has it keeps
+// its stored copy, which still carries its own.
+func TestDetourRefreshWhenShapingEnds(t *testing.T) {
+	shaped := serverListFromConfig(&config.Config{
+		Options: option.Options{Outbounds: []option.Outbound{
+			proxyVia("s", "glamour-1"), glamourDetour("glamour-1", `{}`),
+		}},
+		NonSelectableOutbounds: []string{"glamour-1"},
+	}).Servers[0]
+	direct := &servers.Server{Tag: "s", Type: sbC.TypeHTTP, IsLantern: true, Options: proxyVia("s", "")}
+	unmanaged := &servers.Server{Tag: "s", Type: sbC.TypeHTTP, IsLantern: true, Options: proxyVia("s", "glamour-2")}
+	assert.True(t, detoursChanged(shaped, direct), "turning shaping off must reach the client")
+	assert.False(t, detoursChanged(shaped, unmanaged))
+	assert.True(t, detoursChanged(direct, shaped))
+	assert.False(t, detoursChanged(direct, direct))
+}

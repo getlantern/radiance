@@ -628,9 +628,19 @@ const (
 // It returns a non-nil error enumerating any skipped entries (or a wholly
 // unparseable file); the in-memory state is still valid when it does.
 func (m *Manager) loadServers() error {
-	// After the main file, whatever became of it: its copy of a server gives
-	// way to this one's.
-	return errors.Join(m.loadMainServers(), m.loadDetourServers())
+	// The detour file first, so a legacy main file's migration, which saves,
+	// writes its servers back rather than an empty detour file; then its
+	// copies again over the main file's, as the newer.
+	detourErr := m.loadDetourServers()
+	detoured := make([]*Server, 0)
+	for _, srv := range m.servers {
+		detoured = append(detoured, srv)
+	}
+	mainErr := m.loadMainServers()
+	for _, srv := range detoured {
+		m.servers[srv.Tag] = srv
+	}
+	return errors.Join(mainErr, detourErr)
 }
 
 func (m *Manager) loadMainServers() error {

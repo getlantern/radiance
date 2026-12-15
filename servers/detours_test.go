@@ -181,3 +181,26 @@ func TestDetourServersLoadWithoutTheMainFile(t *testing.T) {
 	_, ok := again.GetServerByTag("shaped")
 	assert.True(t, ok)
 }
+
+// A legacy main file's migration saves before the detour file is read
+// otherwise; the detoured servers survive it.
+func TestDetourServersSurviveALegacyMainFile(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir, rlog.NoOpLogger())
+	require.NoError(t, err)
+	out, detours, err := WithDetours(httpOut("shaped", "g"), byTag(glamourOut("g", `{}`, "")))
+	require.NoError(t, err)
+	require.NoError(t, mgr.AddServers(ServerList{Servers: []*Server{
+		{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours},
+	}}, false))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, internal.ServersFileName), []byte(`{"lantern":{}}`), 0o600))
+
+	again, _ := NewManager(dir, rlog.NoOpLogger())
+	require.NotNil(t, again)
+	_, ok := again.GetServerByTag("shaped")
+	assert.True(t, ok, "the legacy migration's save lost the detoured servers")
+	third, _ := NewManager(dir, rlog.NoOpLogger())
+	require.NotNil(t, third)
+	_, ok = third.GetServerByTag("shaped")
+	assert.True(t, ok, "the detour file was overwritten")
+}

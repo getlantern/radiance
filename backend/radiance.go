@@ -1609,17 +1609,20 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 	}
 	// A helper's tag is stable per pairing and route while the credentials in
 	// its options rotate, so a known helper tag with new options replaces the
-	// stored server. So does a server with detours whose options changed: its
-	// detour tag names the detour's content (servers.WithDetours), so a new
-	// shaping spec under the same tags arrives as new options. Other known
-	// tags keep the server first offered.
+	// stored server. So does a server whose detours changed, as new options:
+	// its detour tag names the detour's content (servers.WithDetours), so a
+	// new shaping spec under the same tags is one, and so is dropping the
+	// detours, which ends the shaping. A server that moved to a detour this
+	// client leaves as the config has it keeps the copy it has, which still
+	// carries its own: the new hop comes with the non-selectable outbounds,
+	// after the servers. Other known tags keep the server first offered.
 	var refreshed []*servers.Server
 	offeredTags := make(map[string]struct{}, len(list.Servers))
 	list.Servers = slices.DeleteFunc(list.Servers, func(srv *servers.Server) bool {
 		if _, exists := existingTags[srv.Tag]; exists {
 			offeredTags[srv.Tag] = struct{}{}
 			if stored, found := r.srvManager.GetServerByTag(srv.Tag); found &&
-				stored.IsLantern && (lbA.IsHelperTag(srv.Tag) || len(srv.Detours) > 0 || len(stored.Detours) > 0) &&
+				stored.IsLantern && (lbA.IsHelperTag(srv.Tag) || detoursChanged(stored, srv)) &&
 				!r.srvManager.HasOptions(srv) {
 				if err := srv.CheckHostAccess(); err != nil {
 					slog.Warn("Not refreshing server whose options grant host access", "tag", srv.Tag, "error", err)
@@ -2362,6 +2365,16 @@ func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Ser
 			existingTags[tag] = struct{}{}
 		}
 	}
+}
+
+// detoursChanged reports whether offered should replace stored for its
+// detours: it carries detours, or stored did and offered dials direct.
+func detoursChanged(stored, offered *servers.Server) bool {
+	if len(offered.Detours) > 0 {
+		return true
+	}
+	out, ok := offered.Options.(option.Outbound)
+	return len(stored.Detours) > 0 && ok && servers.DetourOf(out) == ""
 }
 
 // chainReachesServer reports whether o's detour chain through pool, the

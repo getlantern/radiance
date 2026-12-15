@@ -178,13 +178,13 @@ func TestReplacedServerIsSwappedIntoSmartRoutingGroups(t *testing.T) {
 func assertDialsThrough(t *testing.T, group adapter.OutboundGroup, dials *atomic.Int32) {
 	t.Helper()
 	before := dials.Load()
-	for {
-		time.Sleep(300 * time.Millisecond)
-		now := dials.Load()
-		if now == before {
-			break
+	for quiet := 0; quiet < 4; {
+		time.Sleep(250 * time.Millisecond)
+		if now := dials.Load(); now == before {
+			quiet++
+		} else {
+			before, quiet = now, 0
 		}
-		before = now
 	}
 	conn, err := group.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddrHostPort("192.0.2.1", 443))
 	if err == nil {
