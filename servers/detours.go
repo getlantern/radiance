@@ -115,10 +115,12 @@ func (s *Server) CheckDetours() error {
 		if DetourOf(d) != next {
 			return fmt.Errorf("server %q: detour %q doesn't continue the chain", s.Tag, d.Tag)
 		}
-		base, _, found := strings.Cut(d.Tag, "~")
-		if !found {
+		// At the last ~: the tag it was copied from may hold one too.
+		i := strings.LastIndex(d.Tag, "~")
+		if i < 0 {
 			return fmt.Errorf("server %q: detour %q isn't tagged by its content", s.Tag, d.Tag)
 		}
+		base := d.Tag[:i]
 		want, err := contentTag(ctx, base, d)
 		if err != nil {
 			return fmt.Errorf("server %q: detour %q: %w", s.Tag, d.Tag, err)

@@ -16,6 +16,7 @@ import (
 	lbO "github.com/getlantern/lantern-box/option"
 
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/hostaccess"
 	rlog "github.com/getlantern/radiance/log"
 )
 
@@ -123,8 +124,11 @@ func TestCheckHostAccessCoversDetours(t *testing.T) {
 	bad := option.Outbound{Type: C.TypeDirect, Tag: "d", Options: &option.DirectOutboundOptions{
 		DialerOptions: option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{ProtectPath: "/tmp/x"}},
 	}}
-	srv := &Server{Tag: "proxy", Options: httpOut("proxy", "d"), Detours: []option.Outbound{bad}}
-	assert.Error(t, srv.CheckHostAccess())
+	out, detours, err := WithDetours(httpOut("proxy", "d"), byTag(bad))
+	require.NoError(t, err)
+	srv := &Server{Tag: "proxy", Options: out, Detours: detours}
+	require.NoError(t, srv.CheckDetours(), "a well-formed chain, so only host access can refuse it")
+	assert.ErrorIs(t, srv.CheckHostAccess(), hostaccess.ErrDenied)
 }
 
 func tags(os []option.Outbound) []string {
@@ -237,6 +241,11 @@ func TestCheckDetours(t *testing.T) {
 	good := &Server{Tag: "p", Options: out, Detours: detours}
 	require.NoError(t, good.CheckDetours())
 	require.NoError(t, good.CheckHostAccess())
+
+	// A source tag holding ~ itself still checks.
+	tilde, tildeDetours, err := WithDetours(httpOut("p", "glamour~sg"), byTag(glamourOut("glamour~sg", `{}`, "")))
+	require.NoError(t, err)
+	assert.NoError(t, (&Server{Tag: "p", Options: tilde, Detours: tildeDetours}).CheckDetours())
 
 	hijack := glamourOut("manual", `{}`, "")
 	for name, srv := range map[string]*Server{
