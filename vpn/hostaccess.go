@@ -73,7 +73,7 @@ func detoursFor(outbounds, pool []O.Outbound) (kept, via []O.Outbound) {
 	}
 	added := make(map[string]bool)
 	for _, o := range outbounds {
-		chain, err := servers.DetourChain(o, byTag, nil)
+		chain, err := servers.DetourChain(o, byTag)
 		if err != nil {
 			slog.Warn("Dropping outbound whose detour is unavailable", "tag", o.Tag, "error", err)
 			continue

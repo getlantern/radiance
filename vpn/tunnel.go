@@ -706,27 +706,46 @@ func (t *tunnel) liveOutbound(tag string) adapter.Outbound {
 	return out
 }
 
-// swapIntoSelectionGroupsLocked points the manual selector and the auto
-// group at the outbound now under tag, after it replaced the one they hold.
-// The manual selector swaps it in place, keeping its selection and never
-// dropping the tag. The auto group cannot replace a member, so the tag is
-// removed and added again, directly on the group: through the group manager
-// the removal would queue the new outbound for teardown. A sole auto member
-// leaves the group empty in between, which it tolerates once started (it
-// looks up its pause manager when it needs it). The caller must hold
-// t.outboundMu.
+// swapIntoSelectionGroupsLocked points every group that holds tag at the
+// outbound now under tag, after it replaced the one they hold. The manual
+// selector and the smart-routing groups swap it in place, keeping their
+// selection and never dropping the tag. The auto group, and any other that
+// cannot replace a member, has the tag removed and added again, directly on
+// the group: through the group manager the removal would queue the new
+// outbound for teardown. A sole auto member leaves the group empty in
+// between, which it tolerates once started (it looks up its pause manager
+// when it needs it). One group's failure doesn't stop the others. The caller
+// must hold t.outboundMu.
 func (t *tunnel) swapIntoSelectionGroupsLocked(tag string) error {
 	// Every group that holds tag other than the auto group, whose swap below
 	// also probes the new outbound: the manual selector and the smart-routing
-	// groups, which would otherwise keep dialing the closed old outbound.
+	// groups, which would otherwise keep dialing the closed old outbound. A
+	// group that can't replace a member in place gets it removed and re-added.
+	var errs []error
 	for _, group := range t.mutGrpMgr.OutboundGroups() {
 		if group.Tag() == AutoSelectTag || !slices.Contains(group.All(), tag) {
 			continue
 		}
-		if err := t.mutGrpMgr.ReplaceInGroup(group.Tag(), tag); err != nil {
-			return fmt.Errorf("swap %s in %s: %w", tag, group.Tag(), err)
+		var err error
+		if _, ok := group.(lbA.MemberReplacer); ok {
+			err = t.mutGrpMgr.ReplaceInGroup(group.Tag(), tag)
+		} else if _, err = group.Remove(tag); err == nil {
+			_, err = group.Add(tag)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("swap %s in %s: %w", tag, group.Tag(), err))
 		}
 	}
+	if err := t.swapIntoAutoLocked(tag); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// swapIntoAutoLocked puts the outbound now under tag into the auto group, by
+// removing and re-adding it, which probes it. The caller must hold
+// t.outboundMu.
+func (t *tunnel) swapIntoAutoLocked(tag string) error {
 	auto, ok := t.mutGrpMgr.OutboundGroup(AutoSelectTag)
 	if !ok {
 		return fmt.Errorf("group %s not found", AutoSelectTag)

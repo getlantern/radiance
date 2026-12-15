@@ -1,13 +1,17 @@
 package vpn
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -163,10 +167,57 @@ func TestReplacedServerIsSwappedIntoSmartRoutingGroups(t *testing.T) {
 	}))
 	group, ok := tun.mutGrpMgr.OutboundGroup(testSmartRoutingTag)
 	require.True(t, ok)
-	tester, ok := group.(interface {
-		URLTest(context.Context) (map[string]uint16, error)
-	})
-	require.True(t, ok)
-	_, _ = tester.URLTest(t.Context())
-	assert.Positive(t, dials.Load(), "the group probed the old outbound, not its replacement")
+	// The auto group probes the replacement too; let it finish, so a dial
+	// counted below is the smart-routing group's own.
+	assertDialsThrough(t, group, dials)
+}
+
+// assertDialsThrough dials through group once the probes already under way
+// have settled, and checks that dials counts it: the group holds the
+// outbound whose proxy keeps that count.
+func assertDialsThrough(t *testing.T, group adapter.OutboundGroup, dials *atomic.Int32) {
+	t.Helper()
+	before := dials.Load()
+	for {
+		time.Sleep(300 * time.Millisecond)
+		now := dials.Load()
+		if now == before {
+			break
+		}
+		before = now
+	}
+	conn, err := group.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddrHostPort("192.0.2.1", 443))
+	if err == nil {
+		conn.Close()
+	}
+	assert.Greater(t, dials.Load(), before, "the group dialed the old outbound, not its replacement")
+}
+
+// A group that can't replace a member in place, such as a second auto-select
+// group, gets the replacement too, and doesn't keep the others from it.
+func TestReplacedServerIsSwappedIntoGroupsWithoutReplace(t *testing.T) {
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(probe.Close)
+	tags := []string{"lantern-1"}
+	tun := startTestTunnel(t, []O.Outbound{
+		{Type: C.TypeDirect, Tag: C.TypeDirect, Options: &O.DirectOutboundOptions{}},
+		{Type: C.TypeDirect, Tag: "lantern-1", Options: &O.DirectOutboundOptions{}},
+		{Type: lbC.TypeMutableAutoSelect, Tag: "extra-auto",
+			Options: &lbO.MutableAutoSelectOutboundOptions{Outbounds: tags, URL: probe.URL}},
+		{Type: lbC.TypeMutableSelector, Tag: ManualSelectTag,
+			Options: &lbO.MutableSelectorOutboundOptions{Outbounds: tags}},
+		{Type: lbC.TypeMutableAutoSelect, Tag: AutoSelectTag,
+			Options: &lbO.MutableAutoSelectOutboundOptions{Outbounds: tags, URL: probe.URL}},
+	}, nil)
+	replacement, dials := connectCounter(t, "lantern-1")
+	require.NoError(t, tun.updateOutbounds(servers.ServerList{
+		Servers: []*servers.Server{{Tag: "lantern-1", Type: C.TypeHTTP, IsLantern: true, Options: replacement}},
+	}))
+	for _, tag := range []string{"extra-auto", ManualSelectTag} {
+		group, ok := tun.mutGrpMgr.OutboundGroup(tag)
+		require.True(t, ok)
+		assertDialsThrough(t, group, dials)
+	}
 }

@@ -628,6 +628,12 @@ const (
 // It returns a non-nil error enumerating any skipped entries (or a wholly
 // unparseable file); the in-memory state is still valid when it does.
 func (m *Manager) loadServers() error {
+	// After the main file, whatever became of it: its copy of a server gives
+	// way to this one's.
+	return errors.Join(m.loadMainServers(), m.loadDetourServers())
+}
+
+func (m *Manager) loadMainServers() error {
 	rawServersFile, err := atomicfile.ReadFile(m.serversFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // file doesn't exist
@@ -641,11 +647,9 @@ func (m *Manager) loadServers() error {
 	}
 
 	if rawServersFile[0] == '[' {
-		err = m.loadServerList(rawServersFile)
-	} else {
-		err = m.loadOldFormat(rawServersFile)
+		return m.loadServerList(rawServersFile)
 	}
-	return errors.Join(err, m.loadDetourServers())
+	return m.loadOldFormat(rawServersFile)
 }
 
 // loadDetourServers loads the servers with Detours over any under the same

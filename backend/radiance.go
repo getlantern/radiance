@@ -735,27 +735,29 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		srvs = append(srvs, s)
 	}
 	detourPool := make(map[string]option.Outbound, len(nonSelectable))
-	// A chain may end at another server, which the box holds anyway.
-	selectable := make(map[string]bool, len(cfg.Options.Outbounds))
 	for _, out := range cfg.Options.Outbounds {
 		if _, ok := nonSelectable[out.Tag]; ok {
 			detourPool[out.Tag] = out
-		} else {
-			selectable[out.Tag] = true
 		}
 	}
 	for _, out := range cfg.Options.Outbounds {
 		if _, ok := nonSelectable[out.Tag]; ok {
 			continue
 		}
-		// A server that dials through a non-selectable outbound carries a
-		// copy of it, so the two are built, kept and removed together.
+		// A server that dials through non-selectable outbounds carries copies
+		// of them, so they are built, kept and removed together. One whose
+		// chain reaches another server is left as the config has it: the copy
+		// would depend on a server retention can drop on its own.
 		var detours []option.Outbound
 		if _, viaNonSelectable := nonSelectable[servers.DetourOf(out)]; viaNonSelectable {
-			var err error
-			if out, detours, err = servers.WithDetours(out, detourPool, selectable); err != nil {
-				slog.Warn("Dropping server whose detour can't be resolved", "tag", out.Tag, "error", err)
-				continue
+			if ends := chainReachesServer(out, detourPool, nonSelectable); ends {
+				slog.Debug("Leaving server whose detour chain reaches another server as the config has it", "tag", out.Tag)
+			} else {
+				var err error
+				if out, detours, err = servers.WithDetours(out, detourPool); err != nil {
+					slog.Warn("Dropping server whose detour can't be resolved", "tag", out.Tag, "error", err)
+					continue
+				}
 			}
 		}
 		addSvr(out.Tag, out.Type, out, cfg.OutboundLocations[out.Tag])
@@ -2360,6 +2362,24 @@ func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Ser
 			existingTags[tag] = struct{}{}
 		}
 	}
+}
+
+// chainReachesServer reports whether o's detour chain through pool, the
+// non-selectable outbounds, reaches an outbound that isn't one of them.
+func chainReachesServer(o option.Outbound, pool map[string]option.Outbound, nonSelectable map[string]struct{}) bool {
+	seen := map[string]bool{o.Tag: true}
+	for d := servers.DetourOf(o); d != "" && !seen[d]; {
+		seen[d] = true
+		if _, ok := nonSelectable[d]; !ok {
+			return true
+		}
+		next, ok := pool[d]
+		if !ok {
+			return false
+		}
+		d = servers.DetourOf(next)
+	}
+	return false
 }
 
 // serverDetours returns the detours the servers carry, each tag once.

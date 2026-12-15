@@ -22,13 +22,11 @@ func DetourOf(o option.Outbound) string {
 
 // DetourChain returns the outbounds o dials through by detour, looked up in
 // byTag and deepest first, so each can be created before the one that names
-// it. The chain ends at a hop with no detour, or at one whose tag is in ends,
-// which isn't included: an outbound that is in the box anyway. It fails if a
-// detour is in neither or the chain loops.
-func DetourChain(o option.Outbound, byTag map[string]option.Outbound, ends map[string]bool) ([]option.Outbound, error) {
+// it. It fails if a detour isn't in byTag or the chain loops.
+func DetourChain(o option.Outbound, byTag map[string]option.Outbound) ([]option.Outbound, error) {
 	var chain []option.Outbound
 	seen := map[string]bool{o.Tag: true}
-	for d := DetourOf(o); d != "" && !ends[d]; {
+	for d := DetourOf(o); d != ""; {
 		next, ok := byTag[d]
 		if !ok {
 			return nil, fmt.Errorf("outbound %q: detour %q not found", o.Tag, d)
@@ -47,22 +45,20 @@ func DetourChain(o option.Outbound, byTag map[string]option.Outbound, ends map[s
 }
 
 // WithDetours returns a copy of o that dials through copies of its detour
-// chain, looked up in byTag and ending as DetourChain's does at a tag in ends,
-// and those copies, deepest first. Each copy is
+// chain, looked up in byTag, and those copies, deepest first. Each copy is
 // tagged by its content (tag~hash), and points at the next by that tag, so a
 // tag always names the same options: a server kept from an older config never
 // clashes with a newer one that reuses a detour's tag for other options, and
 // a detour whose options change is a new tag, which changes, and so rebuilds,
 // every server that dials through it. o and byTag are not modified.
-func WithDetours(o option.Outbound, byTag map[string]option.Outbound, ends map[string]bool) (option.Outbound, []option.Outbound, error) {
-	chain, err := DetourChain(o, byTag, ends)
+func WithDetours(o option.Outbound, byTag map[string]option.Outbound) (option.Outbound, []option.Outbound, error) {
+	chain, err := DetourChain(o, byTag)
 	if err != nil || len(chain) == 0 {
 		return o, nil, err
 	}
 	ctx := box.Context(context.Background())
 	detours := make([]option.Outbound, 0, len(chain))
-	// The deepest hop keeps any detour to an outbound in ends.
-	next := DetourOf(chain[0])
+	next := ""
 	for _, d := range chain {
 		cp, err := copyOutbound(ctx, d)
 		if err != nil {

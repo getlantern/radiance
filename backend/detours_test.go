@@ -57,8 +57,8 @@ func TestServerListFromConfigAttachesDetours(t *testing.T) {
 		got[s.Tag] = s
 	}
 	assert.ElementsMatch(t, []string{"shaped", "chained", "plain", "shaped-chain"}, list.Tags())
-	require.Len(t, got["shaped-chain"].Detours, 1, "a chain may end at another server")
-	assert.Equal(t, "plain", servers.DetourOf(got["shaped-chain"].Detours[0]))
+	assert.Empty(t, got["shaped-chain"].Detours, "a chain that reaches another server is left as the config has it")
+	assert.Equal(t, "glamour-2", servers.DetourOf(got["shaped-chain"].Options.(option.Outbound)))
 
 	shaped := got["shaped"]
 	require.Len(t, shaped.Detours, 1)
@@ -84,7 +84,7 @@ func TestAppendManagedServerOptionsAddsDetours(t *testing.T) {
 	managed := serverListFromConfig(cfg).Servers
 	// A server an older config offered, with a detour the current one lacks.
 	old, oldDetours, err := servers.WithDetours(proxyVia("retained", "glamour-0"),
-		map[string]option.Outbound{"glamour-0": glamourDetour("glamour-0", `{"rules":[0]}`)}, nil)
+		map[string]option.Outbound{"glamour-0": glamourDetour("glamour-0", `{"rules":[0]}`)})
 	require.NoError(t, err)
 	managed = append(managed, &servers.Server{Tag: "retained", Type: sbC.TypeHTTP, IsLantern: true, Options: old, Detours: oldDetours})
 	cfgOutbounds := slices.Clone(cfg.Options.Outbounds)

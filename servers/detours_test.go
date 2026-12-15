@@ -42,24 +42,24 @@ func byTag(os ...option.Outbound) map[string]option.Outbound {
 
 func TestDetourChain(t *testing.T) {
 	pool := byTag(glamourOut("g1", `{}`, ""), glamourOut("g2", `{}`, "g1"), glamourOut("la", `{}`, "lb"), glamourOut("lb", `{}`, "la"))
-	chain, err := DetourChain(httpOut("p", "g2"), pool, nil)
+	chain, err := DetourChain(httpOut("p", "g2"), pool)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"g1", "g2"}, tags(chain), "deepest first")
 
-	chain, err = DetourChain(httpOut("p", ""), pool, nil)
+	chain, err = DetourChain(httpOut("p", ""), pool)
 	require.NoError(t, err)
 	assert.Empty(t, chain)
 
-	_, err = DetourChain(httpOut("p", "missing"), pool, nil)
+	_, err = DetourChain(httpOut("p", "missing"), pool)
 	assert.ErrorContains(t, err, "not found")
-	_, err = DetourChain(httpOut("p", "la"), pool, nil)
+	_, err = DetourChain(httpOut("p", "la"), pool)
 	assert.ErrorContains(t, err, "loops")
 }
 
 func TestWithDetoursAddressesByContent(t *testing.T) {
 	g := glamourOut("glamour-sg", `{"rules":[]}`, "")
 	p := httpOut("proxy", "glamour-sg")
-	out, detours, err := WithDetours(p, byTag(g), nil)
+	out, detours, err := WithDetours(p, byTag(g))
 	require.NoError(t, err)
 	require.Len(t, detours, 1)
 	assert.True(t, strings.HasPrefix(detours[0].Tag, "glamour-sg~"), detours[0].Tag)
@@ -68,15 +68,15 @@ func TestWithDetoursAddressesByContent(t *testing.T) {
 	assert.Equal(t, "glamour-sg", DetourOf(p), "the original is left alone")
 	assert.Equal(t, "glamour-sg", g.Tag)
 
-	_, again, err := WithDetours(httpOut("other", "glamour-sg"), byTag(g), nil)
+	_, again, err := WithDetours(httpOut("other", "glamour-sg"), byTag(g))
 	require.NoError(t, err)
 	assert.Equal(t, detours[0].Tag, again[0].Tag, "the same options get the same tag")
 
-	_, changed, err := WithDetours(p, byTag(glamourOut("glamour-sg", `{"rules":[1]}`, "")), nil)
+	_, changed, err := WithDetours(p, byTag(glamourOut("glamour-sg", `{"rules":[1]}`, "")))
 	require.NoError(t, err)
 	assert.NotEqual(t, detours[0].Tag, changed[0].Tag, "other options under the same tag get another")
 
-	plain, none, err := WithDetours(httpOut("plain", ""), byTag(g), nil)
+	plain, none, err := WithDetours(httpOut("plain", ""), byTag(g))
 	require.NoError(t, err)
 	assert.Empty(t, none)
 	assert.Equal(t, "plain", plain.Tag)
@@ -87,19 +87,19 @@ func TestWithDetoursAddressesByContent(t *testing.T) {
 func TestWithDetoursChains(t *testing.T) {
 	inner := glamourOut("inner", `{}`, "")
 	outer := glamourOut("outer", `{}`, "inner")
-	out, detours, err := WithDetours(httpOut("p", "outer"), byTag(inner, outer), nil)
+	out, detours, err := WithDetours(httpOut("p", "outer"), byTag(inner, outer))
 	require.NoError(t, err)
 	require.Len(t, detours, 2)
 	assert.Equal(t, detours[0].Tag, DetourOf(detours[1]))
 	assert.Equal(t, detours[1].Tag, DetourOf(out))
 
-	_, changed, err := WithDetours(httpOut("p", "outer"), byTag(glamourOut("inner", `{"x":1}`, ""), outer), nil)
+	_, changed, err := WithDetours(httpOut("p", "outer"), byTag(glamourOut("inner", `{"x":1}`, ""), outer))
 	require.NoError(t, err)
 	assert.NotEqual(t, detours[1].Tag, changed[1].Tag, "the outer hop's tag follows the inner hop's options")
 }
 
 func TestServerDetoursRoundTrip(t *testing.T) {
-	out, detours, err := WithDetours(httpOut("proxy", "g"), byTag(glamourOut("g", `{"rules":[]}`, "")), nil)
+	out, detours, err := WithDetours(httpOut("proxy", "g"), byTag(glamourOut("g", `{"rules":[]}`, "")))
 	require.NoError(t, err)
 	srv := &Server{Tag: "proxy", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours}
 	b, err := json.Marshal(srv)
@@ -141,7 +141,7 @@ func TestDetouredServersAreSavedApart(t *testing.T) {
 	dir := t.TempDir()
 	mgr, err := NewManager(dir, rlog.NoOpLogger())
 	require.NoError(t, err)
-	out, detours, err := WithDetours(httpOut("shaped", "g"), byTag(glamourOut("g", `{}`, "")), nil)
+	out, detours, err := WithDetours(httpOut("shaped", "g"), byTag(glamourOut("g", `{}`, "")))
 	require.NoError(t, err)
 	require.NoError(t, mgr.AddServers(ServerList{Servers: []*Server{
 		{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours},
@@ -163,14 +163,21 @@ func TestDetouredServersAreSavedApart(t *testing.T) {
 	assert.True(t, ok)
 }
 
-func TestDetourChainEndsAtAnotherServer(t *testing.T) {
-	pool := byTag(glamourOut("g", `{}`, "other-server"))
-	chain, err := DetourChain(httpOut("p", "g"), pool, map[string]bool{"other-server": true})
+// The detour file loads even when the main file is missing, as a crash
+// between the first save's two writes leaves it.
+func TestDetourServersLoadWithoutTheMainFile(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir, rlog.NoOpLogger())
 	require.NoError(t, err)
-	assert.Equal(t, []string{"g"}, tags(chain))
-	out, detours, err := WithDetours(httpOut("p", "g"), pool, map[string]bool{"other-server": true})
+	out, detours, err := WithDetours(httpOut("shaped", "g"), byTag(glamourOut("g", `{}`, "")))
 	require.NoError(t, err)
-	require.Len(t, detours, 1)
-	assert.Equal(t, "other-server", DetourOf(detours[0]), "the last hop still dials through the other server")
-	assert.Equal(t, detours[0].Tag, DetourOf(out))
+	require.NoError(t, mgr.AddServers(ServerList{Servers: []*Server{
+		{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours},
+	}}, false))
+	require.NoError(t, os.Remove(filepath.Join(dir, internal.ServersFileName)))
+
+	again, err := NewManager(dir, rlog.NoOpLogger())
+	require.NoError(t, err)
+	_, ok := again.GetServerByTag("shaped")
+	assert.True(t, ok)
 }

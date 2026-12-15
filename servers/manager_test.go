@@ -415,10 +415,12 @@ func TestNewManagerReturnsUsableManagerOnLoadError(t *testing.T) {
 }
 
 func testManager(t *testing.T) *Manager {
+	dir := t.TempDir()
 	return &Manager{
-		servers:     make(map[string]*Server),
-		serversFile: filepath.Join(t.TempDir(), internal.ServersFileName),
-		logger:      log.NoOpLogger(),
+		servers:           make(map[string]*Server),
+		serversFile:       filepath.Join(dir, internal.ServersFileName),
+		detourServersFile: filepath.Join(dir, internal.DetourServersFileName),
+		logger:            log.NoOpLogger(),
 	}
 }
 
