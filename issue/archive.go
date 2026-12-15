@@ -16,7 +16,7 @@ import (
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 
-	"github.com/getlantern/radiance/internal/evalconfig"
+	"github.com/getlantern/radiance/internal"
 	"github.com/getlantern/radiance/internal/redact"
 )
 
@@ -341,8 +341,7 @@ type extraFile struct {
 func readExtraFiles(logger *slog.Logger, paths []string) []extraFile {
 	var files []extraFile
 	for _, p := range paths {
-		name := filepath.Base(p)
-		if strings.HasPrefix(name, evalconfig.StateFile) || strings.HasPrefix(name, evalconfig.GrantFile) {
+		if strings.HasPrefix(filepath.Base(p), internal.EvalStateFileName) {
 			continue
 		}
 		data, err := os.ReadFile(p)

@@ -37,7 +37,6 @@ import (
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
-	"github.com/getlantern/radiance/internal/evalconfig"
 	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/issue"
 	"github.com/getlantern/radiance/kindling"
@@ -302,6 +301,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		AccountClient: accountClient,
 		HTTPClient:    kindling.HTTPClient(),
 		Logger:        slog.Default().With("service", "config_handler"),
+		OnEvaluation:  vpnClient.SetEvaluation,
 	}
 	r := &LocalBackend{
 		ctx:               ctx,
@@ -711,7 +711,9 @@ func directExitVPNReady(hasPlatform bool, status vpn.VPNStatus) bool {
 // unknown or censored, rather than at the next config, so this can wait for
 // the exit to tear down.
 func (r *LocalBackend) CountryCodeChanged() {
-	events.Emit(evalconfig.Changed{})
+	if r.vpnClient != nil && r.vpnClient.SetEvaluationCountry(settings.GetString(settings.CountryCodeKey)) && r.confHandler != nil {
+		r.confHandler.RequestRefresh()
+	}
 	r.syncPairingRoute()
 	recheckDirectExit()
 }
@@ -1123,9 +1125,6 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	// retry would be an empty diff.
 	if _, ok := diff[settings.CountryCodeKey]; ok {
 		r.CountryCodeChanged()
-		if r.confHandler != nil {
-			go func() { _ = r.confHandler.Fetch() }()
-		}
 	}
 	_, logUploadChanged := diff[settings.SendLogsToSigNozKey]
 	if _, consentChanged := diff[settings.TelemetryKey]; logUploadChanged || consentChanged {
@@ -2209,7 +2208,8 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 	// ignore error, we can still connect with default options if config is not available for some reason
 	cfg, _ := r.confHandler.GetConfig()
 	bOptions := vpn.BoxOptions{
-		BasePath: settings.GetString(settings.DataPathKey),
+		BasePath:    settings.GetString(settings.DataPathKey),
+		CountryCode: settings.GetString(settings.CountryCodeKey),
 	}
 	if cfg != nil {
 		bOptions.Options = cfg.Options

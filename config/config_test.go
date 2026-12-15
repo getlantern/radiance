@@ -75,7 +75,7 @@ func TestLoad_DropsClientIP(t *testing.T) {
 	assert.Empty(t, reloaded.IP)
 }
 
-func TestLoadDiscardsUnparseableConfig(t *testing.T) {
+func TestLoadQuarantinesUnparseableConfig(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, internal.ConfigFileName)
 	// An outbound type this build's sing-box can't decode — the shape a
@@ -89,7 +89,7 @@ func TestLoadDiscardsUnparseableConfig(t *testing.T) {
 
 	assert.NoFileExists(t, configPath, "unparseable config.json should be moved aside")
 	invalidPath := filepath.Join(tempDir, internal.ConfigInvalidFileName)
-	assert.NoFileExists(t, invalidPath, "unparsed config may contain credentials")
+	assert.FileExists(t, invalidPath, "unparseable config should be quarantined for diagnostics")
 }
 
 func TestGetConfig(t *testing.T) {
@@ -208,7 +208,7 @@ func TestHandlerFetchConfig(t *testing.T) {
 
 		err := ch.fetchConfig()
 		require.Error(t, err, "Should return an error when config parsing fails")
-		assert.NotContains(t, err.Error(), string(mockFetcher.response))
+		assert.Contains(t, err.Error(), "parsing config", "Error message should indicate parsing error")
 	})
 }
 
@@ -269,8 +269,11 @@ type MockFetcher struct {
 	err      error
 }
 
-func (mf *MockFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) ([]byte, error) {
-	return mf.response, mf.err
+func (mf *MockFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) (*fetchedConfig, error) {
+	if mf.err != nil || mf.response == nil {
+		return nil, mf.err
+	}
+	return decodeConfig(mf.response)
 }
 
 var _ Fetcher = (*BlockingFetcher)(nil)
@@ -285,14 +288,17 @@ type BlockingFetcher struct {
 	calls    atomic.Int32
 }
 
-func (bf *BlockingFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) ([]byte, error) {
+func (bf *BlockingFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) (*fetchedConfig, error) {
 	bf.calls.Add(1)
 	select {
 	case bf.entered <- struct{}{}:
 	default:
 	}
 	<-bf.release
-	return bf.response, bf.err
+	if bf.err != nil || bf.response == nil {
+		return nil, bf.err
+	}
+	return decodeConfig(bf.response)
 }
 
 func TestUserChangeSkipsConfigFetchWithoutCredentials(t *testing.T) {

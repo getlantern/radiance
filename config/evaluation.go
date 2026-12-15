@@ -1,71 +1,82 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
+	"fmt"
+	"slices"
 
 	box "github.com/getlantern/lantern-box"
 	LC "github.com/getlantern/lantern-box/constant"
 	LO "github.com/getlantern/lantern-box/option"
+	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
 
-	"github.com/getlantern/radiance/internal/evalconfig"
+	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/internal"
 )
 
-func containsEvaluation(data []byte) bool {
-	type options struct {
-		Services []struct {
-			Type string `json:"type"`
-		} `json:"services"`
-	}
-	var debug struct {
-		options
-		Options options `json:"options"`
-	}
-	if json.Unmarshal(data, &debug) != nil {
-		// A truncated dump can still hold a credential.
-		return bytes.Contains(data, []byte(LC.TypeOutboundEval))
-	}
-	for _, opts := range []options{debug.options, debug.Options} {
-		for _, service := range opts.Services {
-			if service.Type == LC.TypeOutboundEval {
-				return true
-			}
-		}
-	}
-	return false
+type fetchedConfig struct {
+	config           *Config
+	userID           int64
+	raw              []byte
+	evaluation       *LO.OutboundEvalServiceOptions
+	retainEvaluation bool
 }
 
-// decodeConfig keeps the credential outside config events and generic IPC.
-// An invalid optional service cannot make otherwise usable VPN options fail.
-func decodeConfig(data []byte) (Config, *LO.OutboundEvalServiceOptions, error) {
+// A user-change notification can arrive before or after that user's first
+// response. Drop the previous account's grant, not the new one's.
+func (ch *ConfigHandler) updateEvaluation(resp *fetchedConfig) {
+	if ch.options.OnEvaluation == nil {
+		return
+	}
+	ch.evaluationMu.Lock()
+	defer ch.evaluationMu.Unlock()
+	user := settings.GetInt64(settings.UserIDKey)
+	if settings.GetString(settings.TokenKey) == "" {
+		user = 0
+	}
+	if resp == nil || resp.retainEvaluation || resp.userID != user {
+		if ch.evaluationUser != 0 && ch.evaluationUser != user {
+			ch.evaluationUser = 0
+			ch.options.OnEvaluation(nil)
+		}
+		return
+	}
+	if resp.evaluation == nil && ch.evaluationUser == 0 {
+		return
+	}
+	ch.evaluationUser = 0
+	if resp.evaluation != nil {
+		ch.evaluationUser = user
+	}
+	ch.options.OnEvaluation(resp.evaluation)
+}
+
+// Evaluation is live-only. Keep it out of the config cache and raw debug copy.
+func decodeConfig(data []byte) (*fetchedConfig, error) {
 	cfg, err := singjson.UnmarshalExtendedContext[Config](box.BaseContext(), data)
 	if err != nil {
-		clean, ok := dropMalformedEvaluation(data)
-		if ok {
+		if clean, ok := dropMalformedEvaluation(data); ok {
+			data = clean
 			cfg, err = singjson.UnmarshalExtendedContext[Config](box.BaseContext(), clean)
 		}
 		if err != nil {
-			return Config{}, nil, errors.New("invalid VPN configuration")
+			return nil, fmt.Errorf("parsing config: %w", err)
 		}
 	}
-	var eval *LO.OutboundEvalServiceOptions
-	count := 0
-	for _, svc := range cfg.Options.Services {
-		if svc.Type == LC.TypeOutboundEval {
-			count++
-			if svc.Tag == evalconfig.Tag {
-				eval, _ = svc.Options.(*LO.OutboundEvalServiceOptions)
-			}
+	result := &fetchedConfig{config: &cfg, raw: data}
+	cfg.Options.Services = slices.DeleteFunc(cfg.Options.Services, func(s option.Service) bool {
+		if s.Type != LC.TypeOutboundEval {
+			return false
 		}
-	}
-	if count != 1 {
-		eval = nil
-	}
-	cfg.Options.Services = evalconfig.Without(cfg.Options.Services)
-	cfg.Options.RawMessage = nil
-	return cfg, eval, nil
+		if s.Tag == internal.EvalServiceTag {
+			result.evaluation, _ = s.Options.(*LO.OutboundEvalServiceOptions)
+		}
+		cfg.Options.RawMessage = nil
+		result.raw = nil
+		return true
+	})
+	return result, nil
 }
 
 // Only on decode failure, remove the offending optional entry and let the

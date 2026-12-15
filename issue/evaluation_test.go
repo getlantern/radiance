@@ -13,7 +13,7 @@ func TestEvaluationArchiveExcludesPrivateFiles(t *testing.T) {
 	dir := t.TempDir()
 	const canary = "PRIVATE-EVAL-CANARY-92"
 	var paths []string
-	for _, name := range []string{"config.json", "debug-box-options.json", "outbound-eval-state", "outbound-eval-state.tmp-42", "outbound-eval-grant", "config.invalid.json"} {
+	for _, name := range []string{"config.json", "debug-box-options.json", "outbound-eval-state", "outbound-eval-state.tmp-42", "config.invalid.json"} {
 		p := filepath.Join(dir, name)
 		paths = append(paths, p)
 		data := `{"services":[{"type":"outbound-eval","tag":"overlay-eval","token":"` + canary + `"}],"tag":"ordinary"}`

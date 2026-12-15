@@ -72,7 +72,8 @@ func (s *VPNStatus) String() string {
 
 // VPNClient manages the lifecycle of the VPN tunnel.
 type VPNClient struct {
-	tunnel *tunnel
+	tunnel     *tunnel
+	evaluation evaluation
 	// boxCtx is tunnel's sing-box context, read lock-free so the Unbounded
 	// widget's sockets never wait out a connect.
 	boxCtx atomic.Pointer[context.Context]
@@ -322,6 +323,8 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 		err := t.start(ctx, options, c.boxPlatform, isRestart)
 		if err == nil {
 			c.setTunnelLocked(t)
+			c.evaluation.country = strings.ToUpper(boxOptions.CountryCode)
+			c.applyEvaluationLocked()
 			if err := c.restoreReverseLocked(); err != nil {
 				// The error can name a reverse tag or the portal's port.
 				c.logger.Warn("Failed to restore reverse direct state on the new tunnel")
@@ -742,6 +745,9 @@ func (c *VPNClient) BoxPlatform() libbox.PlatformInterface {
 
 // setTunnelLocked makes t the running tunnel. The caller must hold c.mu.
 func (c *VPNClient) setTunnelLocked(t *tunnel) {
+	if t == nil {
+		c.stopEvaluationLocked()
+	}
 	c.tunnel = t
 	c.currentTunnel.Store(t)
 	if t == nil {

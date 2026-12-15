@@ -8,6 +8,8 @@ import (
 
 const (
 	DebugBoxOptionsFileName    = "debug-box-options.json"
+	EvalStateFileName          = "outbound-eval-state"
+	EvalServiceTag             = "overlay-eval"
 	ConfigFileName             = "config.json"
 	ConfigInvalidFileName      = "config.invalid.json"
 	ServersFileName            = "servers.json"

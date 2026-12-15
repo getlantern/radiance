@@ -8,7 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"runtime"
+	"path/filepath"
 	runtimeDebug "runtime/debug"
 	"slices"
 	"strings"
@@ -40,6 +40,7 @@ import (
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
+	"github.com/getlantern/radiance/internal"
 	"github.com/getlantern/radiance/internal/hostaccess"
 	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/kindling"
@@ -233,6 +234,9 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	}
 
 	boxCtx := hostaccess.ContextWithDNSTransport(t.ctx, platformIfce)
+	if t.dataPath != "" {
+		boxCtx = hostaccess.WithEvalStatePath(boxCtx, filepath.Join(t.dataPath, internal.EvalStateFileName))
+	}
 	if platformIfce != nil {
 		boxCtx = service.ContextWith[adapter.PlatformInterface](boxCtx, libbox.NewPlatformInterfaceWrapper(platformIfce))
 	}
@@ -502,7 +506,6 @@ func (t *tunnel) connect(ctx context.Context) (err error) {
 	}, t.closers...)
 
 	t.subscribeExhaustionSignal()
-	t.startEvaluation(runtime.GOOS == "android")
 
 	slog.Info("Tunnel connection established")
 	return nil
