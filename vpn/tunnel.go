@@ -1057,6 +1057,7 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 			slog.Warn("Failed to load server's detours", "tag", loggableTag(srv.Tag), "error", err)
 			errs = append(errs, err)
 			newOutbounds = slices.DeleteFunc(newOutbounds, func(o O.Outbound) bool { return o.Tag == srv.Tag })
+			newEndpoints = slices.DeleteFunc(newEndpoints, func(e O.Endpoint) bool { return e.Tag == srv.Tag })
 		}
 	}
 	for _, outbound := range newOutbounds {

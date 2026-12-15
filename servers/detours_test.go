@@ -251,3 +251,21 @@ func TestCheckDetours(t *testing.T) {
 		assert.Error(t, srv.CheckHostAccess(), name)
 	}
 }
+
+// A detour file that exists but can't be read is left alone by saves, so a
+// legacy main file's migration doesn't replace servers it never read.
+func TestUnreadableDetourFileIsNotOverwritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	dir := t.TempDir()
+	detourFile := filepath.Join(dir, internal.DetourServersFileName)
+	require.NoError(t, os.WriteFile(detourFile, []byte(`[]`), 0o000))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, internal.ServersFileName), []byte(`{"lantern":{}}`), 0o600))
+	mgr, err := NewManager(dir, rlog.NoOpLogger())
+	require.Error(t, err)
+	require.NotNil(t, mgr)
+	info, err := os.Stat(detourFile)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), info.Mode().Perm(), "the unread detour file was replaced")
+}

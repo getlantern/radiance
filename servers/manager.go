@@ -254,7 +254,11 @@ type Manager struct {
 	// detourServersFile holds the servers with Detours (see
 	// internal.DetourServersFileName).
 	detourServersFile string
-	httpClient        *http.Client
+	// detourFileUnread is set when detourServersFile exists but couldn't be
+	// read: saves then leave it alone, rather than replace servers this
+	// process never saw.
+	detourFileUnread bool
+	httpClient       *http.Client
 
 	// regCtx holds the sing-box registries and should not be mutated after
 	// initialization. It is used for JSON marshalling/unmarshalling of server
@@ -579,7 +583,10 @@ func (m *Manager) saveServers() error {
 	// server that gained detours is kept in its newer form after a crash
 	// between the writes. One that lost them is in neither file after such a
 	// crash; only a config sets Detours, and the next one offers it again.
-	werr := atomicfile.WriteFile(m.detourServersFile, detouredBuf, fileperm.File)
+	var werr error
+	if !m.detourFileUnread {
+		werr = atomicfile.WriteFile(m.detourServersFile, detouredBuf, fileperm.File)
+	}
 	if werr == nil {
 		werr = atomicfile.WriteFile(m.serversFile, buf, fileperm.File)
 	}
@@ -680,6 +687,7 @@ func (m *Manager) loadDetourServers() error {
 		return nil
 	}
 	if err != nil {
+		m.detourFileUnread = true
 		return fmt.Errorf("read servers file %q: %w", m.detourServersFile, err)
 	}
 	if buf = bytes.TrimSpace(buf); len(buf) == 0 {
