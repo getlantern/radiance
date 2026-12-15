@@ -279,3 +279,18 @@ func TestUnreadableDetourFileIsNotOverwritten(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0), info.Mode().Perm(), "the unread detour file was replaced")
 }
+
+// A user server can't take a detour's tag shape, so it never competes with a
+// Lantern server's detour for its tag.
+func TestUserServersCantUseDetourTags(t *testing.T) {
+	_, detours, err := WithDetours(httpOut("p", "g"), byTag(glamourOut("g", `{}`, "")))
+	require.NoError(t, err)
+	assert.True(t, IsDetourTag(detours[0].Tag))
+	for _, tag := range []string{"g", "g~", "g~0123456789a", "g~0123456789ABC", "g~0123456789abcd"} {
+		assert.False(t, IsDetourTag(tag), tag)
+	}
+	mgr, err := NewManager(t.TempDir(), rlog.NoOpLogger())
+	require.NoError(t, err)
+	err = mgr.AddServers(ServerList{Servers: []*Server{{Tag: detours[0].Tag, Type: C.TypeHTTP, Options: httpOut(detours[0].Tag, "")}}}, false)
+	assert.ErrorIs(t, err, ErrReservedTag)
+}

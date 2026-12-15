@@ -82,6 +82,24 @@ func WithDetours(o option.Outbound, byTag map[string]option.Outbound) (option.Ou
 	return out, detours, nil
 }
 
+// detourHashLen is the length of the hash a detour's tag ends with.
+const detourHashLen = 12
+
+// IsDetourTag reports whether tag has the shape of a server detour's:
+// something, ~, then detourHashLen lowercase hex digits.
+func IsDetourTag(tag string) bool {
+	i := strings.LastIndex(tag, "~")
+	if i < 0 || len(tag)-i-1 != detourHashLen {
+		return false
+	}
+	for _, c := range tag[i+1:] {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // contentTag returns base~hash, hash naming d's content apart from its tag,
 // as TLS verification normalizes it (WithTLSVerification), so a stored copy
 // still matches.
@@ -93,7 +111,7 @@ func contentTag(ctx context.Context, base string, d option.Outbound) (string, er
 		return "", err
 	}
 	sum := sha256.Sum256(b)
-	return base + "~" + hex.EncodeToString(sum[:6]), nil
+	return base + "~" + hex.EncodeToString(sum[:detourHashLen/2]), nil
 }
 
 // CheckDetours returns an error unless each of s's detours is tagged by its
