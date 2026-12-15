@@ -628,29 +628,22 @@ const (
 // It returns a non-nil error enumerating any skipped entries (or a wholly
 // unparseable file); the in-memory state is still valid when it does.
 func (m *Manager) loadServers() error {
-	// The detour file first, so a legacy main file's migration, which saves,
-	// writes its servers back rather than an empty detour file; then its
-	// copies again over the main file's, as the newer.
+	// The detour file first, so the main file's copy of a server never
+	// replaces its copy (putLoaded), and a legacy main file's migration, which
+	// saves, writes the detoured servers back rather than dropping them.
 	detourErr := m.loadDetourServers()
-	detoured := make([]*Server, 0)
-	for _, srv := range m.servers {
-		detoured = append(detoured, srv)
+	return errors.Join(m.loadMainServers(), detourErr)
+}
+
+// putLoaded stores a server read from disk, unless it would replace a copy
+// with detours by one without: the detour file is read first, and its copy is
+// the newer (see saveServers). It takes no lock: loading runs before the
+// manager is shared.
+func (m *Manager) putLoaded(srv *Server) {
+	if cur, ok := m.servers[srv.Tag]; ok && len(cur.Detours) > 0 && len(srv.Detours) == 0 {
+		return
 	}
-	mainErr := m.loadMainServers()
-	overlaid := false
-	for _, srv := range detoured {
-		if m.servers[srv.Tag] != srv {
-			overlaid = true
-		}
-		m.servers[srv.Tag] = srv
-	}
-	var saveErr error
-	if overlaid {
-		// The main file had its own copy of one, which a legacy migration may
-		// already have saved over the detour file's: write them out again.
-		saveErr = m.saveServers()
-	}
-	return errors.Join(mainErr, detourErr, saveErr)
+	m.servers[srv.Tag] = srv
 }
 
 func (m *Manager) loadMainServers() error {
@@ -710,7 +703,7 @@ func (m *Manager) loadServerList(buf []byte) error {
 			skippedErrors = append(skippedErrors, fmt.Errorf("server %q: %w", srv.Tag, err))
 			continue
 		}
-		m.servers[srv.Tag] = srv.WithTLSVerification()
+		m.putLoaded(srv.WithTLSVerification())
 	}
 
 	if len(skippedErrors) > 0 {
@@ -746,7 +739,7 @@ func (m *Manager) loadOldFormat(buf []byte) error {
 			deniedErrors = append(deniedErrors, fmt.Errorf("server %q: %w", srv.Tag, err))
 			return
 		}
-		m.servers[srv.Tag] = srv.WithTLSVerification()
+		m.putLoaded(srv.WithTLSVerification())
 	}
 	for group, opts := range old {
 		isLantern := group == modeLantern

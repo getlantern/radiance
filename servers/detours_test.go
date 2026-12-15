@@ -206,8 +206,8 @@ func TestDetourServersSurviveALegacyMainFile(t *testing.T) {
 }
 
 // When the main file holds its own copy of a detoured server, the detour
-// file's wins and is written back, so a later start still has it.
-func TestDetourCopyWinsAndIsSaved(t *testing.T) {
+// file's wins, on every start, with nothing written on load.
+func TestDetourCopyWins(t *testing.T) {
 	dir := t.TempDir()
 	mgr, err := NewManager(dir, rlog.NoOpLogger())
 	require.NoError(t, err)
@@ -227,7 +227,4 @@ func TestDetourCopyWinsAndIsSaved(t *testing.T) {
 		require.True(t, ok)
 		assert.Len(t, got.Detours, 1)
 	}
-	mainFile, err := os.ReadFile(filepath.Join(dir, internal.ServersFileName))
-	require.NoError(t, err)
-	assert.NotContains(t, string(mainFile), `"shaped"`, "the main file's copy was left to shadow it")
 }
