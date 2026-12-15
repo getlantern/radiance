@@ -637,10 +637,20 @@ func (m *Manager) loadServers() error {
 		detoured = append(detoured, srv)
 	}
 	mainErr := m.loadMainServers()
+	overlaid := false
 	for _, srv := range detoured {
+		if m.servers[srv.Tag] != srv {
+			overlaid = true
+		}
 		m.servers[srv.Tag] = srv
 	}
-	return errors.Join(mainErr, detourErr)
+	var saveErr error
+	if overlaid {
+		// The main file had its own copy of one, which a legacy migration may
+		// already have saved over the detour file's: write them out again.
+		saveErr = m.saveServers()
+	}
+	return errors.Join(mainErr, detourErr, saveErr)
 }
 
 func (m *Manager) loadMainServers() error {

@@ -34,11 +34,24 @@ func (o *countingOutbound) DialContext(ctx context.Context, network string, dest
 
 // connectCounter returns an HTTP proxy outbound tagged tag, and a count of
 // the CONNECTs its proxy has seen: what an outbound dialing through it sends.
+// Those to testDialTarget are counted in targetDials too.
 func connectCounter(t *testing.T, tag string) (O.Outbound, *atomic.Int32) {
-	var dials atomic.Int32
+	out, dials, _ := connectCounters(t, tag)
+	return out, dials
+}
+
+// testDialTarget is the destination tests dial through a group, which no
+// probe ever dials.
+const testDialTarget = "192.0.2.1:443"
+
+func connectCounters(t *testing.T, tag string) (out O.Outbound, dials, targetDials *atomic.Int32) {
+	dials, targetDials = new(atomic.Int32), new(atomic.Int32)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
 			dials.Add(1)
+			if r.Host == testDialTarget {
+				targetDials.Add(1)
+			}
 		}
 		w.WriteHeader(http.StatusBadGateway)
 	}))
@@ -46,7 +59,7 @@ func connectCounter(t *testing.T, tag string) (O.Outbound, *atomic.Int32) {
 	addr := proxy.Listener.Addr().(*net.TCPAddr)
 	return O.Outbound{Type: C.TypeHTTP, Tag: tag, Options: &O.HTTPOutboundOptions{
 		ServerOptions: O.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(addr.Port)},
-	}}, &dials
+	}}, dials, targetDials
 }
 
 func registerCounting(ctx context.Context, typ string, dials *atomic.Int32) {

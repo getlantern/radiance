@@ -204,3 +204,30 @@ func TestDetourServersSurviveALegacyMainFile(t *testing.T) {
 	_, ok = third.GetServerByTag("shaped")
 	assert.True(t, ok, "the detour file was overwritten")
 }
+
+// When the main file holds its own copy of a detoured server, the detour
+// file's wins and is written back, so a later start still has it.
+func TestDetourCopyWinsAndIsSaved(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir, rlog.NoOpLogger())
+	require.NoError(t, err)
+	out, detours, err := WithDetours(httpOut("shaped", "g"), byTag(glamourOut("g", `{}`, "")))
+	require.NoError(t, err)
+	require.NoError(t, mgr.AddServers(ServerList{Servers: []*Server{
+		{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours},
+	}}, false))
+	plain, err := json.Marshal([]*Server{{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true, Options: httpOut("shaped", "")}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, internal.ServersFileName), plain, 0o600))
+
+	for range 2 {
+		again, err := NewManager(dir, rlog.NoOpLogger())
+		require.NoError(t, err)
+		got, ok := again.GetServerByTag("shaped")
+		require.True(t, ok)
+		assert.Len(t, got.Detours, 1)
+	}
+	mainFile, err := os.ReadFile(filepath.Join(dir, internal.ServersFileName))
+	require.NoError(t, err)
+	assert.NotContains(t, string(mainFile), `"shaped"`, "the main file's copy was left to shadow it")
+}

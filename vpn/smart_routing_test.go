@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -160,7 +159,7 @@ func TestRemoveOutboundsLeavesSmartRoutingGroups(t *testing.T) {
 // too, which would otherwise keep dialing the old, closed outbound.
 func TestReplacedServerIsSwappedIntoSmartRoutingGroups(t *testing.T) {
 	tun := startSmartRoutingTestTunnel(t, []string{"lantern-1"}, []string{"lantern-1"})
-	replacement, dials := connectCounter(t, "lantern-1")
+	replacement, _, dials := connectCounters(t, "lantern-1")
 	require.NoError(t, tun.updateOutbounds(servers.ServerList{
 		Servers:      []*servers.Server{{Tag: "lantern-1", Type: C.TypeHTTP, IsLantern: true, Options: replacement}},
 		SmartRouting: map[string][]string{testSmartRoutingTag: {"lantern-1"}},
@@ -172,25 +171,17 @@ func TestReplacedServerIsSwappedIntoSmartRoutingGroups(t *testing.T) {
 	assertDialsThrough(t, group, dials)
 }
 
-// assertDialsThrough dials through group once the probes already under way
-// have settled, and checks that dials counts it: the group holds the
-// outbound whose proxy keeps that count.
-func assertDialsThrough(t *testing.T, group adapter.OutboundGroup, dials *atomic.Int32) {
+// assertDialsThrough dials testDialTarget through group and checks that
+// targetDials counts it: the group holds the outbound whose proxy keeps that
+// count. No probe dials testDialTarget, so only this dial can count.
+func assertDialsThrough(t *testing.T, group adapter.OutboundGroup, targetDials *atomic.Int32) {
 	t.Helper()
-	before := dials.Load()
-	for quiet := 0; quiet < 4; {
-		time.Sleep(250 * time.Millisecond)
-		if now := dials.Load(); now == before {
-			quiet++
-		} else {
-			before, quiet = now, 0
-		}
-	}
-	conn, err := group.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddrHostPort("192.0.2.1", 443))
+	before := targetDials.Load()
+	conn, err := group.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddr(testDialTarget))
 	if err == nil {
 		conn.Close()
 	}
-	assert.Greater(t, dials.Load(), before, "the group dialed the old outbound, not its replacement")
+	assert.Greater(t, targetDials.Load(), before, "the group dialed the old outbound, not its replacement")
 }
 
 // A group that can't replace a member in place, such as a second auto-select
@@ -211,7 +202,7 @@ func TestReplacedServerIsSwappedIntoGroupsWithoutReplace(t *testing.T) {
 		{Type: lbC.TypeMutableAutoSelect, Tag: AutoSelectTag,
 			Options: &lbO.MutableAutoSelectOutboundOptions{Outbounds: tags, URL: probe.URL}},
 	}, nil)
-	replacement, dials := connectCounter(t, "lantern-1")
+	replacement, _, dials := connectCounters(t, "lantern-1")
 	require.NoError(t, tun.updateOutbounds(servers.ServerList{
 		Servers: []*servers.Server{{Tag: "lantern-1", Type: C.TypeHTTP, IsLantern: true, Options: replacement}},
 	}))
