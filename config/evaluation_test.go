@@ -103,7 +103,7 @@ func TestEvaluationConfigPrivacy(t *testing.T) {
 	defer ch.Stop()
 	debug := filepath.Join(dir, internal.DebugBoxOptionsFileName)
 	require.NoFileExists(t, debug)
-	require.NoError(t, os.WriteFile(debug, []byte(`{"outbounds":[]}`), 0600))
+	require.NoError(t, os.WriteFile(debug, []byte(`{"outbounds":[{"tag":"outbound-eval"}]}`), 0600))
 	reopened := NewConfigHandler(t.Context(), Options{DataPath: dir})
 	reopened.Stop()
 	require.FileExists(t, debug)

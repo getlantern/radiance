@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 
@@ -11,6 +12,30 @@ import (
 
 	"github.com/getlantern/radiance/internal/evalconfig"
 )
+
+func containsEvaluation(data []byte) bool {
+	type options struct {
+		Services []struct {
+			Type string `json:"type"`
+		} `json:"services"`
+	}
+	var debug struct {
+		options
+		Options options `json:"options"`
+	}
+	if json.Unmarshal(data, &debug) != nil {
+		// A truncated dump can still hold a credential.
+		return bytes.Contains(data, []byte(LC.TypeOutboundEval))
+	}
+	for _, opts := range []options{debug.options, debug.Options} {
+		for _, service := range opts.Services {
+			if service.Type == LC.TypeOutboundEval {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // decodeConfig keeps the credential outside config events and generic IPC.
 // An invalid optional service cannot make otherwise usable VPN options fail.

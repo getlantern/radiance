@@ -10,6 +10,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	LC "github.com/getlantern/lantern-box/constant"
+	LO "github.com/getlantern/lantern-box/option"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/service"
@@ -75,18 +76,12 @@ func (t *tunnel) startEvaluation(shared bool) {
 		}
 		defer stop()
 		for ctx.Err() == nil {
-			if shared && settings.Reload() != nil {
-				stop()
-				slog.Warn("Cannot reload evaluation session")
-				select {
-				case <-ctx.Done():
-					return
-				case <-changed:
-				case <-time.After(time.Second):
-				}
-				continue
+			var o LO.OutboundEvalServiceOptions
+			var expires time.Time
+			var state string
+			if !shared || evalconfig.ReloadSession(t.dataPath) {
+				o, expires, state = evalconfig.Load(t.dataPath)
 			}
-			o, expires, state := evalconfig.Load(t.dataPath)
 			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))
 			if o.CountryCode != "" && o.CountryCode != country && country != "" {
 				if requestedCountry != country {

@@ -173,12 +173,41 @@ func seal(key [32]byte) (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
+// ReloadSession checks the persisted identity too: Reload preserves pending
+// writes and treats a missing file as an unchanged in-memory snapshot.
+func ReloadSession(base string) bool {
+	if settings.Reload() != nil {
+		return false
+	}
+	data, err := atomicfile.ReadFile(filepath.Join(base, "settings.json"))
+	if err != nil {
+		return false
+	}
+	var saved struct {
+		ID     json.Number `json:"user_id"`
+		Device string      `json:"device_id"`
+		Token  string      `json:"token"`
+	}
+	if json.Unmarshal(data, &saved) != nil {
+		return false
+	}
+	id, err := saved.ID.Int64()
+	if err != nil || id <= 0 || saved.Device == "" || saved.Token == "" {
+		return false
+	}
+	return RequestSession(saved.ID.String(), saved.Device, saved.Token) == Session()
+}
+
 var storage sync.Mutex
 
 // Save replaces the private handoff only after a successful config response.
 // A nil service is an explicit removal, not a failed fetch or a 304.
 // False means the fetcher must not acknowledge the response validator.
 func Save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServiceOptions) bool {
+	return save(ctx, base, key, o, runtime.GOOS == "android")
+}
+
+func save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServiceOptions, shared bool) bool {
 	dir := directory(base)
 	if dir == "" {
 		return false
@@ -187,14 +216,16 @@ func Save(ctx context.Context, base string, key [32]byte, o *LO.OutboundEvalServ
 	defer storage.Unlock()
 	// Serialize handoffs across Android processes. Reload inside the lock:
 	// a late response from the old account must not replace a newer grant.
-	if runtime.GOOS == "android" {
+	if shared {
 		lock := flock.New(filepath.Join(base, GrantFile+".lock"))
-		locked, err := lock.TryLock()
+		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		locked, err := lock.TryLockContext(wait, 25*time.Millisecond)
 		if err != nil || !locked {
 			return false
 		}
 		defer lock.Unlock()
-		if settings.Reload() != nil {
+		if !ReloadSession(base) {
 			return false
 		}
 	}

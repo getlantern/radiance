@@ -124,7 +124,7 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 		debug := filepath.Join(dir, internal.DebugBoxOptionsFileName)
-		if data, err := os.ReadFile(debug); err == nil && bytes.Contains(data, []byte("outbound-eval")) {
+		if data, err := os.ReadFile(debug); err == nil && containsEvaluation(data) {
 			_ = os.Remove(debug)
 		}
 	}
