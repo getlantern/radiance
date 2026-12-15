@@ -149,11 +149,8 @@ var reviewedFields = map[reflect.Type]map[string]string{
 	reflect.TypeFor[option.WireGuardEndpointOptions](): {
 		"system": "WireGuard interface used by Lantern's desktop servers; executes and writes nothing",
 	},
-	reflect.TypeFor[lbO.DNSEntryConfig]():           {"system": "selects the system DNS resolver"},
-	reflect.TypeFor[lbO.UnboundedOutboundOptions](): {"direct_exit": "Hysteria2 SNI for volunteer direct exits; names no host file or program"},
-	reflect.TypeFor[lbO.OutboundEvalServiceOptions](): {
-		"state_path": "file the service writes; the service registry replaces any config value with the path WithEvalStatePath names",
-	},
+	reflect.TypeFor[lbO.DNSEntryConfig]():                 {"system": "selects the system DNS resolver"},
+	reflect.TypeFor[lbO.UnboundedOutboundOptions]():       {"direct_exit": "Hysteria2 SNI for volunteer direct exits; names no host file or program"},
 	reflect.TypeFor[option.RemoteHTTPSDNSServerOptions](): {"path": "URL path of the DoH request"},
 	reflect.TypeFor[option.HostsDNSServerOptions]():       {"path": "hosts files; read and parsed, never sent"},
 	reflect.TypeFor[option.LocalRuleSet]():                {"path": "rule-set file; read and parsed, never sent"},
@@ -293,6 +290,9 @@ func TestCheckOptions(t *testing.T) {
 		}),
 		"denied outbound": {Outbounds: []option.Outbound{{Type: C.TypeTor}}},
 		"denied service":  {Services: []option.Service{{Type: C.TypeSSMAPI, Options: &option.SSMAPIServiceOptions{}}}},
+		"outbound eval state path": {Services: []option.Service{{Type: "outbound-eval", Tag: "eval",
+			Options: &lbO.OutboundEvalServiceOptions{StatePath: "/etc/cron.d/x"},
+		}}},
 		"openvpn dns server": {DNS: &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 			Servers: []option.DNSServerOptions{{Type: C.DNSTypeOpenVPN, Tag: "openvpn"}},
 		}}},

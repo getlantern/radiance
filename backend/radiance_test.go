@@ -504,7 +504,9 @@ func TestAppendManagedServerOptionsIncludesRetainedLanternServers(t *testing.T) 
 		},
 	}
 
-	appendManagedServerOptions(&options, managed)
+	bOptions := vpn.BoxOptions{Options: options}
+	appendManagedServerOptions(&bOptions, managed)
+	options = bOptions.Options
 
 	assert.Equal(t, []string{
 		"current",

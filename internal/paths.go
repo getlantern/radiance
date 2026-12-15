@@ -7,7 +7,10 @@ import (
 )
 
 const (
-	DebugBoxOptionsFileName    = "debug-box-options.json"
+	DebugBoxOptionsFileName = "debug-box-options.json"
+	// EvalStateFileName names the outbound-eval service's state file in the
+	// data directory. Renaming it orphans the recorded tokens, so a finished
+	// token is handed new work and an unfinished assignment is measured again.
 	EvalStateFileName          = "outbound-eval-state"
 	EvalServiceTag             = "overlay-eval"
 	ConfigFileName             = "config.json"
@@ -20,6 +23,12 @@ const (
 	CrashLogFileName           = "lantern-crash.log"
 	MemoryDumpFileName         = "lantern-memdump.txt"
 )
+
+// DetourServersFileName holds the servers that dial through detours
+// (servers.Server.Detours), apart from ServersFileName so a build from before
+// them, which would build one without its detours and fail the whole box,
+// never reads one.
+const DetourServersFileName = "servers-detours.json"
 
 func DefaultDataPath() string {
 	switch runtime.GOOS {

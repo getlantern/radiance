@@ -157,7 +157,7 @@ func (r *recordingServiceRegistry) Create(_ context.Context, _ log.ContextLogger
 
 func TestServiceRegistrySetsEvalStatePath(t *testing.T) {
 	logger := log.NewNOPFactory().NewLogger("test")
-	fromServer := &lbO.OutboundEvalServiceOptions{Token: "token", StatePath: "/etc/evil"}
+	fromServer := &lbO.OutboundEvalServiceOptions{Token: "token"}
 	statePath := func(ctx context.Context) string {
 		t.Helper()
 		services := &recordingServiceRegistry{}
@@ -171,5 +171,5 @@ func TestServiceRegistrySetsEvalStatePath(t *testing.T) {
 
 	assert.Empty(t, statePath(context.Background()), "a box whose context names no path keeps no state")
 	assert.Equal(t, "/data/eval-state", statePath(WithEvalStatePath(context.Background(), "/data/eval-state")))
-	assert.Equal(t, "/etc/evil", fromServer.StatePath, "the caller's options are left alone")
+	assert.Empty(t, fromServer.StatePath, "the caller's options are left alone")
 }

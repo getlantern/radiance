@@ -52,8 +52,7 @@ var censoredCountries = map[string]struct{}{
 }
 
 // pairingRouteCountryAllowed reports whether this device's country is known
-// and not censored. A country override wins over the saved country, which
-// config updates leave alone while one is set.
+// and not censored.
 func pairingRouteCountryAllowed() bool {
 	c := deviceCountry()
 	if c == "" {

@@ -97,6 +97,10 @@ type Server struct {
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
 	SelectionHistory *SelectionHistory  `json:"selection_history,omitempty"`
+	// Detours are the outbounds this server dials through by detour, deepest
+	// first, so each can be created before the one that names it. They are
+	// built, kept and removed with the server, never selectable themselves.
+	Detours []option.Outbound `json:"detours,omitempty"`
 }
 
 // serverJSON is the on-wire representation of a Server. The Options field is split into
@@ -111,6 +115,7 @@ type serverJSON struct {
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
 	SelectionHistory *SelectionHistory  `json:"selection_history,omitempty"`
+	Detours          []option.Outbound  `json:"detours,omitempty"`
 }
 
 func (s Server) MarshalJSON() ([]byte, error) {
@@ -121,6 +126,7 @@ func (s Server) MarshalJSON() ([]byte, error) {
 		Location:         s.Location,
 		Credentials:      s.Credentials,
 		SelectionHistory: s.SelectionHistory,
+		Detours:          s.Detours,
 	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
@@ -142,6 +148,7 @@ func (s *Server) UnmarshalJSON(data []byte) error {
 	s.Location = sj.Location
 	s.Credentials = sj.Credentials
 	s.SelectionHistory = sj.SelectionHistory
+	s.Detours = sj.Detours
 	if sj.Outbound != nil {
 		s.Options = *sj.Outbound
 	} else if sj.Endpoint != nil {
@@ -163,13 +170,25 @@ func (s *Server) Clone() *Server {
 		}
 		cp.SelectionHistory = &h
 	}
+	cp.Detours = slices.Clone(s.Detours)
 	return &cp
 }
 
 // CheckHostAccess returns an error wrapping [hostaccess.ErrDenied] if the
 // server's options would let it act on the host beyond making network
 // connections.
+//
+// It also checks the server's detours are its own (CheckDetours): every path
+// that takes a server in runs this.
 func (s *Server) CheckHostAccess() error {
+	if err := s.CheckDetours(); err != nil {
+		return err
+	}
+	for _, d := range s.Detours {
+		if err := hostaccess.CheckOutbound(d); err != nil {
+			return err
+		}
+	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
 		return hostaccess.CheckOutbound(opts)
@@ -232,7 +251,14 @@ type Manager struct {
 
 	logger      *slog.Logger
 	serversFile string
-	httpClient  *http.Client
+	// detourServersFile holds the servers with Detours (see
+	// internal.DetourServersFileName).
+	detourServersFile string
+	// detourFileUnread is set when detourServersFile exists but couldn't be
+	// read: saves then leave it alone, rather than replace servers this
+	// process never saw.
+	detourFileUnread bool
+	httpClient       *http.Client
 
 	// regCtx holds the sing-box registries and should not be mutated after
 	// initialization. It is used for JSON marshalling/unmarshalling of server
@@ -249,9 +275,10 @@ type Manager struct {
 // Manager plus an error describing what was dropped.
 func NewManager(dataPath string, logger *slog.Logger) (*Manager, error) {
 	mgr := &Manager{
-		servers:     make(map[string]*Server),
-		serversFile: filepath.Join(dataPath, internal.ServersFileName),
-		logger:      logger,
+		servers:           make(map[string]*Server),
+		serversFile:       filepath.Join(dataPath, internal.ServersFileName),
+		detourServersFile: filepath.Join(dataPath, internal.DetourServersFileName),
+		logger:            logger,
 		// Use the bypass proxy dialer to route requests outside the VPN tunnel.
 		// This client is only used to access private servers the user has created.
 		httpClient: retryableHTTPClient(logger).StandardClient(),
@@ -532,10 +559,19 @@ func (m *Manager) saveServers() error {
 	m.access.RLock()
 	rlockWait := time.Since(marshalStart)
 	servers := make([]*Server, 0, len(m.servers))
+	var detoured []*Server
 	for _, srv := range m.servers {
-		servers = append(servers, srv)
+		if len(srv.Detours) > 0 {
+			detoured = append(detoured, srv)
+		} else {
+			servers = append(servers, srv)
+		}
 	}
 	buf, err := json.MarshalContext(m.regContext(), servers)
+	var detouredBuf []byte
+	if err == nil {
+		detouredBuf, err = json.MarshalContext(m.regContext(), detoured)
+	}
 	m.access.RUnlock()
 	marshalDur := time.Since(marshalStart) - rlockWait
 	if err != nil {
@@ -543,7 +579,20 @@ func (m *Manager) saveServers() error {
 	}
 
 	writeStart := time.Now()
-	werr := atomicfile.WriteFile(m.serversFile, buf, fileperm.File)
+	// The detoured servers first, and loadDetourServers lets them win, so a
+	// server that gained detours is kept in its newer form after a crash
+	// between the writes. One that lost them is in neither file after such a
+	// crash; only a config sets Detours, and the next one offers it again.
+	var werr error
+	if !m.detourFileUnread {
+		werr = atomicfile.WriteFile(m.detourServersFile, detouredBuf, fileperm.File)
+	} else if len(detoured) > 0 {
+		m.logger.Warn("Not saving servers with detours: their file couldn't be read at startup",
+			"file", m.detourServersFile, "count", len(detoured))
+	}
+	if werr == nil {
+		werr = atomicfile.WriteFile(m.serversFile, buf, fileperm.File)
+	}
 	writeDur := time.Since(writeStart)
 
 	total := time.Since(start)
@@ -595,6 +644,25 @@ const (
 // It returns a non-nil error enumerating any skipped entries (or a wholly
 // unparseable file); the in-memory state is still valid when it does.
 func (m *Manager) loadServers() error {
+	// The detour file first, so the main file's copy of a server never
+	// replaces its copy (putLoaded), and a legacy main file's migration, which
+	// saves, writes the detoured servers back rather than dropping them.
+	detourErr := m.loadDetourServers()
+	return errors.Join(m.loadMainServers(), detourErr)
+}
+
+// putLoaded stores a server read from disk, unless it would replace a copy
+// with detours by one without: the detour file is read first, and its copy is
+// the newer (see saveServers). It takes no lock: loading runs before the
+// manager is shared.
+func (m *Manager) putLoaded(srv *Server) {
+	if cur, ok := m.servers[srv.Tag]; ok && len(cur.Detours) > 0 && len(srv.Detours) == 0 {
+		return
+	}
+	m.servers[srv.Tag] = srv
+}
+
+func (m *Manager) loadMainServers() error {
 	rawServersFile, err := atomicfile.ReadFile(m.serversFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // file doesn't exist
@@ -610,8 +678,25 @@ func (m *Manager) loadServers() error {
 	if rawServersFile[0] == '[' {
 		return m.loadServerList(rawServersFile)
 	}
-
 	return m.loadOldFormat(rawServersFile)
+}
+
+// loadDetourServers loads the servers with Detours over any under the same
+// tag from the main file: saveServers writes this file first, so its copy is
+// the newer.
+func (m *Manager) loadDetourServers() error {
+	buf, err := atomicfile.ReadFile(m.detourServersFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		m.detourFileUnread = true
+		return fmt.Errorf("read servers file %q: %w", m.detourServersFile, err)
+	}
+	if buf = bytes.TrimSpace(buf); len(buf) == 0 {
+		return nil
+	}
+	return m.loadServerList(buf)
 }
 
 // loadServerList handles the current array-based on-disk format and salvages
@@ -635,7 +720,7 @@ func (m *Manager) loadServerList(buf []byte) error {
 			skippedErrors = append(skippedErrors, fmt.Errorf("server %q: %w", srv.Tag, err))
 			continue
 		}
-		m.servers[srv.Tag] = srv.WithTLSVerification()
+		m.putLoaded(srv.WithTLSVerification())
 	}
 
 	if len(skippedErrors) > 0 {
@@ -671,7 +756,7 @@ func (m *Manager) loadOldFormat(buf []byte) error {
 			deniedErrors = append(deniedErrors, fmt.Errorf("server %q: %w", srv.Tag, err))
 			return
 		}
-		m.servers[srv.Tag] = srv.WithTLSVerification()
+		m.putLoaded(srv.WithTLSVerification())
 	}
 	for group, opts := range old {
 		isLantern := group == modeLantern

@@ -104,8 +104,7 @@ type evalStatePathKey struct{}
 
 // WithEvalStatePath returns ctx under which outbound-eval services keep their
 // state at path, which must be absolute or empty. Those built under a context
-// without one keep none, whatever their options name: the service writes that
-// file, so the device chooses where it goes, never the server.
+// without one keep none.
 func WithEvalStatePath(ctx context.Context, path string) context.Context {
 	return context.WithValue(ctx, evalStatePathKey{}, path)
 }
