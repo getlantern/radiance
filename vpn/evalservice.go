@@ -79,8 +79,15 @@ func (t *tunnel) startEvaluation(shared bool) {
 			var o LO.OutboundEvalServiceOptions
 			var expires time.Time
 			var state string
+			var wake <-chan time.Time
 			if !shared || evalconfig.ReloadSession(t.dataPath) {
 				o, expires, state = evalconfig.Load(t.dataPath)
+				if !expires.IsZero() {
+					wake = time.After(max(time.Until(expires), 0))
+				}
+			} else {
+				// A transient read failure need not be followed by a file event.
+				wake = time.After(time.Second)
 			}
 			country := strings.ToUpper(settings.GetString(settings.CountryCodeKey))
 			if o.CountryCode != "" && o.CountryCode != country && country != "" {
@@ -106,10 +113,6 @@ func (t *tunnel) startEvaluation(shared bool) {
 					}
 				}
 			}
-			var expiry <-chan time.Time
-			if !expires.IsZero() {
-				expiry = time.After(max(time.Until(expires), 0))
-			}
 		wait:
 			for {
 				select {
@@ -117,7 +120,7 @@ func (t *tunnel) startEvaluation(shared bool) {
 					return
 				case <-changed:
 					break wait
-				case <-expiry:
+				case <-wake:
 					break wait
 				case e, ok := <-files:
 					if !ok {

@@ -3,6 +3,7 @@
 package evalconfig
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,10 +39,30 @@ func TestSharedWithdrawal(t *testing.T) {
 
 	lock := flock.New(filepath.Join(base, GrantFile+".lock"))
 	require.NoError(t, lock.Lock())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan bool, 1)
+	go func() { done <- save(ctx, base, RequestSession("456", "device", "new"), nil, true) }()
+	select {
+	case saved := <-done:
+		require.False(t, saved)
+		require.FileExists(t, grant)
+	case <-time.After(time.Second):
+		_ = lock.Unlock()
+		t.Fatal("cancellation did not interrupt the contended lock")
+	}
+
 	released := make(chan error, 1)
 	time.AfterFunc(100*time.Millisecond, func() { released <- lock.Unlock() })
 	require.True(t, save(t.Context(), base, RequestSession("456", "device", "new"), nil, true))
 	require.NoError(t, <-released)
+	require.NoFileExists(t, grant)
+
+	require.NoError(t, os.WriteFile(grant, []byte("current"), 0600))
+	require.NoError(t, settings.Clear(settings.UserIDKey, settings.TokenKey))
+	require.False(t, save(t.Context(), base, old, nil, true))
+	require.FileExists(t, grant)
+	require.True(t, save(t.Context(), base, [32]byte{}, nil, true))
 	require.NoFileExists(t, grant)
 }
 

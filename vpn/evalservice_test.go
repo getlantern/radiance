@@ -136,6 +136,12 @@ func TestEvaluationSharedHandoff(t *testing.T) {
 		}, 5*time.Second, 10*time.Millisecond)
 	}
 	wait(true)
+	// Recover from an unavailable settings reader without another event.
+	settings.Reset()
+	events.Emit(evalconfig.Changed{})
+	wait(false)
+	require.NoError(t, settings.InitSettings(dir))
+	wait(true)
 	path := filepath.Join(dir, "settings.json")
 	snapshot, err := os.ReadFile(path)
 	require.NoError(t, err)

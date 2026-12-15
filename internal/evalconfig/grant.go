@@ -191,6 +191,11 @@ func ReloadSession(base string) bool {
 	if json.Unmarshal(data, &saved) != nil {
 		return false
 	}
+	// ClearUser deletes both fields. Only a matching logged-out writer
+	// can withdraw the previous grant; a stale authenticated response cannot.
+	if saved.ID == "" && saved.Token == "" {
+		return settings.GetInt64(settings.UserIDKey) == 0 && settings.GetString(settings.TokenKey) == ""
+	}
 	id, err := saved.ID.Int64()
 	if err != nil || id <= 0 || saved.Device == "" || saved.Token == "" {
 		return false

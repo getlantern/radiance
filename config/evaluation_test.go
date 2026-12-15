@@ -103,6 +103,12 @@ func TestEvaluationConfigPrivacy(t *testing.T) {
 	defer ch.Stop()
 	debug := filepath.Join(dir, internal.DebugBoxOptionsFileName)
 	require.NoFileExists(t, debug)
+	flat := `{"services":[{"type":"outbound-eval","token":"` + canary + `"}]}`
+	for _, dump := range []string{flat, flat[:len(flat)-2]} {
+		require.NoError(t, os.WriteFile(debug, []byte(dump), 0600))
+		NewConfigHandler(t.Context(), Options{DataPath: dir}).Stop()
+		require.NoFileExists(t, debug)
+	}
 	require.NoError(t, os.WriteFile(debug, []byte(`{"outbounds":[{"tag":"outbound-eval"}]}`), 0600))
 	reopened := NewConfigHandler(t.Context(), Options{DataPath: dir})
 	reopened.Stop()
