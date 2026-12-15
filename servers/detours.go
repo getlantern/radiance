@@ -71,6 +71,9 @@ func WithDetours(o option.Outbound, byTag map[string]option.Outbound) (option.Ou
 		if cp.Tag, err = contentTag(ctx, d.Tag, cp); err != nil {
 			return o, nil, fmt.Errorf("outbound %q: detour %q: %w", o.Tag, d.Tag, err)
 		}
+		if cp.Tag == o.Tag {
+			return o, nil, fmt.Errorf("outbound %q: has its own detour's tag", o.Tag)
+		}
 		next = cp.Tag
 		detours = append(detours, cp)
 	}
@@ -145,6 +148,9 @@ func (s *Server) CheckDetours() error {
 		}
 		if d.Tag != want {
 			return fmt.Errorf("server %q: detour %q isn't tagged by its content", s.Tag, d.Tag)
+		}
+		if d.Tag == out.Tag || d.Tag == s.Tag {
+			return fmt.Errorf("server %q: has its own detour's tag", s.Tag)
 		}
 		next = d.Tag
 	}

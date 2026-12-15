@@ -294,3 +294,16 @@ func TestUserServersCantUseDetourTags(t *testing.T) {
 	err = mgr.AddServers(ServerList{Servers: []*Server{{Tag: detours[0].Tag, Type: C.TypeHTTP, Options: httpOut(detours[0].Tag, "")}}}, false)
 	assert.ErrorIs(t, err, ErrReservedTag)
 }
+
+// A server can't carry a detour under its own tag: the two couldn't both be
+// in a box.
+func TestServerUnderItsDetoursTag(t *testing.T) {
+	pool := byTag(glamourOut("g", `{}`, ""))
+	_, detours, err := WithDetours(httpOut("p", "g"), pool)
+	require.NoError(t, err)
+	h := detours[0].Tag
+	_, _, err = WithDetours(httpOut(h, "g"), pool)
+	assert.Error(t, err, "a server tagged like its detour was given one")
+	self := &Server{Tag: h, Options: httpOut(h, h), Detours: detours}
+	assert.Error(t, self.CheckDetours())
+}
