@@ -2324,14 +2324,27 @@ func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Ser
 	options.Outbounds = slices.Clone(options.Outbounds)
 	bOptions.NonSelectableOutbounds = slices.Clone(bOptions.NonSelectableOutbounds)
 	existingTags := optionTagSet(*options)
+	// Tags of the detours added here: a tag names a detour's content, so
+	// another server's detour under it is the same one.
+	detourTags := make(map[string]bool)
 	for _, srv := range managed {
-		// A server's detours go in with it, and stay out of the groups.
+		// A server's detours go in with it, and stay out of the groups. One
+		// whose detour tag something else already holds is left out, rather
+		// than dial through that.
+		if slices.ContainsFunc(srv.Detours, func(d option.Outbound) bool {
+			_, exists := existingTags[d.Tag]
+			return exists && !detourTags[d.Tag]
+		}) {
+			slog.Warn("Leaving out server whose detour tag another outbound holds", "tag", srv.Tag)
+			continue
+		}
 		for _, d := range srv.Detours {
-			if _, exists := existingTags[d.Tag]; exists {
+			if detourTags[d.Tag] {
 				continue
 			}
 			options.Outbounds = append(options.Outbounds, d)
 			existingTags[d.Tag] = struct{}{}
+			detourTags[d.Tag] = true
 			bOptions.ServerDetours = append(bOptions.ServerDetours, d.Tag)
 		}
 		switch opts := srv.Options.(type) {

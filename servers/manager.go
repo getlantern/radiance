@@ -586,6 +586,9 @@ func (m *Manager) saveServers() error {
 	var werr error
 	if !m.detourFileUnread {
 		werr = atomicfile.WriteFile(m.detourServersFile, detouredBuf, fileperm.File)
+	} else if len(detoured) > 0 {
+		m.logger.Warn("Not saving servers with detours: their file couldn't be read at startup",
+			"file", m.detourServersFile, "count", len(detoured))
 	}
 	if werr == nil {
 		werr = atomicfile.WriteFile(m.serversFile, buf, fileperm.File)

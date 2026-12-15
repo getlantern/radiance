@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -264,8 +265,8 @@ func TestCheckDetours(t *testing.T) {
 // A detour file that exists but can't be read is left alone by saves, so a
 // legacy main file's migration doesn't replace servers it never read.
 func TestUnreadableDetourFileIsNotOverwritten(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root reads any file")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("the file stays readable: mode bits don't stop reads on Windows, nor for root")
 	}
 	dir := t.TempDir()
 	detourFile := filepath.Join(dir, internal.DetourServersFileName)

@@ -181,3 +181,26 @@ func TestDetourRefreshWhenShapingEnds(t *testing.T) {
 	assert.True(t, detoursChanged(direct, shaped))
 	assert.False(t, detoursChanged(direct, direct))
 }
+
+// A server whose detour tag another outbound already holds is left out of the
+// box, rather than dial through that outbound.
+func TestAppendManagedServerOptionsRefusesATakenDetourTag(t *testing.T) {
+	out, detours, err := servers.WithDetours(proxyVia("shaped", "g"),
+		map[string]option.Outbound{"g": glamourDetour("g", `{}`)})
+	require.NoError(t, err)
+	shaped := &servers.Server{Tag: "shaped", Type: sbC.TypeHTTP, IsLantern: true, Options: out, Detours: detours}
+	twin := &servers.Server{Tag: "twin", Type: sbC.TypeHTTP, IsLantern: true,
+		Options: func() option.Outbound { o := out; o.Tag = "twin"; return o }(), Detours: detours}
+	impostor := proxyVia(detours[0].Tag, "")
+
+	bOptions := vpn.BoxOptions{Options: option.Options{Outbounds: []option.Outbound{impostor}}}
+	appendManagedServerOptions(&bOptions, []*servers.Server{shaped})
+	assert.Equal(t, []string{detours[0].Tag}, outboundTags(bOptions.Options.Outbounds), "the server was let in to dial through another outbound")
+	assert.Empty(t, bOptions.ServerDetours)
+
+	bOptions = vpn.BoxOptions{}
+	appendManagedServerOptions(&bOptions, []*servers.Server{shaped, twin})
+	assert.ElementsMatch(t, []string{detours[0].Tag, "shaped", "twin"}, outboundTags(bOptions.Options.Outbounds),
+		"two servers share one detour")
+	assert.Equal(t, []string{detours[0].Tag}, bOptions.ServerDetours)
+}
