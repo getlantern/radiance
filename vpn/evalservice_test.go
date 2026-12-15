@@ -91,7 +91,7 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	client := NewVPNClient(dir, nil, nil)
 	t.Cleanup(func() { require.NoError(t, client.Disconnect()) })
-	manager := connectEvalTunnel(t, client, dir, "nl")
+	manager := connectEvalTunnel(t, client, dir, " nl ")
 	get := func() adapter.Service { s, _ := manager.Get(internal.EvalServiceTag); return s }
 	require.Nil(t, get())
 
@@ -122,11 +122,13 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	require.Nil(t, get())
 	require.True(t, client.SetEvaluationCountry("RU"))
 	require.Nil(t, get())
-	require.False(t, client.SetEvaluationCountry("NL"))
+	require.False(t, client.SetEvaluationCountry(" nl "))
 	require.NotNil(t, get())
 
 	require.NoError(t, client.Disconnect())
-	manager = connectEvalTunnel(t, client, dir, "NL")
+	require.True(t, client.SetEvaluationCountry("RU"))
+	require.False(t, client.SetEvaluationCountry("NL"))
+	manager = connectEvalTunnel(t, client, dir, "RU")
 	require.NotNil(t, get())
 	client.SetEvaluation(nil)
 	require.Nil(t, get())

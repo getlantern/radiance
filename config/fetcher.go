@@ -48,13 +48,14 @@ type Fetcher interface {
 
 // fetcher is responsible for fetching the configuration from the server.
 type fetcher struct {
-	lastModified time.Time
-	userID       int64
-	locale       string
-	etag         string
-	baseURL      string
-	apiClient    *account.Client
-	httpClient   *http.Client
+	lastModified  time.Time
+	userID        int64
+	locale        string
+	etag          string
+	unconditional bool
+	baseURL       string
+	apiClient     *account.Client
+	httpClient    *http.Client
 
 	hasGlobalIPv6 func() bool
 }
@@ -149,6 +150,9 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	}
 	result.userID = userID
 	result.retainEvaluation = headers.Get("X-Lantern-Eval-Retain") == "1"
+	// The body hash cannot distinguish a pause from a withdrawal with
+	// the same VPN config. Fetch the next disposition unconditionally.
+	f.unconditional = result.retainEvaluation
 	f.etag = headers.Get("ETag")
 	f.lastModified, err = http.ParseTime(headers.Get("Last-Modified"))
 	if err != nil {
@@ -222,11 +226,13 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 		req.Header.Set("X-Lantern-Feature-Override", val)
 	}
 
-	if !f.lastModified.IsZero() {
-		req.Header.Set("If-Modified-Since", f.lastModified.UTC().Format(http.TimeFormat))
-	}
-	if f.etag != "" {
-		req.Header.Set("If-None-Match", f.etag)
+	if !f.unconditional {
+		if !f.lastModified.IsZero() {
+			req.Header.Set("If-Modified-Since", f.lastModified.UTC().Format(http.TimeFormat))
+		}
+		if f.etag != "" {
+			req.Header.Set("If-None-Match", f.etag)
+		}
 	}
 
 	resp, err := f.httpClient.Do(req)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	lbO "github.com/getlantern/lantern-box/option"
@@ -67,9 +68,11 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	}
 	require.NoError(t, fetch(206, `{}`, paused, `"two"`, "1", modified, `"one"`))
 	require.NotNil(t, current)
+	require.Equal(t, paused, f.lastModified.Format(http.TimeFormat))
+	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
+	require.Nil(t, current)
 	before := time.Now()
 	require.NoError(t, fetch(200, `{}`, "", "", "", paused, `"two"`))
-	require.Nil(t, current)
 	require.False(t, f.lastModified.Before(before))
 	require.NoError(t, fetch(200, grant, modified, `"three"`, "", f.lastModified.Format(http.TimeFormat), ""))
 	require.NotNil(t, current)
@@ -111,6 +114,26 @@ func TestRefreshWakesExistingPollLoop(t *testing.T) {
 	release <- struct{}{}
 	<-done
 	require.EqualValues(t, 2, f.calls.Load())
+}
+
+func TestRefreshInterruptsRetryBackoff(t *testing.T) {
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.InitSettings(t.TempDir()))
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		close(release)
+		f := &BlockingFetcher{release: release, err: io.ErrUnexpectedEOF}
+		ch := NewConfigHandler(t.Context(), Options{DataPath: t.TempDir()})
+		defer ch.Stop()
+		ch.ftr = f
+		go ch.fetchLoop(time.Hour)
+		synctest.Wait()
+		require.EqualValues(t, 1, f.calls.Load())
+		ch.RequestRefresh()
+		synctest.Wait()
+		require.EqualValues(t, 2, f.calls.Load())
+	})
 }
 
 func TestMalformedEvaluationDoesNotBreakVPN(t *testing.T) {

@@ -294,7 +294,7 @@ func (ch *ConfigHandler) fetchLoop(defaultPollInterval time.Duration) {
 	for {
 		if err := ch.fetchConfig(); err != nil {
 			ch.logger.Error("Failed to fetch config. Retrying", "error", err)
-			backoff.Wait(ch.ctx)
+			backoff.WaitOn(ch.ctx, ch.refresh)
 			if ch.ctx.Err() != nil {
 				return
 			}

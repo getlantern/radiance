@@ -323,7 +323,10 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 		err := t.start(ctx, options, c.boxPlatform, isRestart)
 		if err == nil {
 			c.setTunnelLocked(t)
-			c.evaluation.country = strings.ToUpper(boxOptions.CountryCode)
+			// A country update can arrive while Connect waits for offline tests.
+			if !c.evaluation.countryUpdated {
+				c.evaluation.country = strings.ToUpper(strings.TrimSpace(boxOptions.CountryCode))
+			}
 			c.applyEvaluationLocked()
 			if err := c.restoreReverseLocked(); err != nil {
 				// The error can name a reverse tag or the portal's port.
