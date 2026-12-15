@@ -92,6 +92,10 @@ type tunnel struct {
 	// sweepDetoursLocked removes each once nothing dials through it.
 	detourTags           map[string]struct{}
 	initialServerDetours []string
+	// draining holds the tags removeOutboundsLocked queued for teardown that
+	// the outbound manager may still hold: until the queue removes one, it
+	// still depends on its detour.
+	draining map[string]struct{}
 	initialMode          string
 
 	// memoryMonitor starts during tunnel init in visibility-only mode.
@@ -1273,6 +1277,10 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 			errs = append(errs, err)
 		} else {
 			t.optsMap.Delete(tag)
+			if t.draining == nil {
+				t.draining = make(map[string]struct{})
+			}
+			t.draining[tag] = struct{}{}
 			removed = append(removed, tag)
 		}
 	}
@@ -1469,10 +1477,26 @@ func (t *tunnel) sweepDetoursLocked() {
 	}
 }
 
-// dependedOnLocked reports whether any outbound dials through tag by detour.
+// dependedOnLocked reports whether any outbound the tunnel tracks, or has
+// queued for teardown, dials through tag by detour. It looks each up by tag:
+// the manager's Outbounds returns its own slice, which the removal queue
+// reorders without t.outboundMu. Outbounds are only added under
+// t.outboundMu, so none can start depending on tag before the caller acts on
+// the answer. The caller must hold t.outboundMu.
 func (t *tunnel) dependedOnLocked(tag string) bool {
-	for _, o := range t.outboundMgr.Outbounds() {
-		if slices.Contains(o.Dependencies(), tag) {
+	dependsOn := func(other string) bool {
+		o, ok := t.outboundMgr.Outbound(other)
+		return ok && slices.Contains(o.Dependencies(), tag)
+	}
+	for other := range t.draining {
+		if _, ok := t.outboundMgr.Outbound(other); !ok {
+			delete(t.draining, other)
+		} else if dependsOn(other) {
+			return true
+		}
+	}
+	for other := range t.optsMap.Iter() {
+		if dependsOn(other) {
 			return true
 		}
 	}

@@ -129,3 +129,21 @@ func tags(os []option.Outbound) []string {
 	}
 	return ts
 }
+
+// A server with detours is stored so a reader from before Detours sees a
+// server with no options, and skips it, rather than one naming a detour it
+// would build without.
+func TestServerWithDetoursHidesItsOutboundFromOlderReaders(t *testing.T) {
+	out, detours, err := WithDetours(httpOut("proxy", "g"), byTag(glamourOut("g", `{}`, "")))
+	require.NoError(t, err)
+	b, err := json.Marshal(&Server{Tag: "proxy", Type: C.TypeHTTP, IsLantern: true, Options: out, Detours: detours})
+	require.NoError(t, err)
+	var older map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(b, &older))
+	assert.NotContains(t, older, "outbound", "an older reader would build this outbound")
+	assert.NotContains(t, older, "endpoint")
+
+	plain, err := json.Marshal(&Server{Tag: "p", Type: C.TypeHTTP, IsLantern: true, Options: httpOut("p", "")})
+	require.NoError(t, err)
+	assert.Contains(t, string(plain), `"outbound"`, "a server without detours is stored as before")
+}

@@ -107,10 +107,15 @@ type Server struct {
 // explicit Outbound/Endpoint fields so that the sing-box context-aware JSON marshaler can
 // properly serialize/deserialize the typed options (e.g. SamizdatOutboundOptions).
 type serverJSON struct {
-	Tag              string             `json:"tag"`
-	Type             string             `json:"type"`
-	IsLantern        bool               `json:"isLantern"`
-	Outbound         *option.Outbound   `json:"outbound,omitempty"`
+	Tag       string           `json:"tag"`
+	Type      string           `json:"type"`
+	IsLantern bool             `json:"isLantern"`
+	Outbound  *option.Outbound `json:"outbound,omitempty"`
+	// DetourOutbound holds the outbound of a server with Detours instead of
+	// Outbound. It names a detour tag only this version builds, so a reader
+	// from before Detours, which would build the outbound without it and fail
+	// the whole box, sees a server with no options and skips it.
+	DetourOutbound   *option.Outbound   `json:"detour_outbound,omitempty"`
 	Endpoint         *option.Endpoint   `json:"endpoint,omitempty"`
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
@@ -130,7 +135,11 @@ func (s Server) MarshalJSON() ([]byte, error) {
 	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
-		sj.Outbound = &opts
+		if len(s.Detours) > 0 {
+			sj.DetourOutbound = &opts
+		} else {
+			sj.Outbound = &opts
+		}
 	case option.Endpoint:
 		sj.Endpoint = &opts
 	}
@@ -151,6 +160,8 @@ func (s *Server) UnmarshalJSON(data []byte) error {
 	s.Detours = sj.Detours
 	if sj.Outbound != nil {
 		s.Options = *sj.Outbound
+	} else if sj.DetourOutbound != nil {
+		s.Options = *sj.DetourOutbound
 	} else if sj.Endpoint != nil {
 		s.Options = *sj.Endpoint
 	}

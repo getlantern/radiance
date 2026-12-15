@@ -1603,16 +1603,20 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 	}
 	// A helper's tag is stable per pairing and route while the credentials in
 	// its options rotate, so a known helper tag with new options replaces the
-	// stored server. Other known tags keep the server first offered.
+	// stored server. So does a server with detours whose options changed: its
+	// detour tag names the detour's content (servers.WithDetours), so a new
+	// shaping spec under the same tags arrives as new options. Other known
+	// tags keep the server first offered.
 	var refreshed []*servers.Server
 	offeredTags := make(map[string]struct{}, len(list.Servers))
 	list.Servers = slices.DeleteFunc(list.Servers, func(srv *servers.Server) bool {
 		if _, exists := existingTags[srv.Tag]; exists {
 			offeredTags[srv.Tag] = struct{}{}
 			if stored, found := r.srvManager.GetServerByTag(srv.Tag); found &&
-				stored.IsLantern && lbA.IsHelperTag(srv.Tag) && !r.srvManager.HasOptions(srv) {
+				stored.IsLantern && (lbA.IsHelperTag(srv.Tag) || len(srv.Detours) > 0 || len(stored.Detours) > 0) &&
+				!r.srvManager.HasOptions(srv) {
 				if err := srv.CheckHostAccess(); err != nil {
-					slog.Warn("Not refreshing helper server whose options grant host access", "tag", srv.Tag, "error", err)
+					slog.Warn("Not refreshing server whose options grant host access", "tag", srv.Tag, "error", err)
 					return true
 				}
 				refresh := srv.Clone()
@@ -2310,20 +2314,20 @@ func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Ser
 	bOptions.NonSelectableOutbounds = slices.Clone(bOptions.NonSelectableOutbounds)
 	existingTags := optionTagSet(*options)
 	for _, srv := range managed {
+		// A server's detours go in with it, and stay out of the groups.
+		for _, d := range srv.Detours {
+			if _, exists := existingTags[d.Tag]; exists {
+				continue
+			}
+			options.Outbounds = append(options.Outbounds, d)
+			existingTags[d.Tag] = struct{}{}
+			bOptions.ServerDetours = append(bOptions.ServerDetours, d.Tag)
+		}
 		switch opts := srv.Options.(type) {
 		case option.Outbound:
 			tag := opts.Tag
 			if tag == "" {
 				continue
-			}
-			// A server's detours go in before it, and stay out of the groups.
-			for _, d := range srv.Detours {
-				if _, exists := existingTags[d.Tag]; exists {
-					continue
-				}
-				options.Outbounds = append(options.Outbounds, d)
-				existingTags[d.Tag] = struct{}{}
-				bOptions.ServerDetours = append(bOptions.ServerDetours, d.Tag)
 			}
 			if _, exists := existingTags[tag]; exists {
 				// The config's copy of a server with detours dials through the

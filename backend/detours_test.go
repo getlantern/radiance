@@ -94,3 +94,40 @@ func TestAppendManagedServerOptionsAddsDetours(t *testing.T) {
 	assert.Equal(t, cfgOutbounds, cfg.Options.Outbounds, "the config's outbounds were changed")
 	assert.Equal(t, []string{"glamour-1"}, cfg.NonSelectableOutbounds)
 }
+
+// A server whose detour's options change under the same tags is refreshed,
+// as a helper is, so the new shaping spec reaches the client: its detour tag
+// names the detour's content, so it arrives as new options.
+func TestConfigUpdateRefreshesAServerWhoseDetourChanged(t *testing.T) {
+	r := newPersonalProxiesBackend(t)
+	offer := func(spec string) *servers.Server {
+		return serverListFromConfig(&config.Config{
+			Options: option.Options{Outbounds: []option.Outbound{
+				proxyVia("shaped", "glamour-1"), glamourDetour("glamour-1", spec),
+			}},
+			NonSelectableOutbounds: []string{"glamour-1"},
+		}).Servers[0]
+	}
+	first, second := offer(`{"rules":[1]}`), offer(`{"rules":[2]}`)
+	require.NotEqual(t, first.Detours[0].Tag, second.Detours[0].Tag)
+
+	require.NoError(t, r.updateServers(servers.ServerList{Servers: []*servers.Server{first}}, true))
+	require.NoError(t, r.updateServers(servers.ServerList{Servers: []*servers.Server{second}}, true))
+	stored, ok := r.srvManager.GetServerByTag("shaped")
+	require.True(t, ok)
+	require.Len(t, stored.Detours, 1)
+	assert.Equal(t, second.Detours[0].Tag, stored.Detours[0].Tag, "the new spec was not stored")
+	assert.Equal(t, second.Detours[0].Tag, servers.DetourOf(stored.Options.(option.Outbound)))
+}
+
+// An endpoint server's detours go into the box too.
+func TestAppendManagedServerOptionsAddsEndpointDetours(t *testing.T) {
+	d := glamourDetour("g~0123456789ab", `{}`)
+	ep := &servers.Server{Tag: "wg", Type: "wireguard", IsLantern: true,
+		Options: option.Endpoint{Tag: "wg", Type: "wireguard"}, Detours: []option.Outbound{d}}
+	bOptions := vpn.BoxOptions{}
+	appendManagedServerOptions(&bOptions, []*servers.Server{ep})
+	assert.Equal(t, []string{d.Tag}, bOptions.ServerDetours)
+	require.Len(t, bOptions.Options.Outbounds, 1)
+	assert.Equal(t, d.Tag, bOptions.Options.Outbounds[0].Tag)
+}

@@ -203,3 +203,22 @@ func TestDetoursFor(t *testing.T) {
 	assert.Equal(t, []string{"plain", "a", "b", "e"}, tags(kept))
 	assert.Equal(t, []string{"g1", "g2"}, tags(via), "each pool detour once, chains followed, unused and tested ones left out")
 }
+
+// A server queued for teardown still depends on its detour until the queue
+// removes it, so the sweep keeps the detour meanwhile.
+func TestSweepKeepsDetoursOfDrainingServers(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	detour := O.Outbound{Type: C.TypeDirect, Tag: "via~0123456789ab", Options: &O.DirectOutboundOptions{}}
+	srv := &servers.Server{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true,
+		Options: httpVia("shaped", detour.Tag), Detours: []O.Outbound{detour}}
+	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
+
+	tun.outboundMu.Lock()
+	defer tun.outboundMu.Unlock()
+	// As removeOutboundsLocked leaves it before the queue has run.
+	tun.optsMap.Delete("shaped")
+	tun.draining = map[string]struct{}{"shaped": {}}
+	tun.sweepDetoursLocked()
+	_, found := tun.outboundMgr.Outbound(detour.Tag)
+	assert.True(t, found, "swept while a draining server still dials through it")
+}
