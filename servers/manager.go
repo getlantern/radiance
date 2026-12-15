@@ -107,15 +107,10 @@ type Server struct {
 // explicit Outbound/Endpoint fields so that the sing-box context-aware JSON marshaler can
 // properly serialize/deserialize the typed options (e.g. SamizdatOutboundOptions).
 type serverJSON struct {
-	Tag       string           `json:"tag"`
-	Type      string           `json:"type"`
-	IsLantern bool             `json:"isLantern"`
-	Outbound  *option.Outbound `json:"outbound,omitempty"`
-	// DetourOutbound holds the outbound of a server with Detours instead of
-	// Outbound. It names a detour tag only this version builds, so a reader
-	// from before Detours, which would build the outbound without it and fail
-	// the whole box, sees a server with no options and skips it.
-	DetourOutbound   *option.Outbound   `json:"detour_outbound,omitempty"`
+	Tag              string             `json:"tag"`
+	Type             string             `json:"type"`
+	IsLantern        bool               `json:"isLantern"`
+	Outbound         *option.Outbound   `json:"outbound,omitempty"`
 	Endpoint         *option.Endpoint   `json:"endpoint,omitempty"`
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
@@ -135,11 +130,7 @@ func (s Server) MarshalJSON() ([]byte, error) {
 	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
-		if len(s.Detours) > 0 {
-			sj.DetourOutbound = &opts
-		} else {
-			sj.Outbound = &opts
-		}
+		sj.Outbound = &opts
 	case option.Endpoint:
 		sj.Endpoint = &opts
 	}
@@ -160,8 +151,6 @@ func (s *Server) UnmarshalJSON(data []byte) error {
 	s.Detours = sj.Detours
 	if sj.Outbound != nil {
 		s.Options = *sj.Outbound
-	} else if sj.DetourOutbound != nil {
-		s.Options = *sj.DetourOutbound
 	} else if sj.Endpoint != nil {
 		s.Options = *sj.Endpoint
 	}
@@ -256,7 +245,10 @@ type Manager struct {
 
 	logger      *slog.Logger
 	serversFile string
-	httpClient  *http.Client
+	// detourServersFile holds the servers with Detours (see
+	// internal.DetourServersFileName).
+	detourServersFile string
+	httpClient        *http.Client
 
 	// regCtx holds the sing-box registries and should not be mutated after
 	// initialization. It is used for JSON marshalling/unmarshalling of server
@@ -273,9 +265,10 @@ type Manager struct {
 // Manager plus an error describing what was dropped.
 func NewManager(dataPath string, logger *slog.Logger) (*Manager, error) {
 	mgr := &Manager{
-		servers:     make(map[string]*Server),
-		serversFile: filepath.Join(dataPath, internal.ServersFileName),
-		logger:      logger,
+		servers:           make(map[string]*Server),
+		serversFile:       filepath.Join(dataPath, internal.ServersFileName),
+		detourServersFile: filepath.Join(dataPath, internal.DetourServersFileName),
+		logger:            logger,
 		// Use the bypass proxy dialer to route requests outside the VPN tunnel.
 		// This client is only used to access private servers the user has created.
 		httpClient: retryableHTTPClient(logger).StandardClient(),
@@ -556,10 +549,19 @@ func (m *Manager) saveServers() error {
 	m.access.RLock()
 	rlockWait := time.Since(marshalStart)
 	servers := make([]*Server, 0, len(m.servers))
+	var detoured []*Server
 	for _, srv := range m.servers {
-		servers = append(servers, srv)
+		if len(srv.Detours) > 0 {
+			detoured = append(detoured, srv)
+		} else {
+			servers = append(servers, srv)
+		}
 	}
 	buf, err := json.MarshalContext(m.regContext(), servers)
+	var detouredBuf []byte
+	if err == nil {
+		detouredBuf, err = json.MarshalContext(m.regContext(), detoured)
+	}
 	m.access.RUnlock()
 	marshalDur := time.Since(marshalStart) - rlockWait
 	if err != nil {
@@ -567,7 +569,14 @@ func (m *Manager) saveServers() error {
 	}
 
 	writeStart := time.Now()
-	werr := atomicfile.WriteFile(m.serversFile, buf, fileperm.File)
+	// The detoured servers first, and loadDetourServers lets them win, so a
+	// server that gained detours is kept in its newer form after a crash
+	// between the writes. One that lost them is in neither file after such a
+	// crash; only a config sets Detours, and the next one offers it again.
+	werr := atomicfile.WriteFile(m.detourServersFile, detouredBuf, fileperm.File)
+	if werr == nil {
+		werr = atomicfile.WriteFile(m.serversFile, buf, fileperm.File)
+	}
 	writeDur := time.Since(writeStart)
 
 	total := time.Since(start)
@@ -632,10 +641,28 @@ func (m *Manager) loadServers() error {
 	}
 
 	if rawServersFile[0] == '[' {
-		return m.loadServerList(rawServersFile)
+		err = m.loadServerList(rawServersFile)
+	} else {
+		err = m.loadOldFormat(rawServersFile)
 	}
+	return errors.Join(err, m.loadDetourServers())
+}
 
-	return m.loadOldFormat(rawServersFile)
+// loadDetourServers loads the servers with Detours over any under the same
+// tag from the main file: saveServers writes this file first, so its copy is
+// the newer.
+func (m *Manager) loadDetourServers() error {
+	buf, err := atomicfile.ReadFile(m.detourServersFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read servers file %q: %w", m.detourServersFile, err)
+	}
+	if buf = bytes.TrimSpace(buf); len(buf) == 0 {
+		return nil
+	}
+	return m.loadServerList(buf)
 }
 
 // loadServerList handles the current array-based on-disk format and salvages

@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -149,4 +150,23 @@ func TestRemoveOutboundsLeavesSmartRoutingGroups(t *testing.T) {
 	assert.Equal(t, []string{C.TypeDirect}, selectorMembers(t, tun, testOtherGroupTag),
 		"a server removed from the tunnel leaves every group")
 	requireTornDown(t, tun, "lantern-1")
+}
+
+// A server replaced under its tag is swapped into the smart-routing groups
+// too, which would otherwise keep dialing the old, closed outbound.
+func TestReplacedServerIsSwappedIntoSmartRoutingGroups(t *testing.T) {
+	tun := startSmartRoutingTestTunnel(t, []string{"lantern-1"}, []string{"lantern-1"})
+	replacement, dials := connectCounter(t, "lantern-1")
+	require.NoError(t, tun.updateOutbounds(servers.ServerList{
+		Servers:      []*servers.Server{{Tag: "lantern-1", Type: C.TypeHTTP, IsLantern: true, Options: replacement}},
+		SmartRouting: map[string][]string{testSmartRoutingTag: {"lantern-1"}},
+	}))
+	group, ok := tun.mutGrpMgr.OutboundGroup(testSmartRoutingTag)
+	require.True(t, ok)
+	tester, ok := group.(interface {
+		URLTest(context.Context) (map[string]uint16, error)
+	})
+	require.True(t, ok)
+	_, _ = tester.URLTest(t.Context())
+	assert.Positive(t, dials.Load(), "the group probed the old outbound, not its replacement")
 }

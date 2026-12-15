@@ -735,9 +735,13 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		srvs = append(srvs, s)
 	}
 	detourPool := make(map[string]option.Outbound, len(nonSelectable))
+	// A chain may end at another server, which the box holds anyway.
+	selectable := make(map[string]bool, len(cfg.Options.Outbounds))
 	for _, out := range cfg.Options.Outbounds {
 		if _, ok := nonSelectable[out.Tag]; ok {
 			detourPool[out.Tag] = out
+		} else {
+			selectable[out.Tag] = true
 		}
 	}
 	for _, out := range cfg.Options.Outbounds {
@@ -749,7 +753,7 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		var detours []option.Outbound
 		if _, viaNonSelectable := nonSelectable[servers.DetourOf(out)]; viaNonSelectable {
 			var err error
-			if out, detours, err = servers.WithDetours(out, detourPool); err != nil {
+			if out, detours, err = servers.WithDetours(out, detourPool, selectable); err != nil {
 				slog.Warn("Dropping server whose detour can't be resolved", "tag", out.Tag, "error", err)
 				continue
 			}
@@ -1659,6 +1663,8 @@ func (r *LocalBackend) updateServers(list servers.ServerList, evict bool) (err e
 		if _, err := r.srvManager.RemoveServers(toRemove); err != nil {
 			return fmt.Errorf("remove retained Lantern servers: %w", err)
 		}
+		// An evicted server stays evicted, whatever new options it came with.
+		refreshed = slices.DeleteFunc(refreshed, func(s *servers.Server) bool { return slices.Contains(toRemove, s.Tag) })
 	}
 
 	slog.Debug(

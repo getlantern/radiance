@@ -95,8 +95,8 @@ type tunnel struct {
 	// draining holds the tags removeOutboundsLocked queued for teardown that
 	// the outbound manager may still hold: until the queue removes one, it
 	// still depends on its detour.
-	draining map[string]struct{}
-	initialMode          string
+	draining    map[string]struct{}
+	initialMode string
 
 	// memoryMonitor starts during tunnel init in visibility-only mode.
 	// On iOS, its executor is installed later, after the connection tracker exists.
@@ -716,9 +716,15 @@ func (t *tunnel) liveOutbound(tag string) adapter.Outbound {
 // looks up its pause manager when it needs it). The caller must hold
 // t.outboundMu.
 func (t *tunnel) swapIntoSelectionGroupsLocked(tag string) error {
-	if selector, ok := t.mutGrpMgr.OutboundGroup(ManualSelectTag); ok && slices.Contains(selector.All(), tag) {
-		if err := t.mutGrpMgr.ReplaceInGroup(ManualSelectTag, tag); err != nil {
-			return fmt.Errorf("swap %s in %s: %w", tag, ManualSelectTag, err)
+	// Every group that holds tag other than the auto group, whose swap below
+	// also probes the new outbound: the manual selector and the smart-routing
+	// groups, which would otherwise keep dialing the closed old outbound.
+	for _, group := range t.mutGrpMgr.OutboundGroups() {
+		if group.Tag() == AutoSelectTag || !slices.Contains(group.All(), tag) {
+			continue
+		}
+		if err := t.mutGrpMgr.ReplaceInGroup(group.Tag(), tag); err != nil {
+			return fmt.Errorf("swap %s in %s: %w", tag, group.Tag(), err)
 		}
 	}
 	auto, ok := t.mutGrpMgr.OutboundGroup(AutoSelectTag)

@@ -22,6 +22,12 @@ func glamourDetour(tag, spec string) option.Outbound {
 	return option.Outbound{Type: lbC.TypeGlamour, Tag: tag, Options: &lbO.GlamourOutboundOptions{Spec: spec}}
 }
 
+func glamourVia(tag, detour string) option.Outbound {
+	o := glamourDetour(tag, `{}`)
+	o.Options.(*lbO.GlamourOutboundOptions).Detour = detour
+	return o
+}
+
 func proxyVia(tag, detour string) option.Outbound {
 	return option.Outbound{Type: sbC.TypeHTTP, Tag: tag, Options: &option.HTTPOutboundOptions{
 		DialerOptions: option.DialerOptions{Detour: detour},
@@ -39,16 +45,20 @@ func TestServerListFromConfigAttachesDetours(t *testing.T) {
 			proxyVia("stranded", "glamour-missing"),
 			proxyVia("chained", "plain"),
 			proxyVia("plain", ""),
+			proxyVia("shaped-chain", "glamour-2"),
 			glamourDetour("glamour-1", `{"rules":[]}`),
+			glamourVia("glamour-2", "plain"),
 		}},
-		NonSelectableOutbounds: []string{"glamour-1", "glamour-missing"},
+		NonSelectableOutbounds: []string{"glamour-1", "glamour-2", "glamour-missing"},
 	}
 	list := serverListFromConfig(cfg)
 	got := map[string]*servers.Server{}
 	for _, s := range list.Servers {
 		got[s.Tag] = s
 	}
-	assert.ElementsMatch(t, []string{"shaped", "chained", "plain"}, list.Tags())
+	assert.ElementsMatch(t, []string{"shaped", "chained", "plain", "shaped-chain"}, list.Tags())
+	require.Len(t, got["shaped-chain"].Detours, 1, "a chain may end at another server")
+	assert.Equal(t, "plain", servers.DetourOf(got["shaped-chain"].Detours[0]))
 
 	shaped := got["shaped"]
 	require.Len(t, shaped.Detours, 1)
@@ -74,7 +84,7 @@ func TestAppendManagedServerOptionsAddsDetours(t *testing.T) {
 	managed := serverListFromConfig(cfg).Servers
 	// A server an older config offered, with a detour the current one lacks.
 	old, oldDetours, err := servers.WithDetours(proxyVia("retained", "glamour-0"),
-		map[string]option.Outbound{"glamour-0": glamourDetour("glamour-0", `{"rules":[0]}`)})
+		map[string]option.Outbound{"glamour-0": glamourDetour("glamour-0", `{"rules":[0]}`)}, nil)
 	require.NoError(t, err)
 	managed = append(managed, &servers.Server{Tag: "retained", Type: sbC.TypeHTTP, IsLantern: true, Options: old, Detours: oldDetours})
 	cfgOutbounds := slices.Clone(cfg.Options.Outbounds)
@@ -130,4 +140,26 @@ func TestAppendManagedServerOptionsAddsEndpointDetours(t *testing.T) {
 	assert.Equal(t, []string{d.Tag}, bOptions.ServerDetours)
 	require.Len(t, bOptions.Options.Outbounds, 1)
 	assert.Equal(t, d.Tag, bOptions.Options.Outbounds[0].Tag)
+}
+
+// An evicted server stays evicted even when it arrives with new detours.
+func TestEvictionWinsOverADetourRefresh(t *testing.T) {
+	r := newPersonalProxiesBackend(t)
+	offer := func(spec string) *servers.Server {
+		return serverListFromConfig(&config.Config{
+			Options: option.Options{Outbounds: []option.Outbound{
+				proxyVia("shaped", "glamour-1"), glamourDetour("glamour-1", spec),
+			}},
+			NonSelectableOutbounds: []string{"glamour-1"},
+		}).Servers[0]
+	}
+	require.NoError(t, r.updateServers(servers.ServerList{Servers: []*servers.Server{offer(`{"rules":[1]}`)}}, true))
+	stored, ok := r.srvManager.GetServerByTag("shaped")
+	require.True(t, ok)
+	stored.SelectionHistory = &servers.SelectionHistory{HardDemoted: true}
+	require.NoError(t, r.srvManager.AddServers(servers.ServerList{Servers: []*servers.Server{stored}}, true))
+
+	require.NoError(t, r.updateServers(servers.ServerList{Servers: []*servers.Server{offer(`{"rules":[2]}`)}}, true))
+	_, ok = r.srvManager.GetServerByTag("shaped")
+	assert.False(t, ok, "a hard-demoted server came back with its new detours")
 }
