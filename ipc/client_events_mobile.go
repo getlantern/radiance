@@ -144,7 +144,8 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 // and each time the stream connects, then each change. Blocks until ctx is
 // cancelled.
 func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
-	// The bus worker, this goroutine and the SSE stream all call handler.
+	// The bus worker, this goroutine and the SSE stream all call handler. A
+	// local estimate is read under mu too, so they arrive in the order read.
 	var mu sync.Mutex
 	send := func(info datacap.Info) {
 		mu.Lock()
@@ -152,8 +153,10 @@ func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) 
 		handler(info)
 	}
 	sendLocal := func() {
+		mu.Lock()
+		defer mu.Unlock()
 		if info, ok := c.localDataCapEstimate(); ok {
-			send(*info)
+			handler(*info)
 		}
 	}
 	// The bus subscription is not redundant with SSE: when the tunnel process is down,

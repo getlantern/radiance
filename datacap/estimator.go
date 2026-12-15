@@ -49,7 +49,8 @@ const (
 )
 
 // InfoEvent is emitted when the estimate or the server's figures change, or a
-// warning is raised. It carries no payload; the state is in [Estimator.Info].
+// warning is raised or acknowledged. It carries no payload; the state is in
+// [Estimator.Info].
 type InfoEvent struct{ events.Event }
 
 // ReadFunc fetches the server's datacap figures for this device.
@@ -398,14 +399,24 @@ func (e *Estimator) backOffLocked(at time.Time) time.Duration {
 
 func newReading(info Info, at time.Time, total int64, meter *Meter) *reading {
 	r := &reading{info: info, at: at, total: total}
+	lowFrom, fullFrom := at.Add(-lowLag), at.Add(-fullLag)
 	if u := info.Usage; info.Enabled && u != nil {
 		r.used, _ = strconv.ParseInt(u.BytesUsed, 10, 64)
 		r.allotted, _ = strconv.ParseInt(u.BytesAllotted, 10, 64)
 		r.end, _ = time.Parse(time.RFC3339, u.AllotmentEndTime)
 		r.endKey = endKey(u.AllotmentEndTime)
+		// Bytes from before the allotment started count toward the previous one.
+		if start, err := time.Parse(time.RFC3339, u.AllotmentStartTime); err == nil {
+			if start.After(lowFrom) {
+				lowFrom = start
+			}
+			if start.After(fullFrom) {
+				fullFrom = start
+			}
+		}
 	}
-	r.lowBase = min(meter.TotalAt(at.Add(-lowLag)), total)
-	r.fullBase = min(meter.TotalAt(at.Add(-fullLag)), total)
+	r.lowBase = min(meter.TotalAt(lowFrom), total)
+	r.fullBase = min(meter.TotalAt(fullFrom), total)
 	return r
 }
 
@@ -702,8 +713,9 @@ var ErrInvalidAllotmentEnd = errors.New("invalid datacap allotment end time")
 
 // Ack records that the app has shown the warnings up to level for the
 // allotment ending at allotmentEnd, so they are not raised again. An
-// acknowledgement for an earlier allotment than the record's is ignored. It
-// accepts levels not yet raised.
+// acknowledgement for an earlier allotment than the saved record's, which
+// another backend may have written, is ignored. It accepts levels not yet
+// raised.
 func (e *Estimator) Ack(level int, allotmentEnd string) error {
 	if !slices.Contains(levels[:], level) {
 		return ErrInvalidLevel
@@ -713,24 +725,31 @@ func (e *Estimator) Ack(level int, allotmentEnd string) error {
 	}
 	allotmentEnd = endKey(allotmentEnd)
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	rec := e.rec
-	if rec.AllotmentEnd != allotmentEnd {
-		if !rec.supersedes(allotmentEnd) {
-			return nil
+	rec, err := settings.UpdateStruct(settings.DataCapWarningsKey, func(rec warningRecord) (warningRecord, bool) {
+		if rec.AllotmentEnd != allotmentEnd {
+			if !rec.supersedes(allotmentEnd) {
+				return rec, false
+			}
+			rec = warningRecord{AllotmentEnd: allotmentEnd}
 		}
-		rec = warningRecord{AllotmentEnd: allotmentEnd}
-	}
-	if level <= rec.Acked {
-		return nil
-	}
-	rec.Acked = level
-	if err := settings.Set(settings.DataCapWarningsKey, rec); err != nil {
+		if level <= rec.Acked {
+			return rec, false
+		}
+		rec.Acked = level
+		return rec, true
+	})
+	if err != nil {
+		e.mu.Unlock()
 		return fmt.Errorf("saving datacap warnings: %w", err)
 	}
 	e.rec = rec
-	if e.r != nil && e.r.endKey == allotmentEnd && e.pending <= level {
+	cleared := e.pending != 0 && e.r != nil && e.r.endKey == rec.AllotmentEnd && e.pending <= rec.Acked
+	if cleared {
 		e.pending = 0
+	}
+	e.mu.Unlock()
+	if cleared {
+		events.Emit(InfoEvent{})
 	}
 	return nil
 }

@@ -2,8 +2,10 @@ package datacap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
@@ -1062,5 +1064,89 @@ func TestRaisedWarningIsPublished(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, LevelHalf, pending(e))
 		assert.Equal(t, before+1, pushes.Load())
+	})
+}
+
+func TestReadingIgnoresBytesBeforeAllotmentStart(t *testing.T) {
+	initSettings(t)
+	synctest.Test(t, func(t *testing.T) {
+		m := NewMeter()
+		// The previous allotment's traffic, within lowLag of the reading.
+		m.Add(allotment * 9 / 10)
+		time.Sleep(20 * time.Second)
+		srv := &fakeServer{}
+		// The new allotment started 10s ago, and the server has counted nothing in it.
+		srv.setCapped(0, time.Now().Add(-10*time.Second).Add(24*time.Hour))
+
+		e := newEstimator(t, m, srv.read)
+		connect(e)
+
+		assert.Zero(t, pending(e), "bytes from before the allotment started don't count toward it")
+		info, _ := e.Info()
+		assert.Equal(t, "0", info.Usage.BytesUsed)
+	})
+}
+
+// saveFromOtherProcess persists rec to the settings file in dir, as the
+// backend in the other process does.
+func saveFromOtherProcess(t *testing.T, dir string, rec warningRecord) {
+	data, err := json.Marshal(map[string]any{string(settings.DataCapWarningsKey): rec})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "settings.json"), data, 0o600))
+}
+
+func TestAckMergesWithAnotherBackendsRecord(t *testing.T) {
+	t.Run("a lower level keeps the saved higher one", func(t *testing.T) {
+		dir := initSettings(t)
+		synctest.Test(t, func(t *testing.T) {
+			srv := &fakeServer{}
+			end := time.Now().Add(24 * time.Hour)
+			srv.setCapped(allotment*60/100, end)
+			e, _ := start(t, srv)
+			require.Equal(t, LevelHalf, pending(e))
+			saveFromOtherProcess(t, dir, warningRecord{AllotmentEnd: endKey(end.Format(time.RFC3339)), Acked: LevelHigh})
+
+			require.NoError(t, e.Ack(LevelHalf, end.Format(time.RFC3339)))
+			assert.Equal(t, LevelHigh, loadWarningRecord().Acked)
+			assert.Zero(t, pending(e))
+		})
+	})
+
+	t.Run("an earlier allotment keeps the saved later one", func(t *testing.T) {
+		dir := initSettings(t)
+		synctest.Test(t, func(t *testing.T) {
+			srv := &fakeServer{}
+			end := time.Now().Add(24 * time.Hour)
+			srv.setCapped(allotment*60/100, end)
+			e, _ := start(t, srv)
+			later := warningRecord{AllotmentEnd: endKey(end.Add(24 * time.Hour).Format(time.RFC3339)), Acked: LevelHalf}
+			saveFromOtherProcess(t, dir, later)
+
+			require.NoError(t, e.Ack(LevelHigh, end.Format(time.RFC3339)))
+			assert.Equal(t, later, loadWarningRecord())
+		})
+	})
+}
+
+func TestAckPublishesClearedWarning(t *testing.T) {
+	initSettings(t)
+	synctest.Test(t, func(t *testing.T) {
+		var pushes atomic.Int32
+		sub := events.Subscribe(func(InfoEvent) { pushes.Add(1) })
+		defer sub.Unsubscribe()
+		srv := &fakeServer{}
+		end := time.Now().Add(24 * time.Hour)
+		srv.setCapped(allotment*60/100, end)
+		e, _ := start(t, srv)
+		require.Equal(t, LevelHalf, pending(e))
+		before := pushes.Load()
+
+		require.NoError(t, e.Ack(LevelHalf, end.Format(time.RFC3339)))
+		synctest.Wait()
+		assert.Equal(t, before+1, pushes.Load(), "subscribers learn the warning was withdrawn")
+
+		require.NoError(t, e.Ack(LevelHalf, end.Format(time.RFC3339)))
+		synctest.Wait()
+		assert.Equal(t, before+1, pushes.Load(), "an ack that changes nothing publishes nothing")
 	})
 }
