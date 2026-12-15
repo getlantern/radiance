@@ -229,6 +229,11 @@ func TestDetoursFor(t *testing.T) {
 	}, pool)
 	assert.Equal(t, []string{"plain", "a", "b", "e"}, tags(kept))
 	assert.Equal(t, []string{"g1", "g2"}, tags(via), "each pool detour once, chains followed, unused and tested ones left out")
+
+	// An outbound under a pool detour's tag doesn't stand in for it.
+	kept, via = detoursFor([]O.Outbound{httpVia("g1", ""), httpVia("a", "g1")}, pool)
+	assert.Equal(t, []string{"a"}, tags(kept))
+	assert.Equal(t, []string{"g1"}, tags(via))
 }
 
 // A server queued for teardown still depends on its detour until the queue

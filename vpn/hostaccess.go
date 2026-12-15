@@ -66,6 +66,15 @@ func detoursFor(outbounds, pool []O.Outbound) (kept, via []O.Outbound) {
 	for _, o := range pool {
 		byTag[o.Tag] = o
 	}
+	// An outbound under a detour's tag would stand in for that detour, and
+	// the box can't hold both: it isn't probed.
+	outbounds = slices.DeleteFunc(slices.Clone(outbounds), func(o O.Outbound) bool {
+		if _, taken := byTag[o.Tag]; taken {
+			slog.Warn("Not probing outbound under a detour's tag", "tag", o.Tag)
+			return true
+		}
+		return false
+	})
 	tested := make(map[string]bool, len(outbounds))
 	for _, o := range outbounds {
 		byTag[o.Tag] = o
