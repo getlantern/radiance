@@ -64,6 +64,9 @@ var deniedFields = map[reflect.Type][]string{
 	// Writes the smart dialer's strategy cache to this path, creating its
 	// directory; a server must not choose where the client writes.
 	reflect.TypeFor[lbO.OutboundOutlineOptions](): {"strategy_cache_path"},
+	// Writes the service's progress to this path and removes stale temporary
+	// files beside it; a server must not choose where the client writes.
+	reflect.TypeFor[lbO.OutboundEvalServiceOptions](): {"state_path"},
 }
 
 // TypeAllowed reports whether options of the given outbound or endpoint type
