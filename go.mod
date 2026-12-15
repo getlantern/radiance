@@ -83,6 +83,7 @@ require (
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
 	github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
+	github.com/getlantern/glamour v0.0.0-20261214220934-682c4b00e4ba
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
 	github.com/getlantern/lantern-box v0.0.273
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
@@ -186,7 +187,6 @@ require (
 	github.com/gaissmai/bart v0.26.1 // indirect
 	github.com/gaukas/wazerofs v0.1.0 // indirect
 	github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b // indirect
-	github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad // indirect
 	github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e // indirect
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395 // indirect
 	github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49 // indirect

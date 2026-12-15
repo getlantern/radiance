@@ -86,6 +86,12 @@ type tunnel struct {
 	// nonSelectableTags so an outbound dropped before the first reconcile is still
 	// torn down rather than left dialable.
 	initialNonSelectable []string
+	// detourTags are the outbounds managed servers dial through by detour
+	// (servers.Server.Detours), seeded at connect from initialServerDetours.
+	// loadOutboundsLocked adds a server's before the server, and
+	// sweepDetoursLocked removes each once nothing dials through it.
+	detourTags           map[string]struct{}
+	initialServerDetours []string
 	initialMode          string
 
 	// memoryMonitor starts during tunnel init in visibility-only mode.
@@ -171,6 +177,10 @@ func (t *tunnel) start(ctx context.Context, options O.Options, platformIfce libb
 	}
 	t.optsMap = makeOutboundOptsMap(t.ctx, options)
 	t.nonSelectableTags = makeNonSelectableTagSet(t.initialNonSelectable, options)
+	t.detourTags = make(map[string]struct{}, len(t.initialServerDetours))
+	for _, tag := range t.initialServerDetours {
+		t.detourTags[tag] = struct{}{}
+	}
 	return nil
 }
 
@@ -950,6 +960,7 @@ func (t *tunnel) addOutbounds(list servers.ServerList) error {
 	if errors.Is(err, errLibboxClosed) {
 		return err
 	}
+	t.sweepDetoursLocked()
 	return errors.Join(err, t.syncPersonalProxiesLocked())
 }
 
@@ -1009,6 +1020,16 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 		mutGrpMgr = t.mutGrpMgr
 		added     = 0
 	)
+	// A server's detours go in first: sing-box resolves a detour on the
+	// outbound's first dial, which joining the auto group starts, and keeps a
+	// failure. A server whose detours can't be added isn't.
+	for _, srv := range newList.Servers {
+		if err := t.addDetoursLocked(srv.Detours); err != nil {
+			slog.Warn("Failed to load server's detours", "tag", loggableTag(srv.Tag), "error", err)
+			errs = append(errs, err)
+			newOutbounds = slices.DeleteFunc(newOutbounds, func(o O.Outbound) bool { return o.Tag == srv.Tag })
+		}
+	}
 	for _, outbound := range newOutbounds {
 		logger := t.logFactory.NewLogger("outbound/" + loggableTag(outbound.Tag) + "[" + outbound.Type + "]")
 		prev := t.liveOutbound(outbound.Tag)
@@ -1139,6 +1160,12 @@ func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) err
 		if _, keep := next[tag]; keep {
 			continue
 		}
+		// sing-box drops a tag before it finds the outbounds that depend on it
+		// and fails, so one still dialed through waits for a later reconcile.
+		if t.dependedOnLocked(tag) {
+			next[tag] = struct{}{}
+			continue
+		}
 		if err := t.outboundMgr.Remove(tag); err != nil {
 			// Keep the tag tracked and its optsMap entry intact so the next
 			// reconcile retries the removal instead of leaking a stale outbound.
@@ -1217,6 +1244,7 @@ func (t *tunnel) removeOutbounds(tags []string) error {
 	if errors.Is(err, errLibboxClosed) {
 		return err
 	}
+	t.sweepDetoursLocked()
 	return errors.Join(err, t.syncPersonalProxiesLocked())
 }
 
@@ -1386,10 +1414,69 @@ func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 			"failed_tags", newTags, "would_remove_tags", toRemove)
 	}
 
+	t.sweepDetoursLocked()
 	if err := t.syncPersonalProxiesLocked(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// addDetoursLocked creates the detours a server dials through, deepest first,
+// skipping those already there: a detour's tag names its content
+// (servers.WithDetours), so one already there is the same. detours come from
+// a server allowedServers passed, which checks them too. The caller must hold
+// t.outboundMu.
+func (t *tunnel) addDetoursLocked(detours []O.Outbound) error {
+	router := service.FromContext[adapter.Router](t.ctx)
+	if t.detourTags == nil {
+		t.detourTags = make(map[string]struct{})
+	}
+	for _, d := range detours {
+		if _, exists := t.outboundMgr.Outbound(d.Tag); exists {
+			t.detourTags[d.Tag] = struct{}{}
+			continue
+		}
+		logger := t.logFactory.NewLogger("outbound/" + d.Tag + "[" + d.Type + "]")
+		if err := t.outboundMgr.Create(t.ctx, router, logger, d.Tag, d.Type, d.Options); err != nil {
+			return fmt.Errorf("detour %q: %w", d.Tag, err)
+		}
+		t.optsMap.Store(d.Tag, marshalOptions(t.ctx, d))
+		t.detourTags[d.Tag] = struct{}{}
+	}
+	return nil
+}
+
+// sweepDetoursLocked removes each server detour that no outbound dials
+// through any more. One whose last server is still queued for teardown stays
+// until a later sweep: removing a tag something depends on fails in sing-box
+// after it has already dropped the tag. The caller must hold t.outboundMu.
+func (t *tunnel) sweepDetoursLocked() {
+	for tag := range t.detourTags {
+		if _, exists := t.outboundMgr.Outbound(tag); !exists {
+			delete(t.detourTags, tag)
+			t.optsMap.Delete(tag)
+			continue
+		}
+		if t.dependedOnLocked(tag) {
+			continue
+		}
+		if err := t.outboundMgr.Remove(tag); err != nil {
+			slog.Warn("Failed to remove server detour", "tag", tag, "error", err)
+			continue
+		}
+		delete(t.detourTags, tag)
+		t.optsMap.Delete(tag)
+	}
+}
+
+// dependedOnLocked reports whether any outbound dials through tag by detour.
+func (t *tunnel) dependedOnLocked(tag string) bool {
+	for _, o := range t.outboundMgr.Outbounds() {
+		if slices.Contains(o.Dependencies(), tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func removeDuplicates(ctx context.Context, curr *lsync.TypedMap[string, []byte], list servers.ServerList) servers.ServerList {

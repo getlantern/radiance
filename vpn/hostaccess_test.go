@@ -66,7 +66,7 @@ func TestRunOfflineURLTestsDoesNotExecute(t *testing.T) {
 	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _ = c.RunOfflineURLTests(ctx, t.TempDir(), []O.Outbound{direct, out}, nil, nil)
+	_, _ = c.RunOfflineURLTests(ctx, t.TempDir(), []O.Outbound{direct, out}, nil, nil, nil)
 	assert.NoFileExists(t, marker)
 }
 
@@ -148,6 +148,7 @@ func startPolicyTestTunnel(t *testing.T) *tunnel {
 	t.Cleanup(func() { assert.NoError(t, tun.close()) })
 	require.NoError(t, tun.init(t.Context(), options, nil))
 	require.NoError(t, tun.boxInstance.Start())
+	tun.outboundMgr = service.FromContext[adapter.OutboundManager](tun.ctx)
 	tun.optsMap = makeOutboundOptsMap(tun.ctx, options)
 	tun.nonSelectableTags = makeNonSelectableTagSet(nil, options)
 	mutGrpMgr, err := newMutableGroupManager(tun.ctx, tun.logFactory.NewLogger("groupsManager"), tun.connTracker)

@@ -89,6 +89,12 @@ type BoxOptions struct {
 	// are infrastructure (e.g. the proxyless rule-set detour): merged into the box
 	// config so references resolve, but excluded from the selectable proxy groups.
 	NonSelectableOutbounds []string `json:"non_selectable_outbounds,omitempty"`
+	// ServerDetours lists the tags of outbounds that managed servers dial
+	// through by detour (servers.Server.Detours). Like NonSelectableOutbounds
+	// they stay out of the selectable groups, but the tunnel owns them with
+	// their servers: it adds each before a server that names it, and removes it
+	// once nothing dials through it.
+	ServerDetours []string `json:"server_detours,omitempty"`
 	// InitialServer chooses the outbound selected when the tunnel starts.
 	// Empty or AutoSelectTag puts the tunnel in auto mode; any other tag
 	// must match an outbound or endpoint, or be a PersonalProxySelection, and
@@ -387,7 +393,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 		slog.Warn("No valid ad-block rules found after normalization, skipping ad-block configuration")
 	}
 
-	tags := mergeAndCollectTags(&opts, &bOptions.Options, bOptions.NonSelectableOutbounds)
+	tags := mergeAndCollectTags(&opts, &bOptions.Options, slices.Concat(bOptions.NonSelectableOutbounds, bOptions.ServerDetours))
 	// The proxyless outbound gets its defaults whether or not the hedge is
 	// built, matching how a config update replaces it, so a full-tunnel
 	// update doesn't rebuild it for nothing.

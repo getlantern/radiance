@@ -734,8 +734,30 @@ func serverListFromConfig(cfg *config.Config) servers.ServerList {
 		}
 		srvs = append(srvs, s)
 	}
+	detourPool := make(map[string]option.Outbound, len(nonSelectable))
 	for _, out := range cfg.Options.Outbounds {
+		if _, ok := nonSelectable[out.Tag]; ok {
+			detourPool[out.Tag] = out
+		}
+	}
+	for _, out := range cfg.Options.Outbounds {
+		if _, ok := nonSelectable[out.Tag]; ok {
+			continue
+		}
+		// A server that dials through a non-selectable outbound carries a
+		// copy of it, so the two are built, kept and removed together.
+		var detours []option.Outbound
+		if _, viaNonSelectable := nonSelectable[servers.DetourOf(out)]; viaNonSelectable {
+			var err error
+			if out, detours, err = servers.WithDetours(out, detourPool); err != nil {
+				slog.Warn("Dropping server whose detour can't be resolved", "tag", out.Tag, "error", err)
+				continue
+			}
+		}
 		addSvr(out.Tag, out.Type, out, cfg.OutboundLocations[out.Tag])
+		if len(detours) > 0 {
+			srvs[len(srvs)-1].Detours = detours
+		}
 	}
 	for _, ep := range cfg.Options.Endpoints {
 		addSvr(ep.Tag, ep.Type, ep, cfg.OutboundLocations[ep.Tag])
@@ -2229,7 +2251,7 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 		}
 	}
 	managedServers := r.srvManager.AllServers()
-	appendManagedServerOptions(&bOptions.Options, managedServers)
+	appendManagedServerOptions(&bOptions, managedServers)
 	bOptions.LanternServerTags = lanternServerTags(cfg, managedServers)
 
 	seed := make(map[string]lbA.TagHistory)
@@ -2281,7 +2303,11 @@ func lanternServerTags(cfg *config.Config, managed []*servers.Server) []string {
 // the current config options. Config options remain authoritative for duplicate
 // tags, but retained Lantern servers and user servers stay connectable on cold
 // tunnel start.
-func appendManagedServerOptions(options *option.Options, managed []*servers.Server) {
+func appendManagedServerOptions(bOptions *vpn.BoxOptions, managed []*servers.Server) {
+	options := &bOptions.Options
+	// The config's slices: replacing an element in place would change it.
+	options.Outbounds = slices.Clone(options.Outbounds)
+	bOptions.NonSelectableOutbounds = slices.Clone(bOptions.NonSelectableOutbounds)
 	existingTags := optionTagSet(*options)
 	for _, srv := range managed {
 		switch opts := srv.Options.(type) {
@@ -2290,7 +2316,24 @@ func appendManagedServerOptions(options *option.Options, managed []*servers.Serv
 			if tag == "" {
 				continue
 			}
+			// A server's detours go in before it, and stay out of the groups.
+			for _, d := range srv.Detours {
+				if _, exists := existingTags[d.Tag]; exists {
+					continue
+				}
+				options.Outbounds = append(options.Outbounds, d)
+				existingTags[d.Tag] = struct{}{}
+				bOptions.ServerDetours = append(bOptions.ServerDetours, d.Tag)
+			}
 			if _, exists := existingTags[tag]; exists {
+				// The config's copy of a server with detours dials through the
+				// config's own; the managed copy, through the ones it carries,
+				// which is what a refresh compares against, so it replaces it.
+				if len(srv.Detours) > 0 {
+					if i := slices.IndexFunc(options.Outbounds, func(o option.Outbound) bool { return o.Tag == tag }); i >= 0 {
+						options.Outbounds[i] = opts
+					}
+				}
 				continue
 			}
 			options.Outbounds = append(options.Outbounds, opts)
@@ -2307,6 +2350,21 @@ func appendManagedServerOptions(options *option.Options, managed []*servers.Serv
 			existingTags[tag] = struct{}{}
 		}
 	}
+}
+
+// serverDetours returns the detours the servers carry, each tag once.
+func serverDetours(svrs []*servers.Server) []option.Outbound {
+	var out []option.Outbound
+	seen := make(map[string]bool)
+	for _, srv := range svrs {
+		for _, d := range srv.Detours {
+			if !seen[d.Tag] {
+				seen[d.Tag] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out
 }
 
 // optionTagSet returns the outbound and endpoint tags already present in the
@@ -2612,6 +2670,7 @@ func (r *LocalBackend) RunOfflineURLTests() error {
 		r.ctx,
 		settings.GetString(settings.DataPathKey),
 		servers.ServerList{Servers: svrs}.Outbounds(),
+		serverDetours(svrs),
 		cfg.BanditURLOverrides,
 		vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions),
 	)

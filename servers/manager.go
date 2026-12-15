@@ -97,6 +97,10 @@ type Server struct {
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
 	SelectionHistory *SelectionHistory  `json:"selection_history,omitempty"`
+	// Detours are the outbounds this server dials through by detour, deepest
+	// first, so each can be created before the one that names it. They are
+	// built, kept and removed with the server, never selectable themselves.
+	Detours []option.Outbound `json:"detours,omitempty"`
 }
 
 // serverJSON is the on-wire representation of a Server. The Options field is split into
@@ -111,6 +115,7 @@ type serverJSON struct {
 	Location         C.ServerLocation   `json:"location,omitempty"`
 	Credentials      *ServerCredentials `json:"credentials,omitempty"`
 	SelectionHistory *SelectionHistory  `json:"selection_history,omitempty"`
+	Detours          []option.Outbound  `json:"detours,omitempty"`
 }
 
 func (s Server) MarshalJSON() ([]byte, error) {
@@ -121,6 +126,7 @@ func (s Server) MarshalJSON() ([]byte, error) {
 		Location:         s.Location,
 		Credentials:      s.Credentials,
 		SelectionHistory: s.SelectionHistory,
+		Detours:          s.Detours,
 	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
@@ -142,6 +148,7 @@ func (s *Server) UnmarshalJSON(data []byte) error {
 	s.Location = sj.Location
 	s.Credentials = sj.Credentials
 	s.SelectionHistory = sj.SelectionHistory
+	s.Detours = sj.Detours
 	if sj.Outbound != nil {
 		s.Options = *sj.Outbound
 	} else if sj.Endpoint != nil {
@@ -163,6 +170,7 @@ func (s *Server) Clone() *Server {
 		}
 		cp.SelectionHistory = &h
 	}
+	cp.Detours = slices.Clone(s.Detours)
 	return &cp
 }
 
@@ -170,6 +178,11 @@ func (s *Server) Clone() *Server {
 // server's options would let it act on the host beyond making network
 // connections.
 func (s *Server) CheckHostAccess() error {
+	for _, d := range s.Detours {
+		if err := hostaccess.CheckOutbound(d); err != nil {
+			return err
+		}
+	}
 	switch opts := s.Options.(type) {
 	case option.Outbound:
 		return hostaccess.CheckOutbound(opts)
