@@ -52,6 +52,7 @@ type fetcher struct {
 	userID        int64
 	locale        string
 	etag          string
+	hasEvaluation bool
 	unconditional bool
 	baseURL       string
 	apiClient     *account.Client
@@ -105,6 +106,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	userID := settings.GetInt64(settings.UserIDKey)
 	if f.userID != userID {
 		f.userID, f.etag, f.lastModified = userID, "", time.Time{}
+		f.hasEvaluation = false
 	}
 	confReq := C.ConfigRequest{
 		SingboxVersion: singVersion(),
@@ -152,7 +154,10 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	result.retainEvaluation = headers.Get("X-Lantern-Eval-Retain") == "1"
 	// The body hash cannot distinguish a pause from a withdrawal with
 	// the same VPN config. Fetch the next disposition unconditionally.
-	f.unconditional = result.retainEvaluation
+	if !result.retainEvaluation {
+		f.hasEvaluation = result.evaluation != nil
+	}
+	f.unconditional = result.retainEvaluation && f.hasEvaluation
 	f.etag = headers.Get("ETag")
 	f.lastModified, err = http.ParseTime(headers.Get("Last-Modified"))
 	if err != nil {
@@ -208,13 +213,8 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
-	// /config-new is POST-shaped (request carries last-known etag/version
-	// + client metadata in the body) but is semantically a read-only
-	// fetch — no server-side state mutates. Tag it idempotent so kindling's
-	// raceTransport falls back to the next transport on transport-level
-	// errors and 5xx, the same way it does for GET/HEAD. Without this, a
-	// single fronting CDN returning 5xx (e.g., during a localized block)
-	// would fail the whole fetch instead of being routed around.
+	// Kindling may retry this POST on another transport. Cloud reuses a
+	// matching evaluation grant instead of issuing new work on each retry.
 	req.Header.Set(kindling.IdempotentHeader, "1")
 
 	if val := env.GetString(env.Country); val != "" {

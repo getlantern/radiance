@@ -118,16 +118,21 @@ func TestTunnelEvalLifecycle(t *testing.T) {
 	client.SetEvaluation(other)
 	require.NotSame(t, first, get())
 	require.Len(t, manager.Services(), 1)
-	require.False(t, client.SetEvaluationCountry(""))
+	country := "  "
+	current := func() string { return country }
+	require.False(t, client.SetEvaluationCountry(current))
 	require.Nil(t, get())
-	require.True(t, client.SetEvaluationCountry("RU"))
+	country = "RU"
+	require.True(t, client.SetEvaluationCountry(current))
 	require.Nil(t, get())
-	require.False(t, client.SetEvaluationCountry(" nl "))
+	country = " nl "
+	require.False(t, client.SetEvaluationCountry(current))
 	require.NotNil(t, get())
 
 	require.NoError(t, client.Disconnect())
-	require.True(t, client.SetEvaluationCountry("RU"))
-	require.False(t, client.SetEvaluationCountry("NL"))
+	country = "RU"
+	require.True(t, client.SetEvaluationCountry(current))
+	country = "NL"
 	manager = connectEvalTunnel(t, client, dir, "RU")
 	require.NotNil(t, get())
 	client.SetEvaluation(nil)

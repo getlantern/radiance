@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -660,6 +661,14 @@ func setCountryCodeFromConfig(cfg *config.Config) bool {
 	return settings.GetString(settings.CountryCodeKey) == cfg.Country
 }
 
+func deviceCountry() string {
+	c := env.GetString(env.Country)
+	if c == "" {
+		c = settings.GetString(settings.CountryCodeKey)
+	}
+	return strings.ToUpper(strings.TrimSpace(c))
+}
+
 // recheckDirectExit re-checks the widget's direct exit against
 // directExitAllowed. Tests replace it.
 var recheckDirectExit = unbounded.RecheckDirectExit
@@ -711,7 +720,7 @@ func directExitVPNReady(hasPlatform bool, status vpn.VPNStatus) bool {
 // unknown or censored, rather than at the next config, so this can wait for
 // the exit to tear down.
 func (r *LocalBackend) CountryCodeChanged() {
-	if r.vpnClient != nil && r.vpnClient.SetEvaluationCountry(settings.GetString(settings.CountryCodeKey)) && r.confHandler != nil {
+	if r.vpnClient != nil && r.vpnClient.SetEvaluationCountry(deviceCountry) && r.confHandler != nil {
 		r.confHandler.RequestRefresh()
 	}
 	r.syncPairingRoute()
@@ -2209,7 +2218,7 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 	cfg, _ := r.confHandler.GetConfig()
 	bOptions := vpn.BoxOptions{
 		BasePath:    settings.GetString(settings.DataPathKey),
-		CountryCode: settings.GetString(settings.CountryCodeKey),
+		CountryCode: deviceCountry(),
 	}
 	if cfg != nil {
 		bOptions.Options = cfg.Options

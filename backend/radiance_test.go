@@ -2543,4 +2543,7 @@ func TestGetBoxOptionsCountryCode(t *testing.T) {
 
 	require.NoError(t, settings.Set(settings.CountryCodeKey, "RU"))
 	assert.Equal(t, "RU", r.getBoxOptions().CountryCode)
+
+	t.Setenv("RADIANCE_COUNTRY", " nl ")
+	assert.Equal(t, "NL", r.getBoxOptions().CountryCode)
 }

@@ -20,11 +20,11 @@ import (
 // The grant survives tunnel restarts, not process restarts. The box owns the
 // progress file so receiving the same grant again cannot repeat measurements.
 type evaluation struct {
-	options        lbO.OutboundEvalServiceOptions
-	country        string
-	countryUpdated bool
-	expires        time.Time
-	timer          *time.Timer // non-nil only while the service runs
+	options     lbO.OutboundEvalServiceOptions
+	country     string
+	liveCountry func() string
+	expires     time.Time
+	timer       *time.Timer // non-nil only while the service runs
 }
 
 // SetEvaluation applies a config response to the current or next user tunnel.
@@ -42,12 +42,13 @@ func (c *VPNClient) SetEvaluation(o *lbO.OutboundEvalServiceOptions) {
 	c.applyEvaluationLocked()
 }
 
-// SetEvaluationCountry reports whether the current grant needs replacement.
-func (c *VPNClient) SetEvaluationCountry(country string) bool {
+// SetEvaluationCountry reads the live country under the tunnel lock, so a
+// delayed notification or connect cannot restore a stale country snapshot.
+// It reports whether the current grant needs replacement.
+func (c *VPNClient) SetEvaluationCountry(current func() string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.evaluation.country = strings.ToUpper(strings.TrimSpace(country))
-	c.evaluation.countryUpdated = true
+	c.evaluation.liveCountry = current
 	c.applyEvaluationLocked()
 	e := &c.evaluation
 	return e.country != "" && e.expires.After(time.Now()) && e.options.CountryCode != e.country
@@ -68,6 +69,9 @@ func (c *VPNClient) stopEvaluationLocked() {
 
 func (c *VPNClient) applyEvaluationLocked() {
 	t, e := c.tunnel, &c.evaluation
+	if e.liveCountry != nil {
+		e.country = strings.ToUpper(strings.TrimSpace(e.liveCountry()))
+	}
 	if e.options.CountryCode != e.country || !e.expires.After(time.Now()) {
 		c.stopEvaluationLocked()
 		return

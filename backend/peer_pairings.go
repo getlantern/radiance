@@ -3,12 +3,10 @@ package backend
 import (
 	"context"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/getlantern/broflake/common/helperticket"
 
-	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/peer"
@@ -57,11 +55,7 @@ var censoredCountries = map[string]struct{}{
 // and not censored. A country override wins over the saved country, which
 // config updates leave alone while one is set.
 func pairingRouteCountryAllowed() bool {
-	c := env.GetString(env.Country)
-	if c == "" {
-		c = settings.GetString(settings.CountryCodeKey)
-	}
-	c = strings.ToUpper(strings.TrimSpace(c))
+	c := deviceCountry()
 	if c == "" {
 		return false
 	}

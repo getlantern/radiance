@@ -47,7 +47,8 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 		})
 		return ch.fetchConfig()
 	}
-	require.NoError(t, fetch(200, grant, modified, `"one"`, "", "", ""))
+	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "1", "", ""))
+	require.NoError(t, fetch(200, grant, modified, `"one"`, "", paused, `"two"`))
 	require.NotNil(t, current)
 	require.Equal(t, "disposable", current.Token)
 	ch.updateEvaluation(nil)
@@ -55,7 +56,9 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, internal.ConfigFileName))
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "disposable")
-	require.NoFileExists(t, filepath.Join(dir, "config_raw.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, "config_raw.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(raw), "the grant must not replace the previous debug copy")
 
 	for _, status := range []int{304, 204, 500, 200} {
 		err := fetch(status, "{", paused, `"bad"`, "", modified, `"one"`)
