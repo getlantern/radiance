@@ -112,6 +112,9 @@ type BoxOptions struct {
 	// outbounds baked into the initial config get no data-usage attribution.
 	// The Injector covers outbounds only, so endpoint tags have no effect.
 	LanternServerTags []string `json:"lantern_server_tags,omitempty"`
+	// CountryCode is the device's country, which outbound evaluation services
+	// measure for. Those services are dropped unless it is two ASCII letters.
+	CountryCode string `json:"country_code,omitempty"`
 
 	// personalProxyRooms reports whether a rooms consumer may reach the
 	// friend InitialServer selects; the VPN client sets it.
@@ -354,6 +357,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
 	bOptions.Options.Services = allowedServices(bOptions.Options.Services)
+	bOptions.Options.Services = withEvalCountry(bOptions.Options.Services, bOptions.CountryCode)
 	if err := hostaccess.CheckOptions(bOptions.Options); err != nil {
 		return O.Options{}, "", err
 	}

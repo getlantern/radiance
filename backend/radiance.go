@@ -2204,7 +2204,8 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 	// ignore error, we can still connect with default options if config is not available for some reason
 	cfg, _ := r.confHandler.GetConfig()
 	bOptions := vpn.BoxOptions{
-		BasePath: settings.GetString(settings.DataPathKey),
+		BasePath:    settings.GetString(settings.DataPathKey),
+		CountryCode: settings.GetString(settings.CountryCodeKey),
 	}
 	if cfg != nil {
 		bOptions.Options = cfg.Options

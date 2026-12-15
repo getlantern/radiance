@@ -258,6 +258,10 @@ github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b h1:Cvm2HlpO
 github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b/go.mod h1:eOcE66YcVTxLiASh77rngh83B9PQtm4gSr7ZxWnaxZU=
 github.com/getlantern/errors v1.0.4 h1:i2iR1M9GKj4WuingpNqJ+XQEw6i6dnAgKAmLj6ZB3X0=
 github.com/getlantern/errors v1.0.4/go.mod h1:/Foq8jtSDGP8GOXzAjeslsC4Ar/3kB+UiQH+WyV4pzY=
+github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e h1:vpikNz6IzvEoqVYmiK5Uq+lE4TCzvMDqbZdxFbtGK1g=
+github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e/go.mod h1:RjQ0krF8NTCc5xo2Q1995/vZBnYg33h8svn15do7dLg=
+github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad h1:8KCMtGwuRhwG1QByjMhX3y8pCODm6jCeO6dPXs/CkPI=
+github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad/go.mod h1:2p7xtAu4KbQV9y6LZx8V8d8YfAV5SyMPMqvxb4SbPQg=
 github.com/getlantern/golog v0.0.0-20230503153817-8e72de7e0a65 h1:NlQedYmPI3pRAXJb+hLVVDGqfvvXGRPV8vp7XOjKAZ0=
 github.com/getlantern/golog v0.0.0-20230503153817-8e72de7e0a65/go.mod h1:+ZU1h+iOVqWReBpky6d5Y2WL0sF2Llxu+QcxJFs2+OU=
 github.com/getlantern/hex v0.0.0-20220104173244-ad7e4b9194dc h1:sue+aeVx7JF5v36H1HfvcGFImLpSD5goj8d+MitovDU=
@@ -268,8 +272,8 @@ github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e h1:iJfNXnhg
 github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e/go.mod h1:ag5g9aWUw2FJcX5RVRpJ9EBQBy5yJuy2WXDouIn/m4w=
 github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c h1:o/g+bSuPUZbaMW+uUTva+dJL0z3iggv1tfWjWXhHwGc=
 github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c/go.mod h1:STx0VqyCmhU9x0V/WAqkT5w8FyJyEmF6SzsMtURGfvU=
-github.com/getlantern/lantern-box v0.0.263 h1:raSejJKM+2YsbJ/rmm/etduz3yrH2rHyFsdiWr5i72k=
-github.com/getlantern/lantern-box v0.0.263/go.mod h1:daiLour4JkndufY3R686WLwUAUuMYxbp0CpSRbgSHwY=
+github.com/getlantern/lantern-box v0.0.274 h1:idtV6QvMgslrvJtVAO3weO6uW9ShVRkuYr/gcIxTeBI=
+github.com/getlantern/lantern-box v0.0.274/go.mod h1:b5+bW/UA+6p/lPzI8/3pbH+abwNg6njTd29cYPiu7fY=
 github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395 h1:grfGavAUp2E9w9ZoJuM3FyWyQ0sCJ64V4ZMKtZKRqTc=
 github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395/go.mod h1:3JpJgwi4KEI6rS9loOAvcBp+F2jP65d0tTg2GQcTPBU=
 github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534 h1:3BwvWj0JZzFEvNNiMhCu4bf60nqcIuQpTYb00Ezm1ag=
@@ -300,8 +304,8 @@ github.com/getlantern/sing-tun v0.9.6-lantern h1:R3S+jfk7scBIe4fkZvDkFnDhdIxsXe8
 github.com/getlantern/sing-tun v0.9.6-lantern/go.mod h1:3EgPst7agntRO7D6GOsiZ1l9FoqdLeuWmKT5TnWkmf0=
 github.com/getlantern/soar v0.2.6 h1:+6yHefUB72VcdbOpKRbP9l8qVV+Wn5tH4ceiG2PYHjU=
 github.com/getlantern/soar v0.2.6/go.mod h1:6T2+Kbx0GVqYIHqfEaUqlYI5ZRRVZYYhuoMWcxHC+xA=
-github.com/getlantern/twiddle v0.0.0-20261209015903-5ae3a73f64d0 h1:mq5jK2PNOyxxpzTAk4VUG4O3hWLwrJiXGq63lpEgzo4=
-github.com/getlantern/twiddle v0.0.0-20261209015903-5ae3a73f64d0/go.mod h1:aU9c2/kcZhCxXCOZMN/Vulc+baDNHecqlvgLXOIeyOY=
+github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49 h1:RhrCxTzNe/9fHQ2NMmIqYQfwm/CgcJadL5MdAu/zwKc=
+github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49/go.mod h1:aU9c2/kcZhCxXCOZMN/Vulc+baDNHecqlvgLXOIeyOY=
 github.com/getlantern/utls-metacubex v1.8.7-lantern.1 h1:Y4RJBYbBLvR1rgH9GBrCHH4XSAJFSLi9QQm8oDZHuHw=
 github.com/getlantern/utls-metacubex v1.8.7-lantern.1/go.mod h1:kncGGVhFaoGn5M3pFe3SXhZCzsbCJayNOH4UEqTKTko=
 github.com/getlantern/water v0.7.1-alpha.0.20260309190745-bd547c14b4aa h1:goZee1cURbWPiqX1xyjfwLB/zByQ50hEwonnnyLmcJQ=
@@ -577,6 +581,10 @@ github.com/onsi/gomega v1.4.3/go.mod h1:ex+gbHU/CVuBBDIJjb2X0qEXbFg53c61hWP/1Cpa
 github.com/openai/openai-go/v3 v3.26.0 h1:bRt6H/ozMNt/dDkN4gobnLqaEGrRGBzmbVs0xxJEnQE=
 github.com/openai/openai-go/v3 v3.26.0/go.mod h1:cdufnVK14cWcT9qA1rRtrXx4FTRsgbDPW7Ia7SS5cZo=
 github.com/openzipkin/zipkin-go v0.1.6/go.mod h1:QgAqvLzwWbR/WpD4A3cGpPtJrZXNIiJc5AZX7/PBEpw=
+github.com/oschwald/geoip2-golang v1.9.0 h1:uvD3O6fXAXs+usU+UGExshpdP13GAqp4GBrzN7IgKZc=
+github.com/oschwald/geoip2-golang v1.9.0/go.mod h1:BHK6TvDyATVQhKNbQBdrj9eAvuwOMi2zSFXizL3K81Y=
+github.com/oschwald/maxminddb-golang v1.13.1 h1:G3wwjdN9JmIK2o/ermkHM+98oX5fS+k5MbwsmL4MRQE=
+github.com/oschwald/maxminddb-golang v1.13.1/go.mod h1:K4pgV9N/GcK694KSTmVSDTODk4IsCNThNdTmnaBZ/F8=
 github.com/oxtoacart/bpool v0.0.0-20190530202638-03653db5a59c h1:rp5dCmg/yLR3mgFuSOe4oEnDDmGLROTvMragMUXpTQw=
 github.com/oxtoacart/bpool v0.0.0-20190530202638-03653db5a59c/go.mod h1:X07ZCGwUbLaax7L0S3Tw4hpejzu63ZrrQiUe6W0hcy0=
 github.com/philhofer/fwd v1.0.0/go.mod h1:gk3iGcWd9+svBvR0sR+KPcfE+RNWozjowpeBVG3ZVNU=

@@ -90,6 +90,8 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		C.CapabilityUnboundedDirectExitObfs,
 		// sing-box-minimal v1.14.2-lantern.4+ with the utls-metacubex fork honors ech.outer_server_name.
 		C.CapabilityECHOuterServerName,
+		// lantern-box v0.0.274+ runs the outbound-eval service.
+		C.CapabilityOutboundEvaluation,
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
