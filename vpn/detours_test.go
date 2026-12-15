@@ -77,6 +77,17 @@ func withDetour(t *testing.T, out *O.Outbound, detour string) {
 	w.ReplaceDialerOptions(d)
 }
 
+// shapedServer returns a server tagged tag that dials as server does but
+// through detour, as a config gives it: with a copy of detour tagged by its
+// content.
+func shapedServer(t *testing.T, tag string, server, detour O.Outbound) *servers.Server {
+	t.Helper()
+	withDetour(t, &server, detour.Tag)
+	out, detours, err := servers.WithDetours(server, map[string]O.Outbound{detour.Tag: detour})
+	require.NoError(t, err)
+	return &servers.Server{Tag: tag, Type: server.Type, IsLantern: true, Options: out, Detours: detours}
+}
+
 func httpVia(tag, detour string) O.Outbound {
 	return O.Outbound{Type: C.TypeHTTP, Tag: tag, Options: &O.HTTPOutboundOptions{
 		DialerOptions: O.DialerOptions{Detour: detour},
@@ -89,9 +100,9 @@ func httpVia(tag, detour string) O.Outbound {
 // Removing the server removes the detour once its teardown has run.
 func TestLiveTunnelAddsAndSweepsServerDetours(t *testing.T) {
 	tun := startPolicyTestTunnel(t)
-	detour, dials := connectCounter(t, "via~0123456789ab")
-	srv := &servers.Server{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true,
-		Options: httpVia("shaped", detour.Tag), Detours: []O.Outbound{detour}}
+	via, dials := connectCounter(t, "via")
+	srv := shapedServer(t, "shaped", httpVia("shaped", ""), via)
+	detour := srv.Detours[0]
 
 	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
 	_, found := tun.outboundMgr.Outbound(detour.Tag)
@@ -113,9 +124,9 @@ func TestLiveTunnelAddsAndSweepsServerDetours(t *testing.T) {
 // The sweep never removes a detour something still dials through.
 func TestSweepKeepsDetoursInUse(t *testing.T) {
 	tun := startPolicyTestTunnel(t)
-	detour := O.Outbound{Type: C.TypeDirect, Tag: "via~0123456789ab", Options: &O.DirectOutboundOptions{}}
-	srv := &servers.Server{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true,
-		Options: httpVia("shaped", detour.Tag), Detours: []O.Outbound{detour}}
+	srv := shapedServer(t, "shaped", httpVia("shaped", ""),
+		O.Outbound{Type: C.TypeDirect, Tag: "via", Options: &O.DirectOutboundOptions{}})
+	detour := srv.Detours[0]
 	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
 	tun.outboundMu.Lock()
 	tun.sweepDetoursLocked()
@@ -128,9 +139,10 @@ func TestSweepKeepsDetoursInUse(t *testing.T) {
 // without it.
 func TestServerWithBrokenDetourIsNotLoaded(t *testing.T) {
 	tun := startPolicyTestTunnel(t)
-	detour := O.Outbound{Type: "unregistered-type", Tag: "via~0123456789ab", Options: &O.DirectOutboundOptions{}}
-	srv := &servers.Server{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true,
-		Options: httpVia("shaped", detour.Tag), Detours: []O.Outbound{detour}}
+	// Tagged by its content, so it passes the checks, but no outbound builds
+	// from it.
+	srv := shapedServer(t, "shaped", httpVia("shaped", ""), O.Outbound{Type: C.TypeShadowsocks, Tag: "via",
+		Options: &O.ShadowsocksOutboundOptions{Method: "no-such-method", ServerOptions: O.ServerOptions{Server: "192.0.2.1", ServerPort: 443}}})
 	assert.Error(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
 	_, found := tun.outboundMgr.Outbound("shaped")
 	assert.False(t, found)
@@ -221,9 +233,9 @@ func TestDetoursFor(t *testing.T) {
 // removes it, so the sweep keeps the detour meanwhile.
 func TestSweepKeepsDetoursOfDrainingServers(t *testing.T) {
 	tun := startPolicyTestTunnel(t)
-	detour := O.Outbound{Type: C.TypeDirect, Tag: "via~0123456789ab", Options: &O.DirectOutboundOptions{}}
-	srv := &servers.Server{Tag: "shaped", Type: C.TypeHTTP, IsLantern: true,
-		Options: httpVia("shaped", detour.Tag), Detours: []O.Outbound{detour}}
+	srv := shapedServer(t, "shaped", httpVia("shaped", ""),
+		O.Outbound{Type: C.TypeDirect, Tag: "via", Options: &O.DirectOutboundOptions{}})
+	detour := srv.Detours[0]
 	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
 
 	tun.outboundMu.Lock()
@@ -234,4 +246,29 @@ func TestSweepKeepsDetoursOfDrainingServers(t *testing.T) {
 	tun.sweepDetoursLocked()
 	_, found := tun.outboundMgr.Outbound(detour.Tag)
 	assert.True(t, found, "swept while a draining server still dials through it")
+}
+
+// A detour under the tag of an outbound the tunnel doesn't track as one is
+// refused, not adopted: the sweep would remove that outbound later.
+func TestAddDetoursRefusesAnotherOutboundsTag(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	tun.outboundMu.Lock()
+	defer tun.outboundMu.Unlock()
+	err := tun.addDetoursLocked([]O.Outbound{{Type: C.TypeDirect, Tag: ManualSelectTag, Options: &O.DirectOutboundOptions{}}})
+	assert.Error(t, err)
+	assert.NotContains(t, tun.detourTags, ManualSelectTag)
+}
+
+// A tunnel with no detours still forgets the servers whose teardown has run.
+func TestSweepForgetsDrainedServers(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	srv := &servers.Server{Tag: "plain", Type: C.TypeHTTP, IsLantern: true, Options: httpVia("plain", "")}
+	require.NoError(t, tun.addOutbounds(servers.ServerList{Servers: []*servers.Server{srv}}))
+	require.NoError(t, tun.removeOutbounds([]string{"plain"}))
+	require.Eventually(t, func() bool {
+		tun.outboundMu.Lock()
+		defer tun.outboundMu.Unlock()
+		tun.sweepDetoursLocked()
+		return len(tun.draining) == 0
+	}, 10*time.Second, 50*time.Millisecond)
 }

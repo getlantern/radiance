@@ -177,7 +177,13 @@ func (s *Server) Clone() *Server {
 // CheckHostAccess returns an error wrapping [hostaccess.ErrDenied] if the
 // server's options would let it act on the host beyond making network
 // connections.
+//
+// It also checks the server's detours are its own (CheckDetours): every path
+// that takes a server in runs this.
 func (s *Server) CheckHostAccess() error {
+	if err := s.CheckDetours(); err != nil {
+		return err
+	}
 	for _, d := range s.Detours {
 		if err := hostaccess.CheckOutbound(d); err != nil {
 			return err

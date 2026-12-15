@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 
 	box "github.com/getlantern/lantern-box"
+
+	"github.com/getlantern/radiance/internal/tlsidentity"
 )
 
 // DetourOf returns the tag o dials through, or "" for none.
@@ -65,13 +68,9 @@ func WithDetours(o option.Outbound, byTag map[string]option.Outbound) (option.Ou
 			return o, nil, fmt.Errorf("outbound %q: detour %q: %w", o.Tag, d.Tag, err)
 		}
 		setDetour(&cp, next)
-		cp.Tag = ""
-		b, err := json.MarshalContext(ctx, &cp)
-		if err != nil {
+		if cp.Tag, err = contentTag(ctx, d.Tag, cp); err != nil {
 			return o, nil, fmt.Errorf("outbound %q: detour %q: %w", o.Tag, d.Tag, err)
 		}
-		sum := sha256.Sum256(b)
-		cp.Tag = d.Tag + "~" + hex.EncodeToString(sum[:6])
 		next = cp.Tag
 		detours = append(detours, cp)
 	}
@@ -81,6 +80,58 @@ func WithDetours(o option.Outbound, byTag map[string]option.Outbound) (option.Ou
 	}
 	setDetour(&out, next)
 	return out, detours, nil
+}
+
+// contentTag returns base~hash, hash naming d's content apart from its tag,
+// as TLS verification normalizes it (WithTLSVerification), so a stored copy
+// still matches.
+func contentTag(ctx context.Context, base string, d option.Outbound) (string, error) {
+	d.Tag = ""
+	d.Options = tlsidentity.Options(d.Options)
+	b, err := json.MarshalContext(ctx, &d)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return base + "~" + hex.EncodeToString(sum[:6]), nil
+}
+
+// CheckDetours returns an error unless each of s's detours is tagged by its
+// content, as WithDetours tags it, and the chain runs from s through each in
+// turn. A detour's tag is all that lets it be created, reused or swept with
+// its server, so one under any other tag, such as a selection group's, could
+// take that outbound over.
+func (s *Server) CheckDetours() error {
+	if len(s.Detours) == 0 {
+		return nil
+	}
+	out, ok := s.Options.(option.Outbound)
+	if !ok {
+		return fmt.Errorf("server %q: detours on a server that isn't an outbound", s.Tag)
+	}
+	ctx := box.Context(context.Background())
+	next := ""
+	for _, d := range s.Detours {
+		if DetourOf(d) != next {
+			return fmt.Errorf("server %q: detour %q doesn't continue the chain", s.Tag, d.Tag)
+		}
+		base, _, found := strings.Cut(d.Tag, "~")
+		if !found {
+			return fmt.Errorf("server %q: detour %q isn't tagged by its content", s.Tag, d.Tag)
+		}
+		want, err := contentTag(ctx, base, d)
+		if err != nil {
+			return fmt.Errorf("server %q: detour %q: %w", s.Tag, d.Tag, err)
+		}
+		if d.Tag != want {
+			return fmt.Errorf("server %q: detour %q isn't tagged by its content", s.Tag, d.Tag)
+		}
+		next = d.Tag
+	}
+	if DetourOf(out) != next {
+		return fmt.Errorf("server %q: doesn't dial through its detours", s.Tag)
+	}
+	return nil
 }
 
 // copyOutbound returns a deep copy of o, through its JSON.

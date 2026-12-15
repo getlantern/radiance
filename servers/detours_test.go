@@ -228,3 +228,26 @@ func TestDetourCopyWins(t *testing.T) {
 		assert.Len(t, got.Detours, 1)
 	}
 }
+
+// Only detours tagged by their content, in a chain the server dials through,
+// pass: a detour under any other tag could take that outbound over.
+func TestCheckDetours(t *testing.T) {
+	out, detours, err := WithDetours(httpOut("p", "g"), byTag(glamourOut("g", `{}`, "")))
+	require.NoError(t, err)
+	good := &Server{Tag: "p", Options: out, Detours: detours}
+	require.NoError(t, good.CheckDetours())
+	require.NoError(t, good.CheckHostAccess())
+
+	hijack := glamourOut("manual", `{}`, "")
+	for name, srv := range map[string]*Server{
+		"another outbound's tag": {Tag: "p", Options: httpOut("p", "manual"), Detours: []option.Outbound{hijack}},
+		"tag not from content": {Tag: "p", Options: httpOut("p", "g~000000000000"),
+			Detours: []option.Outbound{glamourOut("g~000000000000", `{}`, "")}},
+		"content changed under the tag": {Tag: "p", Options: out,
+			Detours: []option.Outbound{glamourOut(detours[0].Tag, `{"rules":[9]}`, "")}},
+		"server not dialing through it": {Tag: "p", Options: httpOut("p", ""), Detours: detours},
+	} {
+		assert.Error(t, srv.CheckDetours(), name)
+		assert.Error(t, srv.CheckHostAccess(), name)
+	}
+}

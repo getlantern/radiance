@@ -1466,7 +1466,11 @@ func (t *tunnel) addDetoursLocked(detours []O.Outbound) error {
 	}
 	for _, d := range detours {
 		if _, exists := t.outboundMgr.Outbound(d.Tag); exists {
-			t.detourTags[d.Tag] = struct{}{}
+			// Only a detour already tracked: any other outbound under the tag
+			// is not this server's to share, or to sweep.
+			if _, ours := t.detourTags[d.Tag]; !ours {
+				return fmt.Errorf("detour %q: the tag is another outbound's", d.Tag)
+			}
 			continue
 		}
 		logger := t.logFactory.NewLogger("outbound/" + d.Tag + "[" + d.Type + "]")
@@ -1484,6 +1488,15 @@ func (t *tunnel) addDetoursLocked(detours []O.Outbound) error {
 // until a later sweep: removing a tag something depends on fails in sing-box
 // after it has already dropped the tag. The caller must hold t.outboundMu.
 func (t *tunnel) sweepDetoursLocked() {
+	if t.outboundMgr == nil {
+		return // not connected yet: nothing has been added or removed
+	}
+	// Forget the servers whose teardown has run, detours or not.
+	for tag := range t.draining {
+		if _, ok := t.outboundMgr.Outbound(tag); !ok {
+			delete(t.draining, tag)
+		}
+	}
 	for tag := range t.detourTags {
 		if _, exists := t.outboundMgr.Outbound(tag); !exists {
 			delete(t.detourTags, tag)
