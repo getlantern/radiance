@@ -283,11 +283,7 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 
 	c.logger.Info("Connecting VPN")
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
-	options, initialMode, err := buildOptions(boxOptions)
-	if err != nil {
-		return traces.RecordError(ctx, fmt.Errorf("failed to build options: %w", err))
-	}
-	if err := traces.RecordError(ctx, c.start(ctx, boxOptions, options, initialMode, false)); err != nil {
+	if err := traces.RecordError(ctx, c.buildAndStart(ctx, boxOptions, false)); err != nil {
 		c.logger.Error("Failed to connect VPN", "error", err)
 		return err
 	}
@@ -313,6 +309,49 @@ func (c *VPNClient) Disconnect() error {
 	return nil
 }
 
+// errBuildOptions marks a failure to build the box options, before any tunnel
+// was started.
+var errBuildOptions = errors.New("failed to build options")
+
+// buildAndStart builds the box options and starts the tunnel.
+//
+// sing-box aborts box construction on the first outbound or endpoint that fails
+// to build, so one malformed server in the config would keep the VPN from
+// starting at all, and on every retry, since the config is persisted
+// (engineering#3904). When construction fails on a server the config provided,
+// that server is dropped and the tunnel is built and started again without it.
+// Each pass drops one server, so this ends.
+func (c *VPNClient) buildAndStart(ctx context.Context, boxOptions BoxOptions, isRestart bool) error {
+	var lastDrop error
+	for {
+		options, initialMode, err := buildOptions(boxOptions)
+		if err != nil {
+			if lastDrop == nil {
+				return fmt.Errorf("%w: %w", errBuildOptions, err)
+			}
+			// Name the construction failure too: with every server dropped,
+			// "no outbounds" alone would hide why.
+			err = fmt.Errorf("%w: %w (after dropping a server that failed: %w)", errBuildOptions, err, lastDrop)
+			// start left the status at Connecting for the retry.
+			c.setStatus(ErrorStatus, err)
+			return err
+		}
+		err = c.start(ctx, boxOptions, options, initialMode, isRestart)
+		next, ok := withoutUnbuildableServer(boxOptions, options, err)
+		if !ok {
+			return err
+		}
+		boxOptions, lastDrop = next, err
+		// Selectors left with no members still construct, so without this a
+		// rebuild could report Connected with no way out.
+		if !hasSelectableServer(boxOptions) {
+			err = fmt.Errorf("no server left to connect through after dropping one that failed: %w", lastDrop)
+			c.setStatus(ErrorStatus, err)
+			return err
+		}
+	}
+}
+
 func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options option.Options, initialMode string, isRestart bool) error {
 	configureBufPool()
 	c.logger.Debug("Starting tunnel")
@@ -332,6 +371,12 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 			c.setStatus(Connected, nil)
 			c.logger.Debug("Tunnel started")
 			return nil
+		}
+		// buildAndStart drops the server and starts again, so the status stays
+		// at Connecting rather than reporting a failure that is about to be
+		// retried.
+		if _, _, _, ok := unbuildableServer(boxOptions, options, err); ok {
+			return err
 		}
 		// Wintun derives the adapter's device identity from its name, so only a new
 		// name escapes the collision.
@@ -408,14 +453,16 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 		return traces.RecordError(ctx, fmt.Errorf("closing tunnel: %w", err))
 	}
 	boxOptions = c.withReverse(c.withPersonalProxyRooms(boxOptions))
-	options, initialMode, err := buildOptions(boxOptions)
-	if err != nil {
-		c.setStatus(ErrorStatus, err)
-		return traces.RecordError(ctx, fmt.Errorf("failed to build options: %w", err))
-	}
-	if err := c.start(ctx, boxOptions, options, initialMode, true); err != nil {
+	if err := c.buildAndStart(ctx, boxOptions, true); err != nil {
+		if errors.Is(err, errBuildOptions) {
+			// buildAndStart already reported a build that failed after a drop.
+			if c.Status() != ErrorStatus {
+				c.setStatus(ErrorStatus, err)
+			}
+			return traces.RecordError(ctx, err)
+		}
 		c.logger.Error("starting tunnel", "error", err)
-		// c.start already set ErrorStatus; the guard lets Restarting→ErrorStatus through.
+		// c.start already set ErrorStatus; the guard lets Connecting→ErrorStatus through.
 		return traces.RecordError(ctx, fmt.Errorf("starting tunnel: %w", err))
 	}
 	c.logger.Info("Tunnel restarted successfully")
