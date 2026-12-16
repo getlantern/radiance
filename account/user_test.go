@@ -428,13 +428,17 @@ func TestLogoutRejectsRecoveryUntilAnonymousUserIsSaved(t *testing.T) {
 	require.Empty(t, settings.GetString(settings.TokenKey))
 
 	incomplete := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/user-create", r.URL.Path)
+		assert.Equal(t, "true", r.Header.Get(skipDeviceRecoveryHeader))
 		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 3})
 	}))
 	defer incomplete.Close()
 	ac.proURL = incomplete.URL
-	_, err = ac.NewUser(ctx)
-	require.ErrorContains(t, err, "missing anonymous account credentials")
-	require.Zero(t, settings.GetInt64(settings.UserIDKey))
+	for _, refresh := range []func(context.Context) (*UserData, error){ac.NewUser, ac.FetchUserData} {
+		_, err = refresh(ctx)
+		require.ErrorContains(t, err, "missing anonymous account credentials")
+		require.Zero(t, settings.GetInt64(settings.UserIDKey))
+	}
 
 	retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/user-create", r.URL.Path)
@@ -447,6 +451,47 @@ func TestLogoutRejectsRecoveryUntilAnonymousUserIsSaved(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
 	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
+func TestLogoutDiscardsPreviousAccountResponses(t *testing.T) {
+	for _, endpoint := range []string{"user-data", "user-create"} {
+		t.Run(endpoint, func(t *testing.T) {
+			ac, _ := newTestClient(t)
+			ac.setData(&UserData{LegacyID: 1, LegacyToken: "previous"})
+			requested, release := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(skipDeviceRecoveryHeader) == "true" {
+					writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 2, Token: "fresh"})
+					return
+				}
+				close(requested)
+				<-release
+				writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 1, Token: "previous", UserLevel: "pro"})
+			}))
+			defer server.Close()
+			ac.proURL = server.URL
+
+			refresh := ac.FetchUserData
+			if endpoint == "user-create" {
+				refresh = ac.NewUser
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := refresh(t.Context())
+				done <- err
+			}()
+			<-requested
+			_, err := ac.Logout(t.Context(), "test@example.com")
+			close(release)
+			refreshErr := <-done
+			require.NoError(t, err)
+			require.NoError(t, settings.Reload())
+			require.Equal(t, int64(2), settings.GetInt64(settings.UserIDKey))
+			require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
+			require.False(t, settings.IsPro())
+			require.ErrorContains(t, refreshErr, "account changed")
+		})
+	}
 }
 
 func TestLogoutOmitsCredentials(t *testing.T) {

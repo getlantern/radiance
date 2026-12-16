@@ -37,11 +37,14 @@ type UserData = protos.LoginResponse
 // NewUser recovers the device's account or creates an anonymous one.
 // After logout it rejects any linked account returned by the server.
 func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
+	return a.newUser(ctx, settings.GetInt64(settings.UserIDKey), settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
+func (a *Client) newUser(ctx context.Context, requestID int64, skipRecovery bool) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
 
 	var headers map[string]string
-	skipRecovery := settings.GetBool(settings.SkipDeviceRecoveryKey)
 	if skipRecovery {
 		headers = map[string]string{skipDeviceRecoveryHeader: "true"}
 	}
@@ -63,7 +66,7 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 			return nil, traces.RecordError(ctx, errors.New("missing anonymous account credentials after logout"))
 		}
 	}
-	return a.storeData(ctx, userResp)
+	return a.storeData(ctx, userResp, requestID)
 }
 
 // FetchUserData fetches user data from the server.
@@ -75,6 +78,10 @@ func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 
 // fetchUserData fetches the user's account data and stores it.
 func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
+	requestID := settings.GetInt64(settings.UserIDKey)
+	if requestID == 0 && settings.GetBool(settings.SkipDeviceRecoveryKey) {
+		return a.newUser(ctx, 0, true)
+	}
 	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
@@ -84,7 +91,7 @@ func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	return a.storeData(ctx, userResp)
+	return a.storeData(ctx, userResp, requestID)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -95,7 +102,7 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse, requestID int64) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -110,7 +117,10 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserDat
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
+	if requestID != settings.GetInt64(settings.UserIDKey) {
+		return nil, traces.RecordError(ctx, errors.New("account changed during user data request"))
+	}
+	if resp.Token == "" && resp.UserId != 0 && resp.UserId == requestID {
 		resp.Token = settings.GetString(settings.TokenKey)
 	}
 	login := &UserData{
@@ -333,7 +343,7 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	}
 	// A retry after a successful unlink only needs the anonymous account.
 	if logout.LegacyUserID == 0 && settings.GetBool(settings.SkipDeviceRecoveryKey) {
-		return a.NewUser(ctx)
+		return a.newUser(ctx, 0, true)
 	}
 	a.logger.Info("Logout request", "JWTTokenSet", logout.Token != "")
 	headers := map[string]string{skipDeviceRecoveryHeader: "true"}
@@ -354,7 +364,7 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	if clearErr != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("saving logout state: %w", clearErr))
 	}
-	return a.NewUser(ctx)
+	return a.newUser(ctx, 0, true)
 }
 
 // StartRecoveryByEmail initializes the account recovery process for the provided email.
