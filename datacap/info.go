@@ -4,13 +4,16 @@ package datacap
 // fields the estimator sets locally.
 type Info struct {
 	Enabled bool `json:"enabled"`
-	// Usage is set only when Enabled is true.
+	// Usage describes the cap only when Enabled is true; the server may send
+	// it zeroed otherwise.
 	Usage *Usage `json:"usage,omitempty"`
-	// Exhausted is set locally when the estimated usage has reached the
-	// allotment. It is not part of the server JSON payload.
+	// Exhausted is set locally when the server's last reading shows the
+	// allotment spent and its end still to come. It is not part of the server
+	// JSON payload.
 	Exhausted bool `json:"exhausted,omitempty"`
-	// PendingWarning is set locally to the level of the warning raised and
-	// not yet acknowledged in this allotment, or 0 if there is none.
+	// PendingWarning is set locally to the highest level the server's last
+	// reading reaches that hasn't been acknowledged in its allotment, or 0 if
+	// there is none.
 	PendingWarning int `json:"pendingWarning,omitempty"`
 }
 

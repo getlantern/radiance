@@ -68,39 +68,3 @@ func TestUsageStatsRepairRefusesARelativeLink(t *testing.T) {
 		assert.Equal(t, otherUsageMode(), info.Mode().Perm(), p)
 	}
 }
-
-// A FIFO in the file's place neither blocks the repair nor changes mode.
-func TestShareUsageFileLeavesAFIFOAlone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage-stats.json")
-	require.NoError(t, syscall.Mkfifo(path, uint32(otherUsageMode())))
-	require.NoError(t, os.Chmod(path, otherUsageMode()))
-
-	done := make(chan struct{})
-	go func() {
-		shareUsageFile(path, false)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the repair blocked on a FIFO")
-	}
-	info, err := os.Lstat(path)
-	require.NoError(t, err)
-	assert.Equal(t, otherUsageMode(), info.Mode().Perm())
-}
-
-// A file another user owns keeps its mode, so root never widens it.
-func TestUsageStatsRepairLeavesAnotherUsersFileAlone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage-stats.json")
-	require.NoError(t, os.WriteFile(path, []byte("{}"), 0o600))
-	require.NoError(t, os.Chmod(path, otherUsageMode()))
-	euid := usageEUID
-	usageEUID = func() int { return os.Geteuid() + 1 }
-	t.Cleanup(func() { usageEUID = euid })
-
-	NewUsageStats(path)
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	assert.Equal(t, otherUsageMode(), info.Mode().Perm())
-}

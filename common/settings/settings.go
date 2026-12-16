@@ -91,9 +91,6 @@ const (
 	SelectedServerKey _key = "selected_server" // [servers.Server] Server.Options is not stored
 
 	PreferredLocationKey _key = "preferred_location" // [common.PreferredLocation]
-	// DataCapWarningsKey is the highest datacap warning level acknowledged in one
-	// allotment.
-	DataCapWarningsKey _key = "datacap_warnings" // [datacap.warningRecord]
 
 	settingsFileName = "settings.json"
 	// legacySettingsFileName is what v9.0.x called the same file (it was
@@ -430,33 +427,7 @@ func GetDuration(key _key) time.Duration {
 // every value takes once it has passed through the settings file. A missing
 // key is not an error and leaves out untouched.
 func GetStruct(key _key, out any) error {
-	return decodeStruct(snapshot(), key, out)
-}
-
-// UpdateStruct decodes the value at key into a T, as GetStruct does, and
-// persists the value update returns when it reports a change, deciding
-// against the file's state under the settings write lock. It returns the
-// value key holds afterward.
-func UpdateStruct[T any](key _key, update func(T) (T, bool)) (T, error) {
-	var result T
-	err := mutate(func(next *koanf.Koanf) (map[string]pendingWrite, error) {
-		var cur T
-		if err := decodeStruct(next, key, &cur); err != nil {
-			return nil, err
-		}
-		updated, changed := update(cur)
-		if !changed {
-			result = cur
-			return nil, nil
-		}
-		result = updated
-		return map[string]pendingWrite{key.String(): {value: updated}}, nil
-	})
-	return result, err
-}
-
-func decodeStruct(from *koanf.Koanf, key _key, out any) error {
-	raw := from.Get(key.String())
+	raw := snapshot().Get(key.String())
 	if raw == nil {
 		return nil
 	}

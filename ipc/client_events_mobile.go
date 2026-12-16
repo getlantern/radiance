@@ -141,8 +141,8 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 }
 
 // DataCapStream streams the datacap estimate: the current one on subscribing
-// and each time the stream connects, then each change. Blocks until ctx is
-// cancelled.
+// and each time the stream connects, then the latest one after each
+// [datacap.InfoEvent] or group of them. Blocks until ctx is cancelled.
 func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
 	// The bus worker, this goroutine and the SSE stream all call handler. A
 	// local estimate is read under mu too, so they arrive in the order read.

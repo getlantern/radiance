@@ -36,6 +36,7 @@ var allowedFiles = map[string]string{
 	"cmd/lanternd/lanternd.go":        "installs the lanternd executable, which must be executable",
 	"cmd/lanternd/lanternd_linux.go":  "installs the systemd unit, which systemd must read",
 	"cmd/lanternd/lanternd_darwin.go": "installs the launchd plist, which launchd must read",
+	"common/fileperm/share_unix.go":   "package fileperm itself, which names its constants unqualified",
 	"ipc/socket.go":                   "the IPC socket's mode controls which users can connect",
 	"ipc/socket_mobile.go":            "the IPC socket's mode controls which users can connect",
 	"cmd/kindling-tester/main.go":     "test tool output",

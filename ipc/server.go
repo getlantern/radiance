@@ -1433,7 +1433,7 @@ func (s *localapi) accountDataCapHandler(w http.ResponseWriter, r *http.Request)
 }
 
 // accountDataCapStreamHandler streams the datacap estimate on subscribe and
-// whenever it changes.
+// after each [datacap.InfoEvent] or group of them.
 func (s *localapi) accountDataCapStreamHandler(w http.ResponseWriter, r *http.Request) {
 	sseStateStream[datacap.InfoEvent](w, r, func() (*datacap.Info, bool) {
 		return s.backend(r.Context()).DataCapEstimate()

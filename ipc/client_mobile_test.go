@@ -183,7 +183,7 @@ func TestConfigEventsLocalCallsDoNotOverlap(t *testing.T) {
 // the stream on subscribing and on each change.
 func TestDataCapStreamLocalSendsFallbackEstimate(t *testing.T) {
 	end := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-	b, m := dataCapBackend(t, end)
+	b, e, setUsed := dataCapBackend(t, end)
 	client := newClient()
 	client.localapi = newLocalAPI(b, false)
 	client.localOnly = true
@@ -206,7 +206,8 @@ func TestDataCapStreamLocalSendsFallbackEstimate(t *testing.T) {
 		}
 	}
 	require.Equal(t, datacap.LevelHigh, next().PendingWarning)
-	m.Add(200_000)
+	setUsed(1000000)
+	e.Refresh()
 	require.Equal(t, datacap.LevelFull, next().PendingWarning)
 	cancel()
 	<-done

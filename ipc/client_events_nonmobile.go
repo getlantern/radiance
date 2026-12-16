@@ -80,7 +80,8 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 }
 
 // DataCapStream streams the datacap estimate: the current one each time the
-// stream connects, then each change. Blocks until ctx is cancelled.
+// stream connects, then the latest one after each [datacap.InfoEvent] or group
+// of them. Blocks until ctx is cancelled.
 func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
 	return c.sseRetryLoop(ctx, accountDataCapStreamEndpoint, func(data []byte) {
 		var info datacap.Info

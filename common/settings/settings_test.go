@@ -834,44 +834,6 @@ func TestConditionalWritesDecideAgainstFile(t *testing.T) {
 		require.NoError(t, SetIfAbsent(LogLevelKey, "info"))
 		assert.Equal(t, "info", GetString(LogLevelKey))
 	})
-
-	type counter struct {
-		N int `json:"n"`
-	}
-	raise := func(to int) func(counter) (counter, bool) {
-		return func(c counter) (counter, bool) {
-			if to <= c.N {
-				return c, false
-			}
-			return counter{N: to}, true
-		}
-	}
-
-	t.Run("UpdateStruct decides against a value another process wrote", func(t *testing.T) {
-		path := initAt(t, `{}`)
-		require.NoError(t, Set(DataCapWarningsKey, counter{N: 1}))
-		require.NoError(t, os.WriteFile(path, []byte(`{"datacap_warnings": {"n": 5}}`), 0644))
-
-		got, err := UpdateStruct(DataCapWarningsKey, raise(3))
-		require.NoError(t, err)
-		assert.Equal(t, counter{N: 5}, got)
-		var stored counter
-		require.NoError(t, GetStruct(DataCapWarningsKey, &stored))
-		assert.Equal(t, counter{N: 5}, stored)
-	})
-
-	t.Run("UpdateStruct persists a change", func(t *testing.T) {
-		path := initAt(t, `{"datacap_warnings": {"n": 1}}`)
-
-		got, err := UpdateStruct(DataCapWarningsKey, raise(3))
-		require.NoError(t, err)
-		assert.Equal(t, counter{N: 3}, got)
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		var onDisk map[string]any
-		require.NoError(t, json.Unmarshal(data, &onDisk))
-		assert.Equal(t, map[string]any{"n": float64(3)}, onDisk["datacap_warnings"])
-	})
 }
 
 func TestResetTelemetryConsentOnce(t *testing.T) {

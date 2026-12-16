@@ -147,8 +147,8 @@ type UsageStats struct {
 func NewUsageStats(path string) *UsageStats {
 	// A store that saved them in another mode, such as the root network
 	// extension on macOS, left them unreadable to the app.
-	shareUsageFile(path, false)
-	shareUsageFile(path+".lock", false)
+	fileperm.Share(path, false)
+	fileperm.Share(path+".lock", false)
 	return &UsageStats{path: path, now: time.Now, loc: helper.LocalZone, since: readUsage(path).Since}
 }
 
@@ -358,7 +358,7 @@ func (s *UsageStats) lock() (*flock.Flock, error) {
 	// fileperm.File, like the totals: the app and the root network extension
 	// on macOS both take the lock. Creating it here sets the mode whatever the
 	// umask, which flock's own create doesn't.
-	shareUsageFile(s.path+".lock", true)
+	fileperm.Share(s.path+".lock", true)
 	l := flock.New(s.path+".lock", flock.SetPermissions(fileperm.File))
 	ctx, cancel := context.WithTimeout(context.Background(), usageLockWait)
 	defer cancel()

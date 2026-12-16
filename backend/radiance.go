@@ -161,6 +161,9 @@ type LocalBackend struct {
 	connMetricsMu   sync.Mutex
 
 	dataCap *datacap.Estimator
+	// dataCapAccount is the account dataCap was built for, so that a change
+	// before startDataCapListeners still refreshes it.
+	dataCapAccount dataCapAccount
 
 	stopSelectionHistoryListener context.CancelFunc
 	selectionHistoryMu           sync.Mutex
@@ -339,10 +342,12 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	backend = r
 	r.helperActivity = helper.NewActivityTracker(filepath.Join(dataDir, "helper-activity.json"), r.sharingCounters)
 	r.usageStats = vpn.NewUsageStats(filepath.Join(dataDir, "usage-stats.json"))
-	dataCapMeter := datacap.NewMeter()
-	r.usageStats.SetLanternCounter(dataCapMeter)
-	r.dataCap = datacap.New(dataCapMeter, readDataCap(accountClient.DataCapInfo))
-	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.dataCap.Close(); return nil })
+	r.dataCap = datacap.New(readDataCap(accountClient.DataCapInfo), filepath.Join(dataDir, "datacap-warnings.json"))
+	r.dataCapAccount = currentDataCapAccount()
+	r.usageStats.SetLanternCounter(r.dataCap)
+	// First, so no reading is in flight when kindling.Close runs: a request
+	// after it starts kindling again.
+	r.shutdownFuncs = append([]func() error{func() error { r.dataCap.Close(); return nil }}, r.shutdownFuncs...)
 	vpnClient.SetUsageStats(r.usageStats, r.isPrivateServer)
 	r.sessionHistory = vpn.NewSessionHistory(slog.Default().With("service", "session_history"), r.sessionInfo())
 	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.sessionHistory.Close(); return nil })
@@ -3020,24 +3025,50 @@ func (r *LocalBackend) UseDataCapForTest(e *datacap.Estimator) {
 // disconnects, and refreshes its reading when the user or their Pro status
 // changes, since the cap depends on both.
 func (r *LocalBackend) startDataCapListeners() {
-	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
-		r.dataCap.SetConnected(evt.Status == vpn.Connected)
-	})
-	type dataCapAccount struct {
-		id  int64
-		pro bool
+	status := func() vpn.VPNStatus { return "" }
+	if r.vpnClient != nil {
+		status = r.vpnClient.Status
 	}
-	current := func() dataCapAccount {
-		return dataCapAccount{settings.GetInt64(settings.UserIDKey), settings.IsPro()}
-	}
-	// A subscriber's callbacks run one at a time, so last needs no lock.
-	last := current()
-	events.SubscribeContext(r.ctx, func(account.UserChangeEvent) {
-		if now := current(); now != last {
+	r.startDataCapListenersWith(status)
+}
+
+func (r *LocalBackend) startDataCapListenersWith(vpnStatus func() vpn.VPNStatus) {
+	var accountMu sync.Mutex
+	last := r.dataCapAccount
+	refreshIfChanged := func() {
+		accountMu.Lock()
+		defer accountMu.Unlock()
+		if now := currentDataCapAccount(); now != last {
 			last = now
 			r.dataCap.Refresh()
 		}
+	}
+	events.SubscribeContext(r.ctx, func(account.UserChangeEvent) { refreshIfChanged() })
+	// Before the status is seeded, so a refresh doesn't replace the connect
+	// reading. A reading IPC took before Start may be for the previous account.
+	refreshIfChanged()
+	var statusMu sync.Mutex
+	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		r.dataCap.SetConnected(evt.Status == vpn.Connected)
 	})
+	// Seeded after subscribing, for a tunnel that connected before Start, and
+	// read and applied under the lock the callback takes, so a status change
+	// in between isn't overwritten.
+	statusMu.Lock()
+	r.dataCap.SetConnected(vpnStatus() == vpn.Connected)
+	statusMu.Unlock()
+}
+
+// dataCapAccount is what the datacap cap depends on besides the device.
+type dataCapAccount struct {
+	id  int64
+	pro bool
+}
+
+func currentDataCapAccount() dataCapAccount {
+	return dataCapAccount{settings.GetInt64(settings.UserIDKey), settings.IsPro()}
 }
 
 func (r *LocalBackend) RemoveDevice(ctx context.Context, deviceID string) (*account.LinkResponse, error) {
