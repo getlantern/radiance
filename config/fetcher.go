@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/getlantern/glamour"
 	"github.com/getlantern/kindling"
 	"github.com/getlantern/lantern-box/protocol"
 
@@ -90,6 +91,10 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		C.CapabilityUnboundedDirectExitObfs,
 		// sing-box-minimal v1.14.2-lantern.4+ with the utls-metacubex fork honors ech.outer_server_name.
 		C.CapabilityECHOuterServerName,
+		// lantern-box v0.0.273+ has the glamour outbound, which servers dial
+		// through by detour (servers.Server.Detours); the server assigns a
+		// spec only up to the level this glamour build compiles.
+		glamour.Capability,
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)

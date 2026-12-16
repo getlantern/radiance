@@ -427,13 +427,23 @@ func TestLogoutRejectsRecoveryUntilAnonymousUserIsSaved(t *testing.T) {
 	require.NoError(t, settings.Reload())
 	require.Empty(t, settings.GetString(settings.TokenKey))
 
+	incomplete := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 3})
+	}))
+	defer incomplete.Close()
+	ac.proURL = incomplete.URL
+	_, err = ac.NewUser(ctx)
+	require.ErrorContains(t, err, "missing anonymous account credentials")
+	require.Zero(t, settings.GetInt64(settings.UserIDKey))
+
 	retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/user-create", r.URL.Path)
 		assert.Equal(t, "true", r.Header.Get("X-Lantern-Skip-Device-Recovery"))
 		writeJSONResponse(w, &protos.LoginResponse_UserData{UserId: 3, Token: "fresh"})
 	}))
 	defer retry.Close()
-	ac.proURL = retry.URL
-	_, err = ac.NewUser(ctx)
+	ac.authURL, ac.proURL = retry.URL, retry.URL
+	_, err = ac.Logout(ctx, "test@example.com")
 	require.NoError(t, err)
 	require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
 	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))

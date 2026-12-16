@@ -86,7 +86,17 @@ type tunnel struct {
 	// nonSelectableTags so an outbound dropped before the first reconcile is still
 	// torn down rather than left dialable.
 	initialNonSelectable []string
-	initialMode          string
+	// detourTags are the outbounds managed servers dial through by detour
+	// (servers.Server.Detours), seeded at connect from initialServerDetours.
+	// loadOutboundsLocked adds a server's before the server, and
+	// sweepDetoursLocked removes each once nothing dials through it.
+	detourTags           map[string]struct{}
+	initialServerDetours []string
+	// draining holds the tags removeOutboundsLocked queued for teardown that
+	// the outbound manager may still hold: until the queue removes one, it
+	// still depends on its detour.
+	draining    map[string]struct{}
+	initialMode string
 
 	// memoryMonitor starts during tunnel init in visibility-only mode.
 	// On iOS, its executor is installed later, after the connection tracker exists.
@@ -171,6 +181,10 @@ func (t *tunnel) start(ctx context.Context, options O.Options, platformIfce libb
 	}
 	t.optsMap = makeOutboundOptsMap(t.ctx, options)
 	t.nonSelectableTags = makeNonSelectableTagSet(t.initialNonSelectable, options)
+	t.detourTags = make(map[string]struct{}, len(t.initialServerDetours))
+	for _, tag := range t.initialServerDetours {
+		t.detourTags[tag] = struct{}{}
+	}
 	return nil
 }
 
@@ -692,21 +706,46 @@ func (t *tunnel) liveOutbound(tag string) adapter.Outbound {
 	return out
 }
 
-// swapIntoSelectionGroupsLocked points the manual selector and the auto
-// group at the outbound now under tag, after it replaced the one they hold.
-// The manual selector swaps it in place, keeping its selection and never
-// dropping the tag. The auto group cannot replace a member, so the tag is
-// removed and added again, directly on the group: through the group manager
-// the removal would queue the new outbound for teardown. A sole auto member
-// leaves the group empty in between, which it tolerates once started (it
-// looks up its pause manager when it needs it). The caller must hold
-// t.outboundMu.
+// swapIntoSelectionGroupsLocked points every group that holds tag at the
+// outbound now under tag, after it replaced the one they hold. The manual
+// selector and the smart-routing groups swap it in place, keeping their
+// selection and never dropping the tag. The auto group, and any other that
+// cannot replace a member, has the tag removed and added again, directly on
+// the group: through the group manager the removal would queue the new
+// outbound for teardown. A sole auto member leaves the group empty in
+// between, which it tolerates once started (it looks up its pause manager
+// when it needs it). One group's failure doesn't stop the others. The caller
+// must hold t.outboundMu.
 func (t *tunnel) swapIntoSelectionGroupsLocked(tag string) error {
-	if selector, ok := t.mutGrpMgr.OutboundGroup(ManualSelectTag); ok && slices.Contains(selector.All(), tag) {
-		if err := t.mutGrpMgr.ReplaceInGroup(ManualSelectTag, tag); err != nil {
-			return fmt.Errorf("swap %s in %s: %w", tag, ManualSelectTag, err)
+	// Every group that holds tag other than the auto group, whose swap below
+	// also probes the new outbound: the manual selector and the smart-routing
+	// groups, which would otherwise keep dialing the closed old outbound. A
+	// group that can't replace a member in place gets it removed and re-added.
+	var errs []error
+	for _, group := range t.mutGrpMgr.OutboundGroups() {
+		if group.Tag() == AutoSelectTag || !slices.Contains(group.All(), tag) {
+			continue
+		}
+		var err error
+		if _, ok := group.(lbA.MemberReplacer); ok {
+			err = t.mutGrpMgr.ReplaceInGroup(group.Tag(), tag)
+		} else if _, err = group.Remove(tag); err == nil {
+			_, err = group.Add(tag)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("swap %s in %s: %w", tag, group.Tag(), err))
 		}
 	}
+	if err := t.swapIntoAutoLocked(tag); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// swapIntoAutoLocked puts the outbound now under tag into the auto group, by
+// removing and re-adding it, which probes it. The caller must hold
+// t.outboundMu.
+func (t *tunnel) swapIntoAutoLocked(tag string) error {
 	auto, ok := t.mutGrpMgr.OutboundGroup(AutoSelectTag)
 	if !ok {
 		return fmt.Errorf("group %s not found", AutoSelectTag)
@@ -950,6 +989,7 @@ func (t *tunnel) addOutbounds(list servers.ServerList) error {
 	if errors.Is(err, errLibboxClosed) {
 		return err
 	}
+	t.sweepDetoursLocked()
 	return errors.Join(err, t.syncPersonalProxiesLocked())
 }
 
@@ -1009,6 +1049,17 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 		mutGrpMgr = t.mutGrpMgr
 		added     = 0
 	)
+	// A server's detours go in first: sing-box resolves a detour on the
+	// outbound's first dial, which joining the auto group starts, and keeps a
+	// failure. A server whose detours can't be added isn't.
+	for _, srv := range newList.Servers {
+		if err := t.addDetoursLocked(srv.Detours); err != nil {
+			slog.Warn("Failed to load server's detours", "tag", loggableTag(srv.Tag), "error", err)
+			errs = append(errs, err)
+			newOutbounds = slices.DeleteFunc(newOutbounds, func(o O.Outbound) bool { return o.Tag == srv.Tag })
+			newEndpoints = slices.DeleteFunc(newEndpoints, func(e O.Endpoint) bool { return e.Tag == srv.Tag })
+		}
+	}
 	for _, outbound := range newOutbounds {
 		logger := t.logFactory.NewLogger("outbound/" + loggableTag(outbound.Tag) + "[" + outbound.Type + "]")
 		prev := t.liveOutbound(outbound.Tag)
@@ -1139,6 +1190,12 @@ func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) err
 		if _, keep := next[tag]; keep {
 			continue
 		}
+		// sing-box drops a tag before it finds the outbounds that depend on it
+		// and fails, so one still dialed through waits for a later reconcile.
+		if t.dependedOnLocked(tag) {
+			next[tag] = struct{}{}
+			continue
+		}
 		if err := t.outboundMgr.Remove(tag); err != nil {
 			// Keep the tag tracked and its optsMap entry intact so the next
 			// reconcile retries the removal instead of leaking a stale outbound.
@@ -1217,6 +1274,7 @@ func (t *tunnel) removeOutbounds(tags []string) error {
 	if errors.Is(err, errLibboxClosed) {
 		return err
 	}
+	t.sweepDetoursLocked()
 	return errors.Join(err, t.syncPersonalProxiesLocked())
 }
 
@@ -1245,6 +1303,10 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 			errs = append(errs, err)
 		} else {
 			t.optsMap.Delete(tag)
+			if t.draining == nil {
+				t.draining = make(map[string]struct{})
+			}
+			t.draining[tag] = struct{}{}
 			removed = append(removed, tag)
 		}
 	}
@@ -1386,10 +1448,98 @@ func (t *tunnel) updateOutbounds(list servers.ServerList) error {
 			"failed_tags", newTags, "would_remove_tags", toRemove)
 	}
 
+	t.sweepDetoursLocked()
 	if err := t.syncPersonalProxiesLocked(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// addDetoursLocked creates the detours a server dials through, deepest first,
+// skipping those already there: a detour's tag names its content
+// (servers.WithDetours), so one already there is the same. detours come from
+// a server allowedServers passed, which checks them too. The caller must hold
+// t.outboundMu.
+func (t *tunnel) addDetoursLocked(detours []O.Outbound) error {
+	router := service.FromContext[adapter.Router](t.ctx)
+	if t.detourTags == nil {
+		t.detourTags = make(map[string]struct{})
+	}
+	for _, d := range detours {
+		if _, exists := t.outboundMgr.Outbound(d.Tag); exists {
+			// Only a detour already tracked: any other outbound under the tag
+			// is not this server's to share, or to sweep.
+			if _, ours := t.detourTags[d.Tag]; !ours {
+				return fmt.Errorf("detour %q: the tag is another outbound's", d.Tag)
+			}
+			continue
+		}
+		logger := t.logFactory.NewLogger("outbound/" + d.Tag + "[" + d.Type + "]")
+		if err := t.outboundMgr.Create(t.ctx, router, logger, d.Tag, d.Type, d.Options); err != nil {
+			return fmt.Errorf("detour %q: %w", d.Tag, err)
+		}
+		t.optsMap.Store(d.Tag, marshalOptions(t.ctx, d))
+		t.detourTags[d.Tag] = struct{}{}
+	}
+	return nil
+}
+
+// sweepDetoursLocked removes each server detour that no outbound dials
+// through any more. One whose last server is still queued for teardown stays
+// until a later sweep: removing a tag something depends on fails in sing-box
+// after it has already dropped the tag. The caller must hold t.outboundMu.
+func (t *tunnel) sweepDetoursLocked() {
+	if t.outboundMgr == nil {
+		return // not connected yet: nothing has been added or removed
+	}
+	// Forget the servers whose teardown has run, detours or not.
+	for tag := range t.draining {
+		if _, ok := t.outboundMgr.Outbound(tag); !ok {
+			delete(t.draining, tag)
+		}
+	}
+	for tag := range t.detourTags {
+		if _, exists := t.outboundMgr.Outbound(tag); !exists {
+			delete(t.detourTags, tag)
+			t.optsMap.Delete(tag)
+			continue
+		}
+		if t.dependedOnLocked(tag) {
+			continue
+		}
+		if err := t.outboundMgr.Remove(tag); err != nil {
+			slog.Warn("Failed to remove server detour", "tag", tag, "error", err)
+			continue
+		}
+		delete(t.detourTags, tag)
+		t.optsMap.Delete(tag)
+	}
+}
+
+// dependedOnLocked reports whether any outbound the tunnel tracks, or has
+// queued for teardown, dials through tag by detour. It looks each up by tag:
+// the manager's Outbounds returns its own slice, which the removal queue
+// reorders without t.outboundMu. Outbounds are only added under
+// t.outboundMu, so none can start depending on tag before the caller acts on
+// the answer. The caller must hold t.outboundMu.
+func (t *tunnel) dependedOnLocked(tag string) bool {
+	dependsOn := func(other string) bool {
+		o, ok := t.outboundMgr.Outbound(other)
+		return ok && slices.Contains(o.Dependencies(), tag)
+	}
+	for other := range t.draining {
+		if _, ok := t.outboundMgr.Outbound(other); !ok {
+			delete(t.draining, other)
+		} else if dependsOn(other) {
+			return true
+		}
+	}
+	for other := range t.optsMap.Iter() {
+		if dependsOn(other) {
+			return true
+		}
+	}
+	return false
 }
 
 func removeDuplicates(ctx context.Context, curr *lsync.TypedMap[string, []byte], list servers.ServerList) servers.ServerList {

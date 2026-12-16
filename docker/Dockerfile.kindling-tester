@@ -1,4 +1,4 @@
-FROM golang:1.26.10 AS builder
+FROM golang:1.26.12 AS builder
 
 COPY docker/trust /usr/local/lib/lantern-trust
 RUN apt-get update && apt-get install -y git git-lfs bsdmainutils ca-certificates openssl && sh /usr/local/lib/lantern-trust/update-trust.sh

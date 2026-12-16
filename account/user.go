@@ -35,6 +35,7 @@ type SignupResponse = protos.SignupResponse
 type UserData = protos.LoginResponse
 
 // NewUser recovers the device's account or creates an anonymous one.
+// After logout it rejects any linked account returned by the server.
 func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
@@ -54,9 +55,13 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
 	// Older servers may ignore the header and return a linked account.
-	if data := userResp.LoginResponse_UserData; skipRecovery && data != nil &&
-		(data.Email != "" || data.UnpassRegistered || len(data.Devices) > 0 || normalizeLegacyUserLevel(data.UserLevel) != "free") {
-		return nil, traces.RecordError(ctx, errors.New("unexpected account recovery after logout"))
+	if data := userResp.LoginResponse_UserData; skipRecovery && data != nil {
+		if data.Email != "" || data.UnpassRegistered || len(data.Devices) > 0 || normalizeLegacyUserLevel(data.UserLevel) != "free" {
+			return nil, traces.RecordError(ctx, errors.New("unexpected account recovery after logout"))
+		}
+		if data.UserId <= 0 || data.Token == "" {
+			return nil, traces.RecordError(ctx, errors.New("missing anonymous account credentials after logout"))
+		}
 	}
 	return a.storeData(ctx, userResp)
 }
@@ -326,13 +331,17 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 		LegacyToken:  settings.GetString(settings.TokenKey),
 		Token:        settings.GetString(settings.JwtTokenKey),
 	}
+	// A retry after a successful unlink only needs the anonymous account.
+	if logout.LegacyUserID == 0 && settings.GetBool(settings.SkipDeviceRecoveryKey) {
+		return a.NewUser(ctx)
+	}
 	a.logger.Info("Logout request", "JWTTokenSet", logout.Token != "")
 	headers := map[string]string{skipDeviceRecoveryHeader: "true"}
 	_, err := a.sendRequest(ctx, "POST", "/users/logout", nil, headers, logout)
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("logging out: %w", err))
 	}
-	// A concurrent config fetch can request a new identity as soon as credentials are cleared.
+	// Clear credentials and disable recovery together so a config fetch cannot sign the user back in.
 	clearErr := a.clearUser(settings.Settings{
 		settings.SkipDeviceRecoveryKey: true,
 		settings.OAuthLoginKey:         false,
