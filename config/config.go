@@ -73,6 +73,7 @@ type ConfigHandler struct {
 	// config holds a configResult.
 	config  atomic.Pointer[Config]
 	ftr     Fetcher
+	version configVersion
 	logger  *slog.Logger
 	options Options
 
@@ -140,7 +141,7 @@ func (ch *ConfigHandler) Start() {
 }
 
 func (ch *ConfigHandler) onUserChange(account.UserChangeEvent) {
-	ch.updateEvaluation(nil)
+	ch.updateEvaluation(nil, nil)
 	// Clearing an account must not trigger ensureUser during logout.
 	if settings.GetInt64(settings.UserIDKey) == 0 || settings.GetString(settings.TokenKey) == "" {
 		return
@@ -223,7 +224,7 @@ func (ch *ConfigHandler) doFetchConfig() error {
 		ch.logger.Error("failed to get preferred location from settings", "error", err)
 	}
 
-	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String())
+	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String(), ch.version)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFetchingConfig, err)
 	}
@@ -233,15 +234,27 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 	ch.logger.Info("Config fetched from server")
 
-	if resp.raw != nil {
+	// A parse failure leaves the last good config, grant and validators intact.
+	cfg, err := singjson.UnmarshalExtendedContext[Config](box.BaseContext(), resp.raw)
+	if err != nil {
+		return fmt.Errorf("parsing config: %w", err)
+	}
+	services := len(cfg.Options.Services)
+	evaluation := extractEvaluation(&cfg)
+	if len(cfg.Options.Services) == services {
 		if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", resp.raw, fileperm.File); writeErr != nil {
 			ch.logger.Error("writing raw config file", "error", writeErr)
 		}
 	}
-	ch.updateEvaluation(resp)
-	cleanTags(resp.config)
-	setWireGuardKeyInOptions(resp.config.Options.Endpoints, privateKey)
-	if err := ch.setConfig(resp.config); err != nil {
+	ch.version = resp.configVersion
+	if ch.updateEvaluation(resp, evaluation) {
+		// A retained grant isn't in this body. A withdrawal can have the
+		// same ETag, so don't revalidate against this response.
+		ch.version = configVersion{}
+	}
+	cleanTags(&cfg)
+	setWireGuardKeyInOptions(cfg.Options.Endpoints, privateKey)
+	if err := ch.setConfig(&cfg); err != nil {
 		ch.logger.Error("failed to set config", "error", err)
 		return fmt.Errorf("setting config: %w", err)
 	}

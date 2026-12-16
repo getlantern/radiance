@@ -98,7 +98,7 @@ func TestFetchConfig(t *testing.T) {
 			f.baseURL = srv.URL
 			f.hasGlobalIPv6 = func() bool { return tt.globalIPv6 }
 
-			gotConfig, err := f.fetchConfig(t.Context(), *tt.preferredServerLoc, privateKey.PublicKey().String())
+			gotConfig, err := f.fetchConfig(t.Context(), *tt.preferredServerLoc, privateKey.PublicKey().String(), configVersion{})
 
 			if tt.expectError {
 				require.Error(t, err)

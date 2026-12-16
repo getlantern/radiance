@@ -59,13 +59,25 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 
 	if common.IsIOS() {
 		require.Nil(t, current)
-		require.False(t, f.hasEvaluation)
 		return
 	}
 	require.NotNil(t, current)
 	require.Equal(t, "disposable", current.Token)
-	ch.updateEvaluation(nil)
+	ch.updateEvaluation(nil, nil)
 	require.NotNil(t, current, "a delayed creation event must not withdraw the new account's grant")
+
+	previous, err := ch.GetConfig()
+	require.NoError(t, err)
+	const malformed = `{"options":{"services":[{"type":"outbound-eval","tag":"overlay-eval","token":"replacement"},{"type":"outbound-eval","poll_interval":"bad"}],"outbounds":[{"type":"direct","tag":"new"}]}}`
+	require.ErrorContains(t, fetch(200, malformed, paused, `"bad"`, "", modified, `"one"`), "parsing config")
+	unchanged, err := ch.GetConfig()
+	require.NoError(t, err)
+	require.Same(t, previous, unchanged)
+	require.NotNil(t, current)
+	require.Equal(t, "disposable", current.Token)
+	saved, err := os.ReadFile(filepath.Join(dir, internal.ConfigFileName))
+	require.NoError(t, err)
+	require.Equal(t, data, saved)
 
 	for _, status := range []int{304, 204, 500, 200} {
 		err := fetch(status, "{", paused, `"bad"`, "", modified, `"one"`)
@@ -78,13 +90,12 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	}
 	require.NoError(t, fetch(206, `{}`, paused, `"two"`, "1", modified, `"one"`))
 	require.NotNil(t, current)
-	require.Equal(t, paused, f.lastModified.Format(http.TimeFormat))
 	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
 	require.Nil(t, current)
 	before := time.Now()
 	require.NoError(t, fetch(200, `{}`, "", "", "", paused, `"two"`))
-	require.False(t, f.lastModified.Before(before))
-	require.NoError(t, fetch(200, grant, modified, `"three"`, "", f.lastModified.Format(http.TimeFormat), ""))
+	require.False(t, ch.version.lastModified.Before(before))
+	require.NoError(t, fetch(200, grant, modified, `"three"`, "", ch.version.lastModified.Format(http.TimeFormat), ""))
 	require.NotNil(t, current)
 	require.NoError(t, settings.Clear(settings.UserIDKey, settings.TokenKey))
 	ch.onUserChange(account.UserChangeEvent{})
@@ -145,12 +156,4 @@ func TestRefreshInterruptsRetryBackoff(t *testing.T) {
 		synctest.Wait()
 		require.EqualValues(t, 2, f.calls.Load())
 	})
-}
-
-func TestMalformedEvaluationDoesNotBreakVPN(t *testing.T) {
-	result, err := decodeConfig([]byte(`{"options":{"services":[{"type":"outbound-eval","token":"bad","poll_interval":"bad"}],"outbounds":[{"type":"direct","tag":"usable"}]}}`))
-	require.NoError(t, err)
-	require.Nil(t, result.evaluation)
-	require.NotContains(t, string(result.raw), "bad")
-	require.Equal(t, "usable", result.config.Options.Outbounds[0].Tag)
 }

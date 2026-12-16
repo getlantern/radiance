@@ -38,26 +38,31 @@ const (
 	capabilityOutboundEvaluationPrivate = "outbound_evaluation_private_v1"
 )
 
+// configVersion identifies the last successfully parsed response for one account.
+type configVersion struct {
+	userID       int64
+	etag         string
+	lastModified time.Time
+}
+
+type fetchedConfig struct {
+	configVersion
+	raw              []byte
+	retainEvaluation bool
+}
+
+// Fetcher retrieves the response body and metadata without interpreting the config.
 type Fetcher interface {
-	// fetchConfig fetches the configuration from the server. Nil is returned if no new config is available.
-	// It returns an error if the request fails.
-	// preferred is used to select the server location.
-	// If preferred is empty, the server will select the best location.
-	// The lastModified time is used to check if the configuration has changed since the last request.
-	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string) (*fetchedConfig, error)
+	// A nil response means no new config is available.
+	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error)
 }
 
 // fetcher is responsible for fetching the configuration from the server.
 type fetcher struct {
-	lastModified  time.Time
-	userID        int64
-	locale        string
-	etag          string
-	hasEvaluation bool
-	unconditional bool
-	baseURL       string
-	apiClient     *account.Client
-	httpClient    *http.Client
+	locale     string
+	baseURL    string
+	apiClient  *account.Client
+	httpClient *http.Client
 
 	hasGlobalIPv6 func() bool
 }
@@ -68,18 +73,17 @@ func newFetcher(locale string, apiClient *account.Client, httpClient *http.Clien
 		httpClient = &http.Client{Timeout: common.DefaultHTTPTimeout}
 	}
 	return &fetcher{
-		lastModified: time.Time{},
-		locale:       locale,
-		baseURL:      common.GetBaseURL(),
-		apiClient:    apiClient,
-		httpClient:   httpClient,
+		locale:     locale,
+		baseURL:    common.GetBaseURL(),
+		apiClient:  apiClient,
+		httpClient: httpClient,
 
 		hasGlobalIPv6: common.HasGlobalIPv6,
 	}
 }
 
 // fetchConfig fetches the configuration from the server. Nil is returned if no new config is available.
-func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string) (*fetchedConfig, error) {
+func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "config_fetcher.fetchConfig")
 	defer span.End()
 	// If we don't have a user ID or token, create a new user.
@@ -109,9 +113,8 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		capabilities = append(capabilities, C.CapabilityIPv6)
 	}
 	userID := settings.GetInt64(settings.UserIDKey)
-	if f.userID != userID {
-		f.userID, f.etag, f.lastModified = userID, "", time.Time{}
-		f.hasEvaluation = false
+	if previous.userID != userID {
+		previous = configVersion{}
 	}
 	confReq := C.ConfigRequest{
 		SingboxVersion: singVersion(),
@@ -143,7 +146,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		"capability_count", len(confReq.Capabilities),
 	)
 	requestedAt := time.Now().UTC()
-	body, headers, err := f.send(ctx, bytes.NewReader(buf))
+	body, headers, err := f.send(ctx, bytes.NewReader(buf), previous)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -151,24 +154,17 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		return nil, nil
 	}
 	slog.Log(nil, log.LevelTrace, "received config", "bytes", len(body))
-	result, err := decodeConfig(body)
-	if err != nil {
-		return nil, err
-	}
-	result.userID = userID
-	result.retainEvaluation = headers.Get("X-Lantern-Eval-Retain") == "1"
-	if !result.retainEvaluation {
-		f.hasEvaluation = result.evaluation != nil
-	}
-	f.unconditional = result.retainEvaluation && f.hasEvaluation
-	f.etag = headers.Get("ETag")
-	f.lastModified, err = http.ParseTime(headers.Get("Last-Modified"))
+	modified, err := http.ParseTime(headers.Get("Last-Modified"))
 	if err != nil {
 		// Older servers don't send Last-Modified. Don't miss a change that
 		// happened while the response was in flight.
-		f.lastModified = requestedAt
+		modified = requestedAt
 	}
-	return result, nil
+	return &fetchedConfig{
+		configVersion:    configVersion{userID: userID, etag: headers.Get("ETag"), lastModified: modified},
+		raw:              body,
+		retainEvaluation: headers.Get("X-Lantern-Eval-Retain") == "1",
+	}, nil
 }
 
 func addPayloadToSpan(ctx context.Context, req C.ConfigRequest) {
@@ -207,7 +203,7 @@ func (f *fetcher) ensureUser(ctx context.Context) error {
 }
 
 // send sends a request to the server with the given body and returns the response.
-func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header, error) {
+func (f *fetcher) send(ctx context.Context, body io.Reader, previous configVersion) ([]byte, http.Header, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "config_fetcher.send")
 	defer span.End()
 	req, err := common.NewRequestWithHeaders(ctx, http.MethodPost, f.baseURL+"/config-new", body)
@@ -232,16 +228,11 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, http.Header
 	}
 
 	// The first fetch has no validators, so it requests the full config.
-	// Also skip both validators after X-Lantern-Eval-Retain tells us to
-	// keep an existing grant. Withdrawal can change only that header, not
-	// the body or its ETag, and we'd miss it if we got a 304.
-	if !f.unconditional {
-		if !f.lastModified.IsZero() {
-			req.Header.Set("If-Modified-Since", f.lastModified.UTC().Format(http.TimeFormat))
-		}
-		if f.etag != "" {
-			req.Header.Set("If-None-Match", f.etag)
-		}
+	if !previous.lastModified.IsZero() {
+		req.Header.Set("If-Modified-Since", previous.lastModified.UTC().Format(http.TimeFormat))
+	}
+	if previous.etag != "" {
+		req.Header.Set("If-None-Match", previous.etag)
 	}
 
 	resp, err := f.httpClient.Do(req)
