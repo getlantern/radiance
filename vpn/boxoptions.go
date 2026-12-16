@@ -574,8 +574,8 @@ var emptyRuleSet = sync.OnceValues(func() ([]byte, error) {
 	return seed.Bytes(), err
 })
 
-// ensureEmptyRuleSet repairs a missing or corrupt seed without rewriting a valid one.
-func ensureEmptyRuleSet(path string) error {
+// prepareEmptyRuleSet repairs a missing or corrupt seed without rewriting a valid one.
+func prepareEmptyRuleSet(path string) error {
 	seed, err := emptyRuleSet()
 	if err != nil {
 		return err
@@ -632,7 +632,7 @@ func addChinaIPFallback(route *O.RouteOptions, basePath string) {
 
 	// An empty seed keeps the first download off the tunnel startup path.
 	ips.RemoteOptions.InitialPath = filepath.Join(basePath, "geoip-cn-empty.srs")
-	if err := ensureEmptyRuleSet(ips.RemoteOptions.InitialPath); err != nil {
+	if err := prepareEmptyRuleSet(ips.RemoteOptions.InitialPath); err != nil {
 		slog.Warn("Skipping China IP fallback", "error", err)
 		return
 	}
