@@ -51,10 +51,17 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 		})
 		return ch.fetchConfig()
 	}
-	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
-	require.ErrorContains(t, fetch(200, "{", modified, `"bad"`, "", paused, `"two"`), "parsing config")
-	require.NoError(t, fetch(304, "", "", "", "", paused, `"two"`))
-	require.NoError(t, fetch(304, "", paused, `"two"`, "1", paused, `"two"`))
+	for _, status := range []int{304, 204} {
+		require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
+		before, err := ch.GetConfig()
+		require.NoError(t, err)
+		require.ErrorContains(t, fetch(200, "{", modified, `"bad"`, "", paused, `"two"`), "parsing config")
+		require.NoError(t, fetch(status, "", "", "", "", paused, `"two"`))
+		require.NoError(t, fetch(status, "", paused, `"two"`, "1", paused, `"two"`))
+		after, err := ch.GetConfig()
+		require.NoError(t, err)
+		require.Same(t, before, after)
+	}
 	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "1", "", ""))
 	require.NoError(t, fetch(200, grant, modified, `"one"`, "", "", ""))
 	data, err := os.ReadFile(filepath.Join(dir, internal.ConfigFileName))

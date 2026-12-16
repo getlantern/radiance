@@ -54,7 +54,8 @@ type fetchedConfig struct {
 
 // Fetcher retrieves the response body and metadata without interpreting the config.
 type Fetcher interface {
-	// A nil response leaves the config and its validators unchanged.
+	// A nil response changes nothing. A response with a nil body clears
+	// the validators but retains the last good config.
 	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error)
 }
 
@@ -83,7 +84,6 @@ func newFetcher(locale string, apiClient *account.Client, httpClient *http.Clien
 	}
 }
 
-// fetchConfig fetches the configuration from the server. Nil is returned if no new config is available.
 func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "config_fetcher.fetchConfig")
 	defer span.End()
