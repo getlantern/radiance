@@ -2237,8 +2237,8 @@ func (r *LocalBackend) connectable(tag string) bool {
 	return len(r.srvManager.AllServers()) > 0
 }
 
+// getBoxOptions includes user servers even when no Cloud config is available.
 func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
-	// ignore error, we can still connect with default options if config is not available for some reason
 	cfg, _ := r.confHandler.GetConfig()
 	bOptions := vpn.BoxOptions{
 		BasePath: settings.GetString(settings.DataPathKey),
@@ -2255,6 +2255,8 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 			bOptions.SmartRouting = cfg.SmartRouting
 			if settings.GetBool(settings.SmartRoutingSkipDirectKey) {
 				bOptions.SmartRouting = withoutDirectRules(cfg.SmartRouting)
+			} else {
+				bOptions.DirectChinaIPs = cfg.Country == "CN"
 			}
 			// Full tunnel sends everything through the proxy, so only smart
 			// routing builds the proxyless hedge; the flag and the setting

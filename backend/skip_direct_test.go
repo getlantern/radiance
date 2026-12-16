@@ -53,3 +53,21 @@ func TestSkipDirectRulesMustBeABool(t *testing.T) {
 	require.NoError(t, r.PatchSettings(settings.Settings{settings.SmartRoutingSkipDirectKey: true}))
 	assert.True(t, settings.GetBool(settings.SmartRoutingSkipDirectKey))
 }
+
+func TestDirectChinaIPs(t *testing.T) {
+	for _, country := range []string{"CN", "HK", "MO", "US"} {
+		t.Run(country, func(t *testing.T) {
+			cfg := cachedConfig()
+			cfg.Country = country
+			r := proxylessBackend(t, t.TempDir(), cfg)
+			assert.Equal(t, country == "CN", r.getBoxOptions().DirectChinaIPs)
+
+			require.NoError(t, settings.Set(settings.SmartRoutingSkipDirectKey, true))
+			assert.False(t, r.getBoxOptions().DirectChinaIPs)
+
+			require.NoError(t, settings.Set(settings.SmartRoutingSkipDirectKey, false))
+			require.NoError(t, settings.Set(settings.SmartRoutingKey, false))
+			assert.False(t, r.getBoxOptions().DirectChinaIPs)
+		})
+	}
+}

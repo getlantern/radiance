@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -19,6 +22,7 @@ import (
 	lbA "github.com/getlantern/lantern-box/adapter"
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
+	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	O "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
@@ -75,6 +79,8 @@ type BoxOptions struct {
 	Options O.Options `json:"options"`
 	// SmartRouting contains smart routing rules to merge into the final options.
 	SmartRouting lcommon.SmartRoutingRules `json:"smart_routing,omitempty"`
+	// DirectChinaIPs allows Smart Routing to send unnamed mainland IPv4 destinations direct.
+	DirectChinaIPs bool `json:"direct_china_ips,omitempty"`
 	// AdBlock contains ad block rules to merge into the final options.
 	AdBlock lcommon.AdBlockRules `json:"ad_block,omitempty"`
 	// Proxyless, when set, routes auto mode through a hedge that tries the
@@ -461,6 +467,11 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 		opts.Route.Rules = append(opts.Route.Rules, rejectIPv6Rule())
 	}
 
+	// Cloud's proxy exceptions must take precedence over IP geography.
+	if bOptions.DirectChinaIPs && hasTunInbound(opts.Inbounds) {
+		addChinaIPFallback(opts.Route, bOptions.BasePath)
+	}
+
 	// add mode selector outbounds and rules
 	opts.Outbounds = append(opts.Outbounds, urlTestOutbound(AutoSelectTag, tags, bOptions.BanditURLOverrides, bOptions.AutoSelectOptions))
 	if len(helpers) > 0 {
@@ -554,6 +565,101 @@ func appendMissingDNSServers(servers, extra []O.DNSServerOptions) []O.DNSServerO
 		}
 	}
 	return servers
+}
+
+// emptyRuleSet returns shared, read-only bytes for the startup seed.
+var emptyRuleSet = sync.OnceValues(func() ([]byte, error) {
+	var seed bytes.Buffer
+	err := srs.Write(&seed, O.PlainRuleSet{}, C.RuleSetVersionCurrent)
+	return seed.Bytes(), err
+})
+
+// ensureEmptyRuleSet repairs a missing or corrupt seed without rewriting a valid one.
+func ensureEmptyRuleSet(path string) error {
+	seed, err := emptyRuleSet()
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(seed)) {
+		if data, err := os.ReadFile(path); err == nil && bytes.Equal(data, seed) {
+			return nil
+		}
+	}
+	return atomicfile.WriteFile(path, seed, fileperm.File)
+}
+
+// hasChinaDirectRule reports whether geosite-cn routes directly without
+// extra match conditions or outbound overrides.
+func hasChinaDirectRule(rules []O.Rule) bool {
+	return slices.ContainsFunc(rules, func(r O.Rule) bool {
+		tags := r.DefaultOptions.RuleSet
+		return r.Type == C.RuleTypeDefault && slices.Contains(tags, "geosite-cn") &&
+			reflect.DeepEqual(r.DefaultOptions, O.DefaultRule{
+				RawDefaultRule: O.RawDefaultRule{RuleSet: tags},
+				RuleAction: O.RuleAction{
+					Action:       C.RuleActionTypeRoute,
+					RouteOptions: O.RouteActionOptions{Outbound: "direct"},
+				},
+			})
+	})
+}
+
+// addChinaIPFallback extends the stock China routing policy to IPv4
+// connections without a hostname in Auto mode.
+func addChinaIPFallback(route *O.RouteOptions, basePath string) {
+	const baseURL = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/"
+	if basePath == "" || !hasChinaDirectRule(route.Rules) {
+		slog.Debug("Skipping China IP fallback without a data path or stock direct rule")
+		return
+	}
+
+	var ips O.RuleSet
+	for _, rs := range route.RuleSet {
+		if slices.Contains(rs.Tag, "geoip-cn") {
+			return
+		}
+		if slices.Contains(rs.Tag, "geosite-cn") && rs.Type == C.RuleSetTypeRemote &&
+			rs.Format == C.RuleSetFormatBinary && rs.RemoteOptions.URL == baseURL+"geosite/cn.srs" {
+			ips = rs
+			ips.Tag = []string{"geoip-cn"}
+			ips.RemoteOptions.URL = baseURL + "geoip/cn.srs"
+		}
+	}
+	if ips.Type == "" {
+		slog.Debug("Skipping China IP fallback without the stock geosite source")
+		return
+	}
+
+	// An empty seed keeps the first download off the tunnel startup path.
+	ips.RemoteOptions.InitialPath = filepath.Join(basePath, "geoip-cn-empty.srs")
+	if err := ensureEmptyRuleSet(ips.RemoteOptions.InitialPath); err != nil {
+		slog.Warn("Skipping China IP fallback", "error", err)
+		return
+	}
+	route.RuleSet = append(route.RuleSet, ips)
+	route.Rules = append(route.Rules, O.Rule{
+		Type: C.RuleTypeLogical,
+		LogicalOptions: O.LogicalRule{
+			RawLogicalRule: O.RawLogicalRule{
+				Mode: C.LogicalTypeAnd,
+				Rules: []O.Rule{
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultRule{RawDefaultRule: O.RawDefaultRule{
+						Inbound:   []string{inboundTag},
+						ClashMode: AutoSelectTag,
+						Network:   []string{N.NetworkTCP, N.NetworkUDP},
+						IPVersion: 4,
+						RuleSet:   ips.Tag,
+					}}},
+					// A sniffed name or a fake-IP mapping takes precedence over IP geography.
+					{Type: C.RuleTypeDefault, DefaultOptions: O.DefaultRule{RawDefaultRule: O.RawDefaultRule{
+						DomainRegex: []string{".+"},
+						Invert:      true,
+					}}},
+				},
+			},
+			RuleAction: O.RuleAction{Action: C.RuleActionTypeRoute, RouteOptions: O.RouteActionOptions{Outbound: "direct"}},
+		},
+	})
 }
 
 func normalizeSmartRoutingRules(rules lcommon.SmartRoutingRules) lcommon.SmartRoutingRules {
