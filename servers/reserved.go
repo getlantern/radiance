@@ -61,12 +61,13 @@ func normalizeUserTag(srv *Server) {
 	}
 }
 
-// checkUserTag refuses a user (non-Lantern) server whose tag is reserved.
-// After normalizeUserTag that is also the tag the tunnel uses. Lantern config
-// servers are exempt: a config may carry the built-in outbounds, which the
-// tunnel merges but never offers.
+// checkUserTag refuses a user (non-Lantern) server whose tag is reserved,
+// including the shape of a server detour's tag (IsDetourTag), which a user
+// server's would take over. After normalizeUserTag that is also the tag the
+// tunnel uses. Lantern config servers are exempt: a config may carry the
+// built-in outbounds, which the tunnel merges but never offers.
 func checkUserTag(srv *Server) error {
-	if !srv.IsLantern && (slices.Contains(reservedTags, srv.Tag) || strings.HasPrefix(srv.Tag, reservedPrefix)) {
+	if !srv.IsLantern && (slices.Contains(reservedTags, srv.Tag) || strings.HasPrefix(srv.Tag, reservedPrefix) || IsDetourTag(srv.Tag)) {
 		return fmt.Errorf("server %q: %w", srv.Tag, ErrReservedTag)
 	}
 	return nil

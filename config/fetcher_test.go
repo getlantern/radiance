@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	C "github.com/getlantern/common"
+	"github.com/getlantern/glamour"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -31,7 +32,7 @@ func TestFetchConfig(t *testing.T) {
 	privateKey, err := wgtypes.GenerateKey()
 	require.NoError(t, err)
 
-	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs}
+	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
 	tests := []struct {
 		name               string
 		preferredServerLoc *C.ServerLocation
@@ -128,8 +129,14 @@ func TestFetchConfig(t *testing.T) {
 				"the server matches this exact wire string")
 			assert.Contains(t, confReq.Capabilities, C.CapabilityUnboundedDirectExitObfs,
 				"the server sends the Unbounded outbound's direct_exit only to clients advertising this")
+			assert.Equal(t, glamour.LevelMax, glamour.ClientLevel(confReq.Capabilities),
+				"the server assigns a glamour spec only up to the level it reads here")
 			assert.NotContains(t, confReq.Capabilities, C.CapabilityUnboundedDirectExit,
 				"the server sends nothing for the pre-obfuscation capability")
+			assert.Equal(t, "ech_outer_server_name", C.CapabilityECHOuterServerName,
+				"the server matches this exact wire string")
+			assert.Contains(t, confReq.Capabilities, C.CapabilityECHOuterServerName,
+				"the server assigns Cloudflare-fronted tracks only to clients advertising this")
 			if tt.preferredServerLoc != nil {
 				assert.Equal(t, tt.preferredServerLoc, confReq.PreferredLocation)
 			}

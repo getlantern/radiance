@@ -44,7 +44,7 @@ type Options struct {
 	DataDir         string
 	Fetcher         Fetcher
 	ContextProvider func() ClientContext
-	// ImageCardEligible reads presentation state locally, independently of polling.
+	// ImageCardEligible reports whether a card can be shown now. A nil callback disables cards.
 	ImageCardEligible func() bool
 	// Logger receives service diagnostics. New uses a service-scoped default
 	// logger when Logger is nil.

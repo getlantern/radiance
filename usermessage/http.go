@@ -20,7 +20,7 @@ import (
 	"github.com/getlantern/radiance/common"
 )
 
-// The base64 raster shares the envelope with localized copy and an optional snackbar.
+// A full-size base64 image still needs room for the original 32 KiB message envelope.
 const maxResponseBytes = (wire.MaxCardImageBytes+2)/3*4 + 32*1024
 
 var errCredentialsUnavailable = errors.New("user-message credentials are unavailable")
@@ -155,7 +155,7 @@ func (f *HTTPFetcher) Fetch(
 		return wire.UserMessageResponse{}, fmt.Errorf("decode user-message response: %w", err)
 	}
 	if m := response.Message; m != nil && m.Surface == wire.SurfaceImageCard && m.Card != nil {
-		if len(m.Card.Image) == 0 && m.DeliveryID == cache.deliveryID {
+		if len(m.Card.Image) == 0 && cache.deliveryID != "" && m.DeliveryID == cache.deliveryID {
 			m.Card.Image = slices.Clone(cache.image)
 		} else if m.Validate() == nil {
 			f.cacheMu.Lock()

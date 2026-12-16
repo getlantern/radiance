@@ -177,3 +177,28 @@ func requireOffer(t *testing.T, state *store, userID string, message *wire.Resol
 	require.NoError(t, err)
 	return accepted
 }
+
+func TestStoreKeepsSnackbarWhenCardExpires(t *testing.T) {
+	now := time.Now()
+	card := testImageCard(t, now.Add(time.Minute))
+	snack := testMessage("snack:1", now.Add(time.Hour))
+	for _, tc := range []struct {
+		name   string
+		pollAt time.Time
+	}{
+		{"already expired on arrival", card.ExpiresAt},
+		{"expired before next poll", now},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := newStore(t.TempDir())
+			require.NoError(t, err)
+			_, err = state.offer("1", "en-US", card, snack, tc.pollAt)
+			require.NoError(t, err)
+			_, err = state.offer("1", "en-US", nil, nil, card.ExpiresAt)
+			require.NoError(t, err)
+			message, err := state.current("1", "en-US", card.ExpiresAt, false)
+			require.NoError(t, err)
+			require.Equal(t, snack, message)
+		})
+	}
+}

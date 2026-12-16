@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/getlantern/glamour"
 	"github.com/getlantern/kindling"
 	"github.com/getlantern/lantern-box/protocol"
 
@@ -79,20 +80,22 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	if err := f.ensureUser(ctx); err != nil {
 		return nil, fmt.Errorf("error creating user: %w", err)
 	}
-	// Advertise that we honor NonSelectableOutbounds (merge server-declared infra
-	// outbounds but keep them out of the proxy-selection groups) so the server can
-	// gate such outbounds on the capability rather than the client version.
-	// Advertise UnboundedTuning because our lantern-box's Unbounded outbound
-	// accepts a "tuning" option, which the server withholds from older clients.
-	// Advertise OutlineSmartDialer only with lantern-box v0.0.219 or later,
-	// whose outline outbound accepts the server's smart-dialer config and
-	// dials a rule-set download's host.
-	// Advertise UnboundedDirectExitObfs because our lantern-box (v0.0.240 or
-	// later) takes only Salamander-obfuscated direct exits and its
-	// direct_exit option accepts pool_allowlist, which the server withholds
-	// from older clients: sing-box rejects unknown fields. The server no
-	// longer sends anything for the plain UnboundedDirectExit.
-	capabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs}
+	capabilities := []string{
+		// We merge server-declared infra outbounds but keep them out of the selection groups.
+		C.CapabilityNonSelectableOutbounds,
+		// lantern-box's Unbounded outbound accepts a "tuning" option.
+		C.CapabilityUnboundedTuning,
+		// lantern-box v0.0.219+ outline outbound accepts the server's smart-dialer config.
+		C.CapabilityOutlineSmartDialer,
+		// lantern-box v0.0.240+ takes only obfuscated direct exits and accepts pool_allowlist.
+		C.CapabilityUnboundedDirectExitObfs,
+		// sing-box-minimal v1.14.2-lantern.4+ with the utls-metacubex fork honors ech.outer_server_name.
+		C.CapabilityECHOuterServerName,
+		// lantern-box v0.0.273+ has the glamour outbound, which servers dial
+		// through by detour (servers.Server.Detours); the server assigns a
+		// spec only up to the level this glamour build compiles.
+		glamour.Capability,
+	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
 	}

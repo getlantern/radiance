@@ -33,6 +33,7 @@ type persistedState struct {
 	Order   []string              `json:"order,omitempty"`
 }
 
+// A userState shares immutable pending and fallback messages across snapshots.
 type userState struct {
 	Seen     []string                  `json:"seen,omitempty"`
 	Pending  *wire.ResolvedUserMessage `json:"pending,omitempty"`
@@ -107,7 +108,15 @@ func (s *store) seen(userID string) []string {
 	return slices.Clone(state.Seen)
 }
 
-// current returns a copy of the pending message, clearing expired or differently targeted locale content.
+func (u *userState) promoteFallback(locale string, now time.Time) {
+	u.Pending = nil
+	if u.Locale == locale && u.Fallback != nil && now.Before(u.Fallback.ExpiresAt) {
+		u.Pending = u.Fallback
+	}
+	u.Fallback = nil
+}
+
+// current returns a copy of the eligible message for locale, preferring a live card over its fallback.
 func (s *store) current(userID, locale string, now time.Time, imageCardEligible bool) (*wire.ResolvedUserMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,11 +127,7 @@ func (s *store) current(userID, locale string, now time.Time, imageCardEligible 
 	if state.Locale != locale || !now.Before(state.Pending.ExpiresAt) {
 		next := cloneState(s.state)
 		updated := next.Users[userID]
-		updated.Pending = nil
-		if state.Locale == locale && state.Fallback != nil && now.Before(state.Fallback.ExpiresAt) {
-			updated.Pending = updated.Fallback
-		}
-		updated.Fallback = nil
+		updated.promoteFallback(locale, now)
 		if err := s.commitLocked(next); err != nil {
 			return nil, err
 		}
@@ -137,7 +142,7 @@ func (s *store) current(userID, locale string, now time.Time, imageCardEligible 
 	return cloneMessage(state.Pending), nil
 }
 
-// offer reports whether pending state changed, preserving valid content for the same requested locale.
+// offer reports whether the message or its fallback changed, preserving a live message for the same locale.
 func (s *store) offer(userID, locale string, message, fallback *wire.ResolvedUserMessage, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -146,10 +151,11 @@ func (s *store) offer(userID, locale string, message, fallback *wire.ResolvedUse
 	stale := state != nil && state.Pending != nil &&
 		(state.Locale != locale || !now.Before(state.Pending.ExpiresAt))
 	if stale {
-		state.Pending, state.Fallback = nil, nil
+		state.promoteFallback(locale, now)
 	}
-	// An unseen card may wait for Action Mode for its entire lease. Keep
-	// offering ordinary messages in the meantime.
+	if message != nil && !now.Before(message.ExpiresAt) {
+		message, fallback = fallback, nil
+	}
 	if state != nil && state.Pending != nil && state.Pending.Surface == wire.SurfaceImageCard &&
 		(state.Fallback == nil || !now.Before(state.Fallback.ExpiresAt)) {
 		candidate := fallback
@@ -184,7 +190,7 @@ func (s *store) offer(userID, locale string, message, fallback *wire.ResolvedUse
 	return true, nil
 }
 
-// acknowledge is idempotent for seen IDs and otherwise accepts only the current unexpired pending ID.
+// acknowledge records a live display ID once. Acknowledging the snackbar leaves its card pending.
 func (s *store) acknowledge(userID, displayID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -251,8 +257,6 @@ func cloneState(state persistedState) persistedState {
 		Users:   make(map[string]*userState, len(state.Users)),
 		Order:   slices.Clone(state.Order),
 	}
-	// Messages are immutable once offered. Only offer and current copy image bytes
-	// across the store boundary.
 	for userID, current := range state.Users {
 		clone.Users[userID] = &userState{
 			Seen:     slices.Clone(current.Seen),

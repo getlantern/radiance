@@ -21,11 +21,11 @@ func logger(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		r = r.WithContext(ctx)
-		// Helper-invite routes are neither annotated nor logged: an
-		// in-process call carries the caller's span here, and a /helper/
-		// route on it, or a log line, would show the device uses helper
-		// invites, and how often.
-		if !strings.HasPrefix(r.URL.Path, "/helper/") {
+		// Helper-invite and app-event routes are neither annotated nor logged: an in-process
+		// call carries the caller's device-identified span here, and the route on it, or a log
+		// line, would show the device uses helper invites, or tie an anonymous event to the
+		// device.
+		if !strings.HasPrefix(r.URL.Path, "/helper/") && r.URL.Path != telemetryEventEndpoint {
 			span := trace.SpanFromContext(r.Context())
 			span.SetAttributes(semconv.HTTPRouteKey.String(r.URL.Path))
 			slog.Log(r.Context(), rlog.LevelTrace, "IPC request", "method", r.Method, "path", r.URL.Path)

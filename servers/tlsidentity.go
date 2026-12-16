@@ -102,5 +102,8 @@ func (s *Server) WithTLSVerification() *Server {
 		opts.Options = tlsidentity.Options(opts.Options)
 		cp.Options = opts
 	}
+	for i := range cp.Detours {
+		cp.Detours[i].Options = tlsidentity.Options(cp.Detours[i].Options)
+	}
 	return cp
 }
