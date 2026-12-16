@@ -171,21 +171,22 @@ func TestBuildOptions_SplitTunnelResolvesWithSystemDNS(t *testing.T) {
 			if !common.IsAndroid() {
 				tags = append(tags, localNameTag)
 			}
-			require.Greater(t, len(opts.DNS.Rules), 2*len(tags))
+			rules := opts.DNS.Rules[len(tunForeignSourceDNSRules()):]
+			require.Greater(t, len(rules), 2*len(tags))
 			for i, tag := range tags {
-				evaluate := opts.DNS.Rules[2*i].DefaultOptions.DNSRuleAction
+				evaluate := rules[2*i].DefaultOptions.DNSRuleAction
 				assert.Equal(t, C.RuleActionTypeEvaluate, evaluate.Action, "%s evaluate", tag)
 				assert.Equal(t, systemDNSTag, evaluate.EvaluateOptions.Server)
 				assert.Equal(t, tag, evaluate.EvaluateOptions.Tag)
 				assert.Equal(t, badoption.Duration(systemDNSEvaluateTimeout), evaluate.EvaluateOptions.Timeout)
-				assert.Equal(t, C.RuleActionTypeRespond, opts.DNS.Rules[2*i+1].DefaultOptions.DNSRuleAction.Action)
+				assert.Equal(t, C.RuleActionTypeRespond, rules[2*i+1].DefaultOptions.DNSRuleAction.Action)
 			}
 			if !common.IsAndroid() {
-				local := opts.DNS.Rules[2].DefaultOptions
+				local := rules[2].DefaultOptions
 				assert.Equal(t, []string{systemDNSTag}, []string(local.PreferredBy))
 				assert.Empty(t, local.DomainSuffix, "local-name rule must match only names the system resolver claims")
 			}
-			assert.Equal(t, C.RuleActionTypePredefined, opts.DNS.Rules[2*len(tags)].DefaultOptions.DNSRuleAction.Action,
+			assert.Equal(t, C.RuleActionTypePredefined, rules[2*len(tags)].DefaultOptions.DNSRuleAction.Action,
 				"AAAA suppression must follow the system DNS rules")
 
 			ruleIdx := slices.IndexFunc(opts.Route.Rules, func(r O.Rule) bool {

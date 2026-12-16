@@ -475,6 +475,7 @@ func TestOAuthLoginCallback(t *testing.T) {
 
 	_, err := ac.OAuthLoginURL(t.Context(), "google")
 	require.NoError(t, err)
+	require.NoError(t, settings.Set(settings.SkipDeviceRecoveryKey, true))
 	observed := make(chan settings.Settings, 4)
 	sub := events.Subscribe(func(UserChangeEvent) { observed <- settings.GetAll() })
 	t.Cleanup(sub.Unsubscribe)
@@ -492,6 +493,7 @@ func TestOAuthLoginCallback(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no account change after OAuth sign-in")
 	}
+	assert.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
 	assert.Equal(t, mockToken, settings.GetString(settings.JwtTokenKey))
 	assert.Equal(t, "google", settings.GetString(settings.OAuthProviderKey))
 	assert.Empty(t, settings.GetString(settings.PendingOAuthProviderKey))

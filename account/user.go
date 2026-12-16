@@ -42,31 +42,39 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 		a.logger.Error("creating new user", "error", err)
 		return nil, traces.RecordError(ctx, err)
 	}
-	user, err := a.decodeUserData(ctx, resp)
+	var userResp UserDataResponse
+	if err := json.Unmarshal(resp, &userResp); err != nil {
+		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
+	}
+	userData, err := a.storeData(ctx, userResp)
 	if err != nil {
 		return nil, err
 	}
-	return a.storeProfile(user), nil
+	return userData, nil
 }
 
 // FetchUserData fetches user data from the server.
 func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "fetch_user_data")
 	defer span.End()
-	user, err := a.lookupUserData(ctx, nil)
+	profile, err := a.lookupUserData(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	return a.storeProfile(user), nil
+	return a.storeData(ctx, profile)
 }
 
-func (a *Client) lookupUserData(ctx context.Context, headers map[string]string) (*UserData, error) {
+func (a *Client) lookupUserData(ctx context.Context, headers map[string]string) (UserDataResponse, error) {
 	body, err := a.sendProRequest(ctx, "GET", "/user-data", nil, headers, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
-		return nil, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
+		return UserDataResponse{}, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
 	}
-	return a.decodeUserData(ctx, body)
+	var profile UserDataResponse
+	if err := json.Unmarshal(body, &profile); err != nil {
+		return UserDataResponse{}, traces.RecordError(ctx, fmt.Errorf("decoding user data: %w", err))
+	}
+	return profile, nil
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -77,11 +85,7 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) decodeUserData(ctx context.Context, body []byte) (*UserData, error) {
-	var resp UserDataResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("decoding user data: %w", err))
-	}
+func (a *Client) userFromProfile(ctx context.Context, resp UserDataResponse) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -100,14 +104,18 @@ func (a *Client) decodeUserData(ctx context.Context, body []byte) (*UserData, er
 	}, nil
 }
 
-func (a *Client) storeProfile(user *UserData) *UserData {
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+	user, err := a.userFromProfile(ctx, resp)
+	if err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if user.LegacyToken == "" && user.LegacyID != 0 && user.LegacyID == settings.GetInt64(settings.UserIDKey) {
 		user.LegacyToken = settings.GetString(settings.TokenKey)
 		user.LegacyUserData.Token = user.LegacyToken
 	}
-	return a.setDataLocked(user, true)
+	return a.setDataLocked(user, true), nil
 }
 
 type DataCapInfo struct {
@@ -548,6 +556,8 @@ func (a *Client) OAuthLoginURL(ctx context.Context, provider string) (string, er
 	return loginURL.String(), nil
 }
 
+// OAuthLoginCallback replaces the active account only after verifying the
+// profile and requires a provider in the callback token.
 func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*UserData, error) {
 	a.logger.Debug("Getting OAuth login callback")
 	jwtUserInfo, err := decodeJWT(oAuthToken)
@@ -561,10 +571,14 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 	if jwtUserInfo.LegacyUserID <= 0 || jwtUserInfo.LegacyToken == "" {
 		return nil, errors.New("OAuth callback is missing its account credentials")
 	}
-	user, err := a.lookupUserData(ctx, map[string]string{
+	profile, err := a.lookupUserData(ctx, map[string]string{
 		common.UserIDHeader:   strconv.FormatInt(jwtUserInfo.LegacyUserID, 10),
 		common.ProTokenHeader: jwtUserInfo.LegacyToken,
 	})
+	if err != nil {
+		return nil, err
+	}
+	user, err := a.userFromProfile(ctx, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -597,6 +611,7 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		settings.JwtTokenKey:             oAuthToken,
 		settings.OAuthLoginKey:           true,
 		settings.OAuthProviderKey:        jwtUserInfo.OAuthProvider,
+		settings.SkipDeviceRecoveryKey:   false,
 		settings.PendingOAuthProviderKey: "",
 	}
 	if activeID != user.LegacyID {

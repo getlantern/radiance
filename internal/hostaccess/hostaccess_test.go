@@ -290,6 +290,9 @@ func TestCheckOptions(t *testing.T) {
 		}),
 		"denied outbound": {Outbounds: []option.Outbound{{Type: C.TypeTor}}},
 		"denied service":  {Services: []option.Service{{Type: C.TypeSSMAPI, Options: &option.SSMAPIServiceOptions{}}}},
+		"outbound eval state path": {Services: []option.Service{{Type: "outbound-eval", Tag: "eval",
+			Options: &lbO.OutboundEvalServiceOptions{StatePath: "/etc/cron.d/x"},
+		}}},
 		"openvpn dns server": {DNS: &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 			Servers: []option.DNSServerOptions{{Type: C.DNSTypeOpenVPN, Tag: "openvpn"}},
 		}}},

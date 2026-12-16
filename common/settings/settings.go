@@ -63,6 +63,8 @@ const (
 	OAuthLoginKey           _key = "oauth_login"    // bool
 	OAuthProviderKey        _key = "oauth_provider" // string (e.g. "google", "apple", "email")
 	PendingOAuthProviderKey _key = "pending_oauth_provider"
+	// SkipDeviceRecoveryKey disables device recovery after logout until a new identity is saved.
+	SkipDeviceRecoveryKey _key = "skip_device_recovery" // bool
 
 	// VPN related keys.
 	SmartRoutingKey      _key = "smart_routing"       // bool

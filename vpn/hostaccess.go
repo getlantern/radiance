@@ -54,3 +54,46 @@ func dropDenied(kind, tag string, err error) bool {
 	slog.Warn("Dropping "+kind+" whose options grant host access", "tag", tag, "error", err)
 	return true
 }
+
+// detoursFor returns the outbounds whose detour chains it can resolve, and
+// the outbounds from pool those chains reach, each once, so a box holding both
+// can start: sing-box refuses to start an outbound whose detour it lacks. A
+// detour may also be another of outbounds, which the box holds anyway. An
+// outbound whose chain it can't resolve is dropped, so one missing detour
+// costs that outbound and not the box.
+func detoursFor(outbounds, pool []O.Outbound) (kept, via []O.Outbound) {
+	byTag := make(map[string]O.Outbound, len(pool)+len(outbounds))
+	for _, o := range pool {
+		byTag[o.Tag] = o
+	}
+	// An outbound under a detour's tag would stand in for that detour, and
+	// the box can't hold both: it isn't probed.
+	outbounds = slices.DeleteFunc(slices.Clone(outbounds), func(o O.Outbound) bool {
+		if _, taken := byTag[o.Tag]; taken {
+			slog.Warn("Not probing outbound under a detour's tag", "tag", o.Tag)
+			return true
+		}
+		return false
+	})
+	tested := make(map[string]bool, len(outbounds))
+	for _, o := range outbounds {
+		byTag[o.Tag] = o
+		tested[o.Tag] = true
+	}
+	added := make(map[string]bool)
+	for _, o := range outbounds {
+		chain, err := servers.DetourChain(o, byTag)
+		if err != nil {
+			slog.Warn("Dropping outbound whose detour is unavailable", "tag", o.Tag, "error", err)
+			continue
+		}
+		kept = append(kept, o)
+		for _, c := range chain {
+			if !tested[c.Tag] && !added[c.Tag] {
+				added[c.Tag] = true
+				via = append(via, c)
+			}
+		}
+	}
+	return kept, via
+}
