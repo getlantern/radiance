@@ -939,6 +939,51 @@ func TestCapChangeRestartsSteps(t *testing.T) {
 	})
 }
 
+func TestCapChangeAfterRolloverRestartsSteps(t *testing.T) {
+	initWarnings(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &fakeServer{}
+		end := time.Now().Add(time.Hour)
+		srv.setCapped(10*pct, end)
+		e := start(t, srv)
+
+		time.Sleep(time.Hour)
+		_, ok := e.Info()
+		require.True(t, ok)
+		// The next allotment's cap doubles.
+		srv.setCappedOf(5*pct, 2*allotment, end.Add(24*time.Hour))
+		add(e, 5*pct)
+		require.Equal(t, 2, srv.count(), "the old cap's 5% step after the rollover")
+
+		time.Sleep(minGap)
+		add(e, 5*pct)
+		assert.Equal(t, 3, srv.count(), "the new cap's 5% step")
+	})
+}
+
+func TestSameCapAfterRolloverKeepsSteps(t *testing.T) {
+	initWarnings(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &fakeServer{}
+		end := time.Now().Add(time.Hour)
+		srv.setCapped(10*pct, end)
+		e := start(t, srv)
+
+		time.Sleep(time.Hour)
+		_, ok := e.Info()
+		require.True(t, ok)
+		// The server's count of the next allotment lags the local one; a reset
+		// would take the 5% step again.
+		srv.setCapped(2*pct, end.Add(24*time.Hour))
+		add(e, 5*pct)
+		require.Equal(t, 2, srv.count(), "the 5% step after the rollover")
+
+		time.Sleep(minGap)
+		add(e, 3*pct)
+		assert.Equal(t, 2, srv.count(), "the 5% step isn't read again")
+	})
+}
+
 func TestUncappedPeriodRestartsSteps(t *testing.T) {
 	initWarnings(t)
 	synctest.Test(t, func(t *testing.T) {

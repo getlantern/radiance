@@ -86,7 +86,7 @@ type Estimator struct {
 	// highest level already given a second reading after a reading left it
 	// unconfirmed. retake is set while that second reading is due, at the
 	// next percent of traffic, and any reading clears it. All restart with a
-	// new allotment (see sameAllotment) and on Refresh.
+	// new allotment (see rollLocked and continuesSteps) and on Refresh.
 	stepped     int
 	retaken     int
 	retake      bool
@@ -398,7 +398,7 @@ func (e *Estimator) installLocked(r *reading, now time.Time) func() {
 	if prev != nil && prev.capped() && !prev.ended && r.capped() && prev.endKey == r.endKey {
 		attrs = []any{"used", r.used, "allotted", r.allotted, "drift", r.used - prev.estimate(r.base)}
 	}
-	if prev != nil && !prev.ended && !sameAllotment(prev, r) {
+	if prev != nil && !continuesSteps(prev, r) {
 		e.resetStepsLocked()
 	}
 	e.r = r
@@ -419,12 +419,16 @@ func (e *Estimator) installLocked(r *reading, now time.Time) func() {
 	}
 }
 
-// sameAllotment reports whether next is a later reading of prev's capped
-// allotment, whose steps it continues. An unknown end becoming known doesn't
-// start a new allotment.
-func sameAllotment(prev, next *reading) bool {
+// continuesSteps reports whether next continues the steps taken since prev:
+// both capped with the same allotment size, and next a later reading of
+// prev's allotment or, once prev has ended, any later reading. An unknown end
+// becoming known doesn't start a new allotment.
+func continuesSteps(prev, next *reading) bool {
 	if !prev.capped() || !next.capped() || prev.allotted != next.allotted {
 		return false
+	}
+	if prev.ended {
+		return true
 	}
 	// A server rollover before the device clock reaches prev's end shows as
 	// next.start at or after it.
