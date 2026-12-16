@@ -56,7 +56,7 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 		before, err := ch.GetConfig()
 		require.NoError(t, err)
 		require.ErrorContains(t, fetch(200, "{", modified, `"bad"`, "", paused, `"two"`), "parsing config")
-		require.NoError(t, fetch(status, "", "", "", "", paused, `"two"`))
+		require.NoError(t, fetch(status, "", paused, `"two"`, "", paused, `"two"`))
 		require.NoError(t, fetch(status, "", paused, `"two"`, "1", paused, `"two"`))
 		after, err := ch.GetConfig()
 		require.NoError(t, err)
