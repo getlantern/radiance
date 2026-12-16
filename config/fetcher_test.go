@@ -32,7 +32,10 @@ func TestFetchConfig(t *testing.T) {
 	privateKey, err := wgtypes.GenerateKey()
 	require.NoError(t, err)
 
-	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate}
+	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
+	if !common.IsIOS() {
+		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1")
+	}
 	tests := []struct {
 		name               string
 		preferredServerLoc *C.ServerLocation
@@ -124,7 +127,6 @@ func TestFetchConfig(t *testing.T) {
 				"UserID must serialize as a base-10 decimal string matching main's format")
 			assert.Equal(t, privateKey.PublicKey().String(), confReq.WGPublicKey)
 			assert.Equal(t, tt.wantCapabilities, confReq.Capabilities)
-			assert.Contains(t, confReq.Capabilities, "outbound_evaluation_private_v1")
 			assert.Contains(t, confReq.Capabilities, C.CapabilityUnboundedTuning,
 				"the server sends Unbounded tuning only to clients advertising this")
 			assert.Equal(t, "outline_smart_dialer", C.CapabilityOutlineSmartDialer,

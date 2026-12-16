@@ -276,7 +276,7 @@ func (c *VPNClient) Connect(ctx context.Context, boxOptions BoxOptions) error {
 		case Restarting, Connecting, Disconnecting:
 			return fmt.Errorf("tunnel is currently %s", status)
 		case Disconnected, ErrorStatus:
-			// Clean up the stale tunnel so we can reconnect.
+			c.tunnel.removeEvaluation()
 			c.setTunnelLocked(nil)
 		default:
 			return fmt.Errorf("tunnel is in unexpected state: %s", status)
@@ -324,8 +324,7 @@ func (c *VPNClient) start(ctx context.Context, boxOptions BoxOptions, options op
 		err := t.start(ctx, options, c.boxPlatform, isRestart)
 		if err == nil {
 			c.setTunnelLocked(t)
-			c.evaluation.country = strings.ToUpper(strings.TrimSpace(boxOptions.CountryCode))
-			c.applyEvaluationLocked()
+			c.startEvaluationLocked(boxOptions.CountryCode)
 			if err := c.restoreReverseLocked(); err != nil {
 				// The error can name a reverse tag or the portal's port.
 				c.logger.Warn("Failed to restore reverse direct state on the new tunnel")
@@ -746,9 +745,6 @@ func (c *VPNClient) BoxPlatform() libbox.PlatformInterface {
 
 // setTunnelLocked makes t the running tunnel. The caller must hold c.mu.
 func (c *VPNClient) setTunnelLocked(t *tunnel) {
-	if t == nil {
-		c.stopEvaluationLocked()
-	}
 	c.tunnel = t
 	c.currentTunnel.Store(t)
 	if t == nil {

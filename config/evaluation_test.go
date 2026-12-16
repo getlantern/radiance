@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/account"
+	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/internal"
 )
@@ -49,16 +50,22 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	}
 	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "1", "", ""))
 	require.NoError(t, fetch(200, grant, modified, `"one"`, "", paused, `"two"`))
-	require.NotNil(t, current)
-	require.Equal(t, "disposable", current.Token)
-	ch.updateEvaluation(nil)
-	require.NotNil(t, current, "a delayed creation event must not withdraw the new account's grant")
 	data, err := os.ReadFile(filepath.Join(dir, internal.ConfigFileName))
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "disposable")
 	raw, err := os.ReadFile(filepath.Join(dir, "config_raw.json"))
 	require.NoError(t, err)
 	require.JSONEq(t, `{}`, string(raw), "the grant must not replace the previous debug copy")
+
+	if common.IsIOS() {
+		require.Nil(t, current)
+		require.False(t, f.hasEvaluation)
+		return
+	}
+	require.NotNil(t, current)
+	require.Equal(t, "disposable", current.Token)
+	ch.updateEvaluation(nil)
+	require.NotNil(t, current, "a delayed creation event must not withdraw the new account's grant")
 
 	for _, status := range []int{304, 204, 500, 200} {
 		err := fetch(status, "{", paused, `"bad"`, "", modified, `"one"`)

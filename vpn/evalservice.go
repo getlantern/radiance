@@ -1,3 +1,5 @@
+//go:build !ios
+
 package vpn
 
 import (
@@ -7,6 +9,7 @@ import (
 
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/service/outboundeval"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -17,29 +20,25 @@ import (
 	"github.com/getlantern/radiance/internal"
 )
 
-// The grant survives tunnel restarts, not process restarts. The box owns the
-// progress file so receiving the same grant again cannot repeat measurements.
+type evaluationUpdater interface {
+	Update(*outboundeval.Grant) error
+}
+
 type evaluation struct {
-	options     lbO.OutboundEvalServiceOptions
+	// The grant survives tunnel restarts but is never persisted.
+	grant       *outboundeval.Grant
 	country     string
 	liveCountry func() string
-	expires     time.Time
-	timer       *time.Timer // non-nil only while the service runs
 }
 
 // SetEvaluation applies a config response to the current or next user tunnel.
-// A nil service withdraws the grant. Calls serialize with connect and close.
+// A nil or invalid service withdraws the grant.
 func (c *VPNClient) SetEvaluation(o *lbO.OutboundEvalServiceOptions) {
-	options, expires := evaluationOptions(o)
+	grant := evaluationGrant(o)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.evaluation.options != options {
-		// Manager.Create starts the replacement before closing its predecessor.
-		// Remove first so two services never use the same progress file.
-		c.stopEvaluationLocked()
-		c.evaluation.options, c.evaluation.expires = options, expires
-	}
-	c.applyEvaluationLocked()
+	c.evaluation.grant = grant
+	c.applyEvaluationLocked(false)
 }
 
 // SetEvaluationCountry reads the live country under the tunnel lock, so a
@@ -49,66 +48,100 @@ func (c *VPNClient) SetEvaluationCountry(current func() string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.evaluation.liveCountry = current
-	c.applyEvaluationLocked()
+	c.applyEvaluationLocked(false)
 	e := &c.evaluation
-	return e.country != "" && e.expires.After(time.Now()) && e.options.CountryCode != e.country
+	return e.grant != nil && e.country != "" && e.grant.CountryCode != e.country
 }
 
-func (c *VPNClient) stopEvaluationLocked() {
-	e := &c.evaluation
-	if e.timer == nil {
+func (c *VPNClient) startEvaluationLocked(country string) {
+	c.evaluation.country = strings.ToUpper(strings.TrimSpace(country))
+	c.applyEvaluationLocked(true)
+}
+
+func (c *VPNClient) applyEvaluationLocked(starting bool) {
+	t, e := c.tunnel, &c.evaluation
+	if e.liveCountry != nil {
+		e.country = strings.ToUpper(strings.TrimSpace(e.liveCountry()))
+	}
+	if e.grant != nil && !e.grant.ExpiresAt.After(time.Now()) {
+		e.grant = nil
+	}
+	if t == nil {
 		return
 	}
-	e.timer.Stop()
-	e.timer = nil
-	manager := service.FromContext[adapter.ServiceManager](c.tunnel.ctx)
+	grant := e.grant
+	if grant != nil && grant.CountryCode != e.country {
+		grant = nil
+	}
+	if t.eval == nil {
+		if !starting && grant == nil {
+			return
+		}
+		t.eval = t.startEvaluation()
+		if t.eval == nil {
+			return
+		}
+	}
+	if err := t.eval.Update(grant); err != nil {
+		slog.Warn("Failed to update outbound evaluation")
+	}
+}
+
+func (t *tunnel) removeEvaluation() {
+	if t.eval == nil {
+		return
+	}
+	manager := service.FromContext[adapter.ServiceManager](t.ctx)
 	if err := manager.Remove(internal.EvalServiceTag); err != nil {
 		slog.Warn("Failed to stop outbound evaluation")
 	}
 }
 
-func (c *VPNClient) applyEvaluationLocked() {
-	t, e := c.tunnel, &c.evaluation
-	if e.liveCountry != nil {
-		e.country = strings.ToUpper(strings.TrimSpace(e.liveCountry()))
-	}
-	if e.options.CountryCode != e.country || !e.expires.After(time.Now()) {
-		c.stopEvaluationLocked()
-		return
-	}
-	if e.timer != nil || t == nil || t.dataPath == "" {
-		return
-	}
-	manager := service.FromContext[adapter.ServiceManager](t.ctx)
-	if _, exists := manager.Get(internal.EvalServiceTag); exists {
-		return
+func (t *tunnel) startEvaluation() evaluationUpdater {
+	if t.dataPath == "" {
+		return nil
 	}
 	direct, ok := t.outboundMgr.Outbound("direct")
 	if !ok || direct.Type() != C.TypeDirect {
-		return
+		return nil
 	}
-	o := e.options
+	manager := service.FromContext[adapter.ServiceManager](t.ctx)
+	if _, exists := manager.Get(internal.EvalServiceTag); exists {
+		return nil
+	}
+	o := evaluationOptions()
 	if err := manager.Create(t.ctx, t.logFactory.NewLogger(lbC.TypeOutboundEval), internal.EvalServiceTag, lbC.TypeOutboundEval, &o); err != nil {
 		slog.Warn("Failed to start outbound evaluation")
-		return
+		return nil
 	}
-	e.timer = time.AfterFunc(time.Until(e.expires), func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.applyEvaluationLocked()
-	})
+	svc, _ := manager.Get(internal.EvalServiceTag)
+	updater, ok := svc.(evaluationUpdater)
+	if !ok {
+		slog.Warn("Outbound evaluation service does not support live updates")
+		return nil
+	}
+	return updater
 }
 
-func evaluationOptions(o *lbO.OutboundEvalServiceOptions) (lbO.OutboundEvalServiceOptions, time.Time) {
-	var empty lbO.OutboundEvalServiceOptions
+func evaluationOptions() lbO.OutboundEvalServiceOptions {
 	base := "https://api.iantem.io/v1/overlays/runner/"
 	if common.Stage() {
 		base = common.StageBaseURL + "/overlays/runner/"
 	}
-	if o == nil || o.ControlOutboundTag != "direct" || o.AcquireURL != base+"assignments:request" ||
-		o.AttestURL != base+"exit-attestations" || o.SubmitURL != base+"reports:submit" ||
+	return lbO.OutboundEvalServiceOptions{
+		StartIdle: true, ControlOutboundTag: "direct",
+		AcquireURL: base + "assignments:request", AttestURL: base + "exit-attestations", SubmitURL: base + "reports:submit",
+		PollInterval: badoption.Duration(30 * time.Second), NoAssignmentInterval: badoption.Duration(5 * time.Minute),
+		MaxWindows: 3, MaxAttemptsPerWindow: 3,
+	}
+}
+
+func evaluationGrant(o *lbO.OutboundEvalServiceOptions) *outboundeval.Grant {
+	expected := evaluationOptions()
+	if o == nil || o.ControlOutboundTag != expected.ControlOutboundTag || o.AcquireURL != expected.AcquireURL ||
+		o.AttestURL != expected.AttestURL || o.SubmitURL != expected.SubmitURL ||
 		o.MaxResponseBytes <= 0 || o.MaxAssignmentBytes <= 0 {
-		return empty, time.Time{}
+		return nil
 	}
 	// Cloud verifies the signature. Locally we only need the market and expiry.
 	var claims struct {
@@ -117,13 +150,10 @@ func evaluationOptions(o *lbO.OutboundEvalServiceOptions) (lbO.OutboundEvalServi
 	}
 	_, _, err := jwt.NewParser().ParseUnverified(o.Token, &claims)
 	if err != nil || claims.ExpiresAt == nil || !claims.ExpiresAt.After(time.Now()) || len(claims.Country) != 2 {
-		return empty, time.Time{}
+		return nil
 	}
-	return lbO.OutboundEvalServiceOptions{
-		Token: o.Token, CountryCode: claims.Country, ControlOutboundTag: "direct",
-		AcquireURL: o.AcquireURL, AttestURL: o.AttestURL, SubmitURL: o.SubmitURL,
-		PollInterval: badoption.Duration(30 * time.Second), NoAssignmentInterval: badoption.Duration(5 * time.Minute),
-		MaxWindows: 3, MaxAttemptsPerWindow: 3,
+	return &outboundeval.Grant{
+		Token: o.Token, CountryCode: claims.Country, ExpiresAt: claims.ExpiresAt.Time,
 		MaxResponseBytes: min(o.MaxResponseBytes, 256<<10), MaxAssignmentBytes: min(o.MaxAssignmentBytes, 8<<20),
-	}, claims.ExpiresAt.Time
+	}
 }

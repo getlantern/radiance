@@ -3,6 +3,7 @@ package hostaccess
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 
 	sbox "github.com/sagernet/sing-box"
@@ -158,6 +159,13 @@ func (r *recordingServiceRegistry) Create(_ context.Context, _ log.ContextLogger
 func TestServiceRegistrySetsEvalStatePath(t *testing.T) {
 	logger := log.NewNOPFactory().NewLogger("test")
 	fromServer := &lbO.OutboundEvalServiceOptions{Token: "token"}
+	if runtime.GOOS == "ios" {
+		services := &recordingServiceRegistry{}
+		_, err := serviceRegistry{services}.Create(context.Background(), logger, "eval", lbC.TypeOutboundEval, fromServer)
+		require.ErrorIs(t, err, ErrDenied)
+		require.Nil(t, services.options)
+		return
+	}
 	statePath := func(ctx context.Context) string {
 		t.Helper()
 		services := &recordingServiceRegistry{}

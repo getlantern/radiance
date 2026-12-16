@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
 
+	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/internal"
 )
@@ -69,7 +70,7 @@ func decodeConfig(data []byte) (*fetchedConfig, error) {
 		if s.Type != LC.TypeOutboundEval {
 			return false
 		}
-		if s.Tag == internal.EvalServiceTag {
+		if !common.IsIOS() && s.Tag == internal.EvalServiceTag {
 			result.evaluation, _ = s.Options.(*LO.OutboundEvalServiceOptions)
 		}
 		cfg.Options.RawMessage = nil

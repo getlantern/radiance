@@ -64,6 +64,7 @@ type tunnel struct {
 	selectionHistory     lbA.AutoSelectHistoryStorage
 	selectionHistorySeed map[string]lbA.TagHistory
 	logFactory           sblog.ObservableFactory
+	eval                 evaluationUpdater
 
 	// announcedAuto is the auto selection AutoSelectedChangeListener last emitted for this tunnel.
 	// It is stored before the emit, so a reader woken by the event sees that selection or a newer one.
