@@ -18,6 +18,7 @@ import (
 	"github.com/getlantern/radiance/backend"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/datacap"
+	"github.com/getlantern/radiance/events"
 )
 
 // dataCapBackend returns a backend whose estimator has taken a reading of
@@ -38,8 +39,25 @@ func dataCapBackend(t *testing.T, end string) (*backend.LocalBackend, *datacap.E
 	}
 	e := datacap.New(read, filepath.Join(t.TempDir(), "datacap-warnings.json"))
 	t.Cleanup(e.Close)
+	// Waits for the reading's event too, so a stream opened next doesn't get
+	// it as a second frame.
+	applied := make(chan struct{}, 1)
+	sub := events.Subscribe(func(datacap.InfoEvent) {
+		select {
+		case applied <- struct{}{}:
+		default:
+		}
+	})
+	defer sub.Unsubscribe()
 	e.SetConnected(true)
-	require.Eventually(t, func() bool { info, ok := e.Info(); return ok && info.PendingWarning != 0 }, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-applied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reading applied")
+	}
+	info, ok := e.Info()
+	require.True(t, ok)
+	require.NotZero(t, info.PendingWarning)
 	b := &backend.LocalBackend{}
 	b.UseDataCapForTest(e)
 	return b, e, used.Store

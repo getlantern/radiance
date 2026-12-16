@@ -939,6 +939,30 @@ func TestCapChangeRestartsSteps(t *testing.T) {
 	})
 }
 
+func TestLateReadingOfEndedAllotmentKeepsUsage(t *testing.T) {
+	initWarnings(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &fakeServer{}
+		end := time.Now().Add(time.Hour)
+		srv.setCapped(10*pct, end)
+		e := start(t, srv)
+
+		time.Sleep(time.Hour)
+		_, ok := e.Info()
+		require.True(t, ok)
+		// The server hasn't rolled over yet.
+		srv.setCapped(20*pct, end)
+		add(e, 5*pct)
+		require.Equal(t, 2, srv.count(), "the 5% step after the rollover")
+		info, _ := e.Info()
+		assert.Equal(t, strconv.Itoa(5*pct), info.Usage.BytesUsed, "traffic since the rollover is kept")
+
+		time.Sleep(minGap)
+		add(e, 4*pct)
+		assert.Equal(t, 2, srv.count(), "the 5% step isn't read again")
+	})
+}
+
 func TestCapChangeAfterRolloverRestartsSteps(t *testing.T) {
 	initWarnings(t)
 	synctest.Test(t, func(t *testing.T) {

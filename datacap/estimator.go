@@ -105,8 +105,8 @@ type reading struct {
 	// base is the total when the reading was applied, or when its allotment
 	// ended.
 	base int64
-	// ended is set once end has passed: usage restarts from zero until the
-	// next reading.
+	// ended is set once end has passed: usage restarts from zero until a
+	// reading of the next allotment.
 	ended bool
 }
 
@@ -389,11 +389,17 @@ func (e *Estimator) apply(gen uint64, info *Info, err error) {
 	}
 }
 
-// installLocked makes r the last reading and returns a function that logs it,
-// to be called without mu, which Add takes on the data path. Caller holds mu.
+// installLocked makes r the last reading, unless it's of an allotment already
+// ended here, and returns a function that logs it, to be called without mu,
+// which Add takes on the data path. Caller holds mu.
 func (e *Estimator) installLocked(r *reading, now time.Time) func() {
 	e.rollLocked(now)
 	prev, before := e.r, e.pendingLocked(now)
+	// The server hasn't rolled over yet: installing r would drop the traffic
+	// counted since prev ended.
+	if prev != nil && prev.ended && r.capped() && !r.end.IsZero() && !now.Before(r.end) {
+		return func() { slog.Debug("datacap reading of an ended allotment ignored") }
+	}
 	attrs := []any{"enabled", r.info.Enabled, "used", r.used, "allotted", r.allotted}
 	if prev != nil && prev.capped() && !prev.ended && r.capped() && prev.endKey == r.endKey {
 		attrs = []any{"used", r.used, "allotted", r.allotted, "drift", r.used - prev.estimate(r.base)}
@@ -536,7 +542,7 @@ func (e *Estimator) ackedFor(end string) int {
 // Info returns the estimate in the server's form, or false until a reading
 // succeeds after New or the last Refresh. While capped, BytesUsed is the
 // estimate. After the allotment ends, AllotmentStartTime is its end and
-// AllotmentEndTime is empty until the next reading.
+// AllotmentEndTime is empty until a reading of the next allotment.
 func (e *Estimator) Info() (*Info, bool) {
 	e.observeAcks()
 	var info *Info
