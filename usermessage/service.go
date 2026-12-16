@@ -64,7 +64,8 @@ type AvailableEvent struct {
 // Message is a pending message scoped to its account for local presentation and acknowledgment.
 type Message struct {
 	wire.ResolvedUserMessage
-	AccountID string `json:"account_id"`
+	AccountID       string                    `json:"account_id"`
+	FallbackMessage *wire.ResolvedUserMessage `json:"fallback_message,omitempty"`
 }
 
 // Service owns polling, per-account presentation state, and display acknowledgment.
@@ -157,7 +158,7 @@ func (s *Service) Current() (*Message, error) {
 	if s.contextProvider() != clientContext || s.imageCardEligible() != eligible {
 		return nil, nil
 	}
-	return &Message{ResolvedUserMessage: *message, AccountID: clientContext.UserID}, nil
+	return message, nil
 }
 
 // Refresh requests an immediate fetch. Concurrent requests are coalesced.

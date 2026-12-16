@@ -589,7 +589,7 @@ func (t *fakeTimer) Stop() bool {
 }
 
 func TestLocalCardSelectionSurvivesRestartAndKeepsSnackbarsAvailable(t *testing.T) {
-	now := time.Now()
+	now := time.Now().UTC()
 	dir := t.TempDir()
 	state, err := newStore(dir)
 	require.NoError(t, err)
@@ -619,6 +619,16 @@ func TestLocalCardSelectionSurvivesRestartAndKeepsSnackbarsAvailable(t *testing.
 	}
 	read(false, snack.DisplayID)
 	read(true, card.DisplayID)
+	selected, err := service.Current()
+	require.NoError(t, err)
+	require.Equal(t, "123", selected.AccountID)
+	require.Equal(t, snack, selected.FallbackMessage)
+	selected.FallbackMessage.Body = "changed by caller"
+	read(false, snack.DisplayID)
+	selected, err = service.Current()
+	require.NoError(t, err)
+	require.Equal(t, *snack, selected.ResolvedUserMessage)
+	require.Nil(t, selected.FallbackMessage)
 	require.NoError(t, state.acknowledge("123", snack.DisplayID, now))
 	read(false, "")
 	read(true, card.DisplayID)

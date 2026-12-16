@@ -198,7 +198,9 @@ func TestStoreKeepsSnackbarWhenCardExpires(t *testing.T) {
 			require.NoError(t, err)
 			message, err := state.current("1", "en-US", card.ExpiresAt, false)
 			require.NoError(t, err)
-			require.Equal(t, snack, message)
+			require.NotNil(t, message)
+			require.Equal(t, *snack, message.ResolvedUserMessage)
+			require.Nil(t, message.FallbackMessage)
 		})
 	}
 }

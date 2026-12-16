@@ -117,7 +117,7 @@ func (u *userState) promoteFallback(locale string, now time.Time) {
 }
 
 // current returns a copy of the eligible message for locale, preferring a live card over its fallback.
-func (s *store) current(userID, locale string, now time.Time, imageCardEligible bool) (*wire.ResolvedUserMessage, error) {
+func (s *store) current(userID, locale string, now time.Time, imageCardEligible bool) (*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.state.Users[userID]
@@ -131,15 +131,23 @@ func (s *store) current(userID, locale string, now time.Time, imageCardEligible 
 		if err := s.commitLocked(next); err != nil {
 			return nil, err
 		}
-		return cloneMessage(updated.Pending), nil
+		state = updated
 	}
-	if state.Pending.Surface == wire.SurfaceImageCard && !imageCardEligible {
-		if state.Fallback == nil || !now.Before(state.Fallback.ExpiresAt) {
-			return nil, nil
-		}
-		return cloneMessage(state.Fallback), nil
+	message, fallback := state.Pending, state.Fallback
+	if fallback != nil && !now.Before(fallback.ExpiresAt) {
+		fallback = nil
 	}
-	return cloneMessage(state.Pending), nil
+	if message != nil && message.Surface == wire.SurfaceImageCard && !imageCardEligible {
+		message, fallback = fallback, nil
+	}
+	if message == nil {
+		return nil, nil
+	}
+	return &Message{
+		ResolvedUserMessage: *cloneMessage(message),
+		AccountID:           userID,
+		FallbackMessage:     cloneMessage(fallback),
+	}, nil
 }
 
 // offer reports whether the message or its fallback changed, preserving a live message for the same locale.
