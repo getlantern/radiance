@@ -228,7 +228,11 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFetchingConfig, err)
 	}
-	if resp == nil {
+	if resp == nil || resp.raw == nil {
+		// A bodyless no-store response invalidates only the validators.
+		if resp != nil {
+			ch.version = configVersion{}
+		}
 		ch.logger.Info("no new config available")
 		return nil
 	}

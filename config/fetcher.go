@@ -54,7 +54,7 @@ type fetchedConfig struct {
 
 // Fetcher retrieves the response body and metadata without interpreting the config.
 type Fetcher interface {
-	// A nil response means no new config is available.
+	// A nil response leaves the config and its validators unchanged.
 	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error)
 }
 
@@ -151,10 +151,13 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
-	if body == nil || userID != settings.GetInt64(settings.UserIDKey) || confReq.ProToken != settings.GetString(settings.TokenKey) {
+	if userID != settings.GetInt64(settings.UserIDKey) || confReq.ProToken != settings.GetString(settings.TokenKey) {
 		return nil, nil
 	}
-	slog.Log(nil, log.LevelTrace, "received config", "bytes", len(body))
+	noStore := httpguts.HeaderValuesContainsToken(headers.Values("Cache-Control"), "no-store")
+	if body == nil && !noStore {
+		return nil, nil
+	}
 	result := &fetchedConfig{
 		configVersion:    configVersion{userID: userID},
 		raw:              body,
@@ -162,7 +165,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	}
 	// Cloud marks live grants and pauses no-store. Their body alone isn't
 	// sufficient to revalidate the state of the running VPN.
-	if httpguts.HeaderValuesContainsToken(headers.Values("Cache-Control"), "no-store") {
+	if noStore {
 		return result, nil
 	}
 	result.etag = headers.Get("ETag")
@@ -256,12 +259,13 @@ func (f *fetcher) send(ctx context.Context, body io.Reader, previous configVersi
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
+		slog.Log(ctx, log.LevelTrace, "received config", "bytes", len(buf))
 		return buf, resp.Header, nil
 	case http.StatusNotModified:
 		slog.Debug("Config is not modified")
-		return nil, nil, nil
+		return nil, resp.Header, nil
 	case http.StatusNoContent:
-		return nil, nil, nil
+		return nil, resp.Header, nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
