@@ -44,11 +44,16 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 			h.Set("Last-Modified", date)
 			h.Set("ETag", tag)
 			h.Set("X-Lantern-Eval-Retain", retain)
+			if retain == "1" || body == grant {
+				h.Set("Cache-Control", "private, no-store")
+			}
 			return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})
 		return ch.fetchConfig()
 	}
-	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "1", "", ""))
+	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
+	require.ErrorContains(t, fetch(200, "{", modified, `"bad"`, "", paused, `"two"`), "parsing config")
+	require.NoError(t, fetch(304, "", "", "", "", paused, `"two"`))
 	require.NoError(t, fetch(200, grant, modified, `"one"`, "", paused, `"two"`))
 	data, err := os.ReadFile(filepath.Join(dir, internal.ConfigFileName))
 	require.NoError(t, err)
@@ -69,7 +74,7 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	previous, err := ch.GetConfig()
 	require.NoError(t, err)
 	const malformed = `{"options":{"services":[{"type":"outbound-eval","tag":"overlay-eval","token":"replacement"},{"type":"outbound-eval","poll_interval":"bad"}],"outbounds":[{"type":"direct","tag":"new"}]}}`
-	require.ErrorContains(t, fetch(200, malformed, paused, `"bad"`, "", modified, `"one"`), "parsing config")
+	require.ErrorContains(t, fetch(200, malformed, paused, `"bad"`, "", "", ""), "parsing config")
 	unchanged, err := ch.GetConfig()
 	require.NoError(t, err)
 	require.Same(t, previous, unchanged)
@@ -79,30 +84,55 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data, saved)
 
-	for _, status := range []int{304, 204, 500, 200} {
-		err := fetch(status, "{", paused, `"bad"`, "", modified, `"one"`)
-		if status == 500 || status == 200 {
+	for _, status := range []int{204, 500} {
+		err := fetch(status, "{", paused, `"bad"`, "", "", "")
+		if status == 500 {
 			require.Error(t, err)
 		} else {
 			require.NoError(t, err)
 		}
 		require.NotNil(t, current)
 	}
-	require.NoError(t, fetch(206, `{}`, paused, `"two"`, "1", modified, `"one"`))
+	require.NoError(t, fetch(206, `{}`, paused, `"two"`, "1", "", ""))
 	require.NotNil(t, current)
 	require.NoError(t, fetch(200, `{}`, paused, `"two"`, "", "", ""))
 	require.Nil(t, current)
-	before := time.Now()
-	require.NoError(t, fetch(200, `{}`, "", "", "", paused, `"two"`))
-	require.False(t, ch.version.lastModified.Before(before))
-	require.NoError(t, fetch(200, grant, modified, `"three"`, "", ch.version.lastModified.Format(http.TimeFormat), ""))
+	require.NoError(t, fetch(200, grant, modified, `"three"`, "", paused, `"two"`))
 	require.NotNil(t, current)
 	require.NoError(t, settings.Clear(settings.UserIDKey, settings.TokenKey))
 	ch.onUserChange(account.UserChangeEvent{})
 	require.Nil(t, current)
+	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 123, settings.TokenKey: "new-session"}))
+	require.NoError(t, fetch(200, grant, modified, `"three"`, "", "", ""))
+	require.NotNil(t, current, "same-account login needs the body again after logout")
+	require.NoError(t, fetch(200, `{}`, modified, `"four"`, "", "", ""))
 	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 456, settings.TokenKey: "other"}))
-	require.NoError(t, fetch(200, `{}`, modified, `"four"`, "1", "", ""))
+	require.NoError(t, fetch(200, `{}`, modified, `"four"`, "", "", ""))
 	require.NoError(t, fetch(304, "", "", "", "", modified, `"four"`))
+}
+
+func TestLastModifiedFallsBackToRequestStart(t *testing.T) {
+	settings.Reset()
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.InitSettings(t.TempDir()))
+	require.NoError(t, settings.Patch(settings.Settings{settings.UserIDKey: 123, settings.TokenKey: "account"}))
+	synctest.Test(t, func(t *testing.T) {
+		var since string
+		client := &http.Client{Transport: accountCreationTransport(func(req *http.Request) (*http.Response, error) {
+			since = req.Header.Get("If-Modified-Since")
+			time.Sleep(2 * time.Second)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+		})}
+		f := newFetcher("en", nil, client).(*fetcher)
+		f.hasGlobalIPv6 = func() bool { return false }
+		start := time.Now().UTC().Format(http.TimeFormat)
+		resp, err := f.fetchConfig(t.Context(), common.PreferredLocation{}, "", configVersion{})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		_, err = f.fetchConfig(t.Context(), common.PreferredLocation{}, "", resp.configVersion)
+		require.NoError(t, err)
+		require.Equal(t, start, since)
+	})
 }
 
 func TestRefreshWakesExistingPollLoop(t *testing.T) {

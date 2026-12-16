@@ -12,12 +12,11 @@ import (
 	"github.com/getlantern/radiance/internal"
 )
 
-// updateEvaluation reports whether the response retained an existing grant.
 // A user-change notification can arrive before or after that user's first
 // response. Drop the previous account's grant, not the new one's.
-func (ch *ConfigHandler) updateEvaluation(resp *fetchedConfig, evaluation *LO.OutboundEvalServiceOptions) bool {
+func (ch *ConfigHandler) updateEvaluation(resp *fetchedConfig, evaluation *LO.OutboundEvalServiceOptions) {
 	if ch.options.OnEvaluation == nil {
-		return false
+		return
 	}
 	ch.evaluationMu.Lock()
 	defer ch.evaluationMu.Unlock()
@@ -30,17 +29,16 @@ func (ch *ConfigHandler) updateEvaluation(resp *fetchedConfig, evaluation *LO.Ou
 			ch.evaluationUser = 0
 			ch.options.OnEvaluation(nil)
 		}
-		return resp != nil && resp.retainEvaluation && ch.evaluationUser != 0
+		return
 	}
 	if evaluation == nil && ch.evaluationUser == 0 {
-		return false
+		return
 	}
 	ch.evaluationUser = 0
 	if evaluation != nil {
 		ch.evaluationUser = user
 	}
 	ch.options.OnEvaluation(evaluation)
-	return false
 }
 
 // Evaluation is live-only. Keep it out of the config cache and raw debug copy.

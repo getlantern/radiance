@@ -247,11 +247,7 @@ func (ch *ConfigHandler) doFetchConfig() error {
 		}
 	}
 	ch.version = resp.configVersion
-	if ch.updateEvaluation(resp, evaluation) {
-		// A retained grant isn't in this body. A withdrawal can have the
-		// same ETag, so don't revalidate against this response.
-		ch.version = configVersion{}
-	}
+	ch.updateEvaluation(resp, evaluation)
 	cleanTags(&cfg)
 	setWireGuardKeyInOptions(cfg.Options.Endpoints, privateKey)
 	if err := ch.setConfig(&cfg); err != nil {

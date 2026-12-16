@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/getlantern/glamour"
 	"github.com/getlantern/kindling"
@@ -154,17 +155,24 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		return nil, nil
 	}
 	slog.Log(nil, log.LevelTrace, "received config", "bytes", len(body))
-	modified, err := http.ParseTime(headers.Get("Last-Modified"))
+	result := &fetchedConfig{
+		configVersion:    configVersion{userID: userID},
+		raw:              body,
+		retainEvaluation: headers.Get("X-Lantern-Eval-Retain") == "1",
+	}
+	// Cloud marks live grants and pauses no-store. Their body alone isn't
+	// sufficient to revalidate the state of the running VPN.
+	if httpguts.HeaderValuesContainsToken(headers.Values("Cache-Control"), "no-store") {
+		return result, nil
+	}
+	result.etag = headers.Get("ETag")
+	result.lastModified, err = http.ParseTime(headers.Get("Last-Modified"))
 	if err != nil {
 		// Older servers don't send Last-Modified. Don't miss a change that
 		// happened while the response was in flight.
-		modified = requestedAt
+		result.lastModified = requestedAt
 	}
-	return &fetchedConfig{
-		configVersion:    configVersion{userID: userID, etag: headers.Get("ETag"), lastModified: modified},
-		raw:              body,
-		retainEvaluation: headers.Get("X-Lantern-Eval-Retain") == "1",
-	}, nil
+	return result, nil
 }
 
 func addPayloadToSpan(ctx context.Context, req C.ConfigRequest) {
