@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,8 +178,18 @@ func newTestServer(t *testing.T) (*httptest.Server, *testServer) {
 	})
 
 	mux.HandleFunc("/user-data", func(w http.ResponseWriter, r *http.Request) {
+		var provider string
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			info, err := decodeJWT(token)
+			if err != nil {
+				http.Error(w, "invalid callback", http.StatusUnauthorized)
+				return
+			}
+			provider = info.OAuthProvider
+		}
 		writeJSONResponse(w, UserDataResponse{
-			BaseResponse: &protos.BaseResponse{},
+			OAuthProvider: provider,
+			BaseResponse:  &protos.BaseResponse{},
 			LoginResponse_UserData: &protos.LoginResponse_UserData{
 				UserId: 123,
 				Token:  "test-token",
@@ -466,12 +477,13 @@ func TestOAuthLoginCallback(t *testing.T) {
 		LegacyUserData: &protos.LoginResponse_UserData{UserId: 456},
 	})
 
+	mockToken := mockJWT(t, map[string]any{"email": "test@example.com", "oauth_provider": "google", "legacy_user_id": 123, "legacy_token": "test-token"})
 	profile := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 123}})
+		assert.Equal(t, "Bearer "+mockToken, r.Header.Get("Authorization"))
+		writeJSONResponse(w, UserDataResponse{OAuthProvider: "google", LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 123}})
 	}))
 	t.Cleanup(profile.Close)
 	ac.proURL = profile.URL
-	mockToken := mockJWT(t, map[string]any{"email": "test@example.com", "oauth_provider": "google", "legacy_user_id": 123, "legacy_token": "test-token"})
 
 	_, err := ac.OAuthLoginURL(t.Context(), "google")
 	require.NoError(t, err)
@@ -487,6 +499,8 @@ func TestOAuthLoginCallback(t *testing.T) {
 	assert.Equal(t, data.LegacyToken, data.LegacyUserData.Token)
 	assert.Equal(t, "free", data.LegacyUserData.UserLevel)
 	assert.True(t, data.EmailConfirmed)
+	assert.Equal(t, "test@example.com", data.LegacyUserData.Email)
+	assert.Equal(t, data.LegacyUserData.Email, settings.GetString(settings.EmailKey))
 	select {
 	case snapshot := <-observed:
 		assert.Equal(t, settings.GetAll(), snapshot)
@@ -512,6 +526,7 @@ func TestOAuthLoginCallbackPreservesAccountOnProfileFailure(t *testing.T) {
 		{"unavailable", http.StatusServiceUnavailable, 0, "503"},
 		{"different account", http.StatusOK, 789, "does not match"},
 		{"missing identity", http.StatusOK, 0, "no user data"},
+		{"provider not confirmed", http.StatusOK, 456, "confirm the OAuth provider"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ac, _ := newTestClient(t)

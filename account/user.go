@@ -27,6 +27,7 @@ const saltFileName = ".salt"
 type UserDataResponse struct {
 	*protos.BaseResponse
 	*protos.LoginResponse_UserData
+	OAuthProvider string `json:"oauthProvider,omitempty"`
 }
 
 type SignupResponse = protos.SignupResponse
@@ -57,24 +58,21 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "fetch_user_data")
 	defer span.End()
-	profile, err := a.lookupUserData(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	return a.storeData(ctx, profile)
+	return a.fetchUserData(ctx)
 }
 
-func (a *Client) lookupUserData(ctx context.Context, headers map[string]string) (UserDataResponse, error) {
-	body, err := a.sendProRequest(ctx, "GET", "/user-data", nil, headers, nil)
+// fetchUserData fetches the user's account data and stores it.
+func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
+	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
-		return UserDataResponse{}, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
+		return nil, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
 	}
-	var profile UserDataResponse
-	if err := json.Unmarshal(body, &profile); err != nil {
-		return UserDataResponse{}, traces.RecordError(ctx, fmt.Errorf("decoding user data: %w", err))
+	var userResp UserDataResponse
+	if err := json.Unmarshal(resp, &userResp); err != nil {
+		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	return profile, nil
+	return a.storeData(ctx, userResp)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -85,7 +83,7 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) userFromProfile(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -97,25 +95,18 @@ func (a *Client) userFromProfile(ctx context.Context, resp UserDataResponse) (*U
 	}
 	resp.UserLevel = normalizeLegacyUserLevel(resp.UserLevel)
 	resp.DeviceID = settings.GetString(settings.DeviceIDKey)
-	return &UserData{
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
+		resp.Token = settings.GetString(settings.TokenKey)
+	}
+	login := &UserData{
 		LegacyID:       resp.UserId,
 		LegacyToken:    resp.Token,
 		LegacyUserData: resp.LoginResponse_UserData,
-	}, nil
-}
-
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
-	user, err := a.userFromProfile(ctx, resp)
-	if err != nil {
-		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if user.LegacyToken == "" && user.LegacyID != 0 && user.LegacyID == settings.GetInt64(settings.UserIDKey) {
-		user.LegacyToken = settings.GetString(settings.TokenKey)
-		user.LegacyUserData.Token = user.LegacyToken
-	}
-	return a.setDataLocked(user, true), nil
+	return a.setDataLocked(login, true), nil
 }
 
 type DataCapInfo struct {
@@ -556,70 +547,109 @@ func (a *Client) OAuthLoginURL(ctx context.Context, provider string) (string, er
 	return loginURL.String(), nil
 }
 
-// OAuthLoginCallback replaces the active account only after verifying the
-// profile and requires a provider in the callback token.
+func (a *Client) oauthProfile(ctx context.Context, token string, claims *JWTUserInfo) (*protos.LoginResponse_UserData, error) {
+	body, err := a.sendProRequest(ctx, "GET", "/user-data", nil, map[string]string{
+		"Authorization":       "Bearer " + token,
+		common.UserIDHeader:   strconv.FormatInt(claims.LegacyUserID, 10),
+		common.ProTokenHeader: claims.LegacyToken,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("getting OAuth profile: %w", err)
+	}
+	var response UserDataResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("decoding OAuth profile: %w", err)
+	}
+	if response.GetError() != "" || response.GetErrorId() != "" {
+		return nil, errors.New("server rejected OAuth sign-in")
+	}
+	profile := response.LoginResponse_UserData
+	if profile == nil {
+		return nil, errors.New("no user data in OAuth response")
+	}
+	if profile.UserId != claims.LegacyUserID {
+		return nil, errors.New("OAuth profile does not match the sign-in account")
+	}
+	if response.OAuthProvider != claims.OAuthProvider {
+		return nil, errors.New("server did not confirm the OAuth provider")
+	}
+	if profile.Token == "" {
+		profile.Token = claims.LegacyToken
+	}
+	if profile.Email == "" {
+		profile.Email = claims.Email
+	}
+	profile.UserLevel = normalizeLegacyUserLevel(profile.UserLevel)
+	profile.DeviceID = settings.GetString(settings.DeviceIDKey)
+	return profile, nil
+}
+
+// OAuthLoginCallback replaces the active account only after the server confirms
+// the callback token and its provider.
 func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*UserData, error) {
 	a.logger.Debug("Getting OAuth login callback")
-	jwtUserInfo, err := decodeJWT(oAuthToken)
+	claims, err := decodeJWT(oAuthToken)
 	if err != nil {
 		return nil, fmt.Errorf("error decoding JWT: %w", err)
 	}
-
-	if jwtUserInfo.OAuthProvider == "" {
+	if claims.OAuthProvider != "apple" && claims.OAuthProvider != "google" {
 		return nil, errors.New("restart sign-in to confirm the OAuth provider")
 	}
-	if jwtUserInfo.LegacyUserID <= 0 || jwtUserInfo.LegacyToken == "" {
+	if claims.LegacyUserID <= 0 || claims.LegacyToken == "" {
 		return nil, errors.New("OAuth callback is missing its account credentials")
 	}
-	profile, err := a.lookupUserData(ctx, map[string]string{
-		common.UserIDHeader:   strconv.FormatInt(jwtUserInfo.LegacyUserID, 10),
-		common.ProTokenHeader: jwtUserInfo.LegacyToken,
-	})
-	if err != nil {
-		return nil, err
-	}
-	user, err := a.userFromProfile(ctx, profile)
-	if err != nil {
-		return nil, err
-	}
-	if user.LegacyID != jwtUserInfo.LegacyUserID {
-		return nil, errors.New("OAuth profile does not match the sign-in account")
-	}
-	if user.LegacyToken == "" {
-		user.LegacyToken = jwtUserInfo.LegacyToken
-		user.LegacyUserData.Token = user.LegacyToken
-	}
-	user.Id = jwtUserInfo.Email
-	user.EmailConfirmed = true
-	email := user.LegacyUserData.Email
-	if email == "" {
-		email = user.Id
-	}
 
+	requestID := settings.GetInt64(settings.UserIDKey)
+	requestJWT := settings.GetString(settings.JwtTokenKey)
+	profile, err := a.oauthProfile(ctx, oAuthToken, claims)
+	if err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	activeID := settings.GetInt64(settings.UserIDKey)
-	if email == "" && activeID == user.LegacyID {
-		email = settings.GetString(settings.EmailKey)
+	activeJWT := settings.GetString(settings.JwtTokenKey)
+	if activeID != requestID || activeJWT != requestJWT {
+		if activeID == profile.UserId && activeJWT == oAuthToken {
+			var current UserData
+			if err := settings.GetStruct(settings.UserDataKey, &current); err == nil && current.LegacyID == activeID {
+				return &current, nil
+			}
+		}
+		return nil, errors.New("account changed during OAuth sign-in")
+	}
+	if profile.Email == "" && requestID == profile.UserId {
+		profile.Email = settings.GetString(settings.EmailKey)
+	}
+	user := &UserData{
+		LegacyID:       profile.UserId,
+		LegacyToken:    profile.Token,
+		LegacyUserData: profile,
+		Id:             claims.Email,
+		EmailConfirmed: true,
 	}
 	updates := settings.Settings{
-		settings.UserIDKey:               user.LegacyID,
-		settings.TokenKey:                user.LegacyToken,
-		settings.EmailKey:                email,
-		settings.UserLevelKey:            user.LegacyUserData.UserLevel,
+		settings.UserIDKey:               profile.UserId,
+		settings.TokenKey:                profile.Token,
+		settings.EmailKey:                profile.Email,
+		settings.UserLevelKey:            profile.UserLevel,
 		settings.UserDataKey:             user,
 		settings.JwtTokenKey:             oAuthToken,
 		settings.OAuthLoginKey:           true,
-		settings.OAuthProviderKey:        jwtUserInfo.OAuthProvider,
+		settings.OAuthProviderKey:        claims.OAuthProvider,
 		settings.SkipDeviceRecoveryKey:   false,
 		settings.PendingOAuthProviderKey: "",
 	}
-	if activeID != user.LegacyID {
+	if requestID != profile.UserId {
 		updates[settings.DevicesKey] = []settings.Device{}
 	}
-	changed := activeID != user.LegacyID || settings.GetString(settings.TokenKey) != user.LegacyToken ||
-		settings.GetString(settings.EmailKey) != email || settings.GetString(settings.UserLevelKey) != user.LegacyUserData.UserLevel ||
-		settings.GetString(settings.JwtTokenKey) != oAuthToken
+	changed := requestID != profile.UserId || requestJWT != oAuthToken ||
+		settings.GetString(settings.TokenKey) != profile.Token || settings.GetString(settings.EmailKey) != profile.Email ||
+		settings.GetString(settings.UserLevelKey) != profile.UserLevel ||
+		!settings.GetBool(settings.OAuthLoginKey) || settings.GetString(settings.OAuthProviderKey) != claims.OAuthProvider
 	if err := settings.Patch(updates); err != nil {
 		if _, deferred := errors.AsType[*settings.DeferredSaveError](err); !deferred {
 			return nil, fmt.Errorf("saving OAuth login: %w", err)
