@@ -359,7 +359,12 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
-	bOptions.Options.Services = allowedServices(bOptions.Options.Services)
+	// lantern-box fails the whole box on an outbound evaluation service whose
+	// country_code isn't a two-letter code, which the config can't guarantee,
+	// so none is built from it.
+	bOptions.Options.Services = slices.DeleteFunc(allowedServices(bOptions.Options.Services), func(s O.Service) bool {
+		return s.Type == lbC.TypeOutboundEval
+	})
 	if err := hostaccess.CheckOptions(bOptions.Options); err != nil {
 		return O.Options{}, "", err
 	}

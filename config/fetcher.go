@@ -95,6 +95,8 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		// through by detour (servers.Server.Detours); the server assigns a
 		// spec only up to the level this glamour build compiles.
 		glamour.Capability,
+		// lantern-box v0.0.274+ has the outbound-eval service.
+		C.CapabilityOutboundEvaluation,
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
