@@ -230,8 +230,8 @@ func (s *Service) run(ctx context.Context) {
 			continue
 		}
 		credentialsDeferred = false
-		seen := s.store.seen(clientContext.UserID)
-		response, err := s.fetcher.Fetch(requestContext, clientContext, seen)
+		fetchClient, seen := s.store.fetchContext(clientContext)
+		response, err := s.fetcher.Fetch(requestContext, fetchClient, seen)
 		s.endRequest()
 		if errors.Is(err, context.Canceled) {
 			s.consumeRefresh()

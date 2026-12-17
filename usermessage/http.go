@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	wire "github.com/getlantern/common/usermessage"
 	"github.com/getlantern/kindling"
@@ -32,6 +31,7 @@ type ClientContext struct {
 	Locale     string
 	Platform   string
 	AppVersion string
+	cachedCard *wire.ResolvedUserMessage
 }
 
 func (c ClientContext) valid() bool {
@@ -51,7 +51,7 @@ func (err *httpStatusError) Error() string {
 	return fmt.Sprintf("unexpected status %d", err.statusCode)
 }
 
-// Fetcher resolves at most one message for a client context.
+// Fetcher resolves a message and its optional fallback for a client context.
 type Fetcher interface {
 	Fetch(context.Context, ClientContext, []string) (wire.UserMessageResponse, error)
 }
@@ -61,14 +61,6 @@ type HTTPFetcher struct {
 	client       *http.Client
 	endpoint     string
 	capabilities wire.ClientCapabilities
-	cacheMu      sync.Mutex
-	cached       cardImageCache
-}
-
-type cardImageCache struct {
-	userID     string
-	deliveryID string
-	image      []byte
 }
 
 // NewHTTPFetcher creates a fetcher for endpoint.
@@ -98,19 +90,15 @@ func (f *HTTPFetcher) Fetch(
 	if !clientContext.valid() {
 		return wire.UserMessageResponse{}, errCredentialsUnavailable
 	}
-	f.cacheMu.Lock()
-	cache := f.cached
-	f.cacheMu.Unlock()
-	if cache.userID != clientContext.UserID {
-		cache = cardImageCache{}
-	}
 	request := wire.UserMessageRequest{
-		CachedCardDeliveryID: cache.deliveryID,
-		Locale:               clientContext.Locale,
-		Platform:             clientContext.Platform,
-		AppVersion:           clientContext.AppVersion,
-		Capabilities:         f.capabilities,
-		SeenDisplayIDs:       seenDisplayIDs,
+		Locale:         clientContext.Locale,
+		Platform:       clientContext.Platform,
+		AppVersion:     clientContext.AppVersion,
+		Capabilities:   f.capabilities,
+		SeenDisplayIDs: seenDisplayIDs,
+	}
+	if clientContext.cachedCard != nil && slices.Contains(f.capabilities.Surfaces, wire.SurfaceImageCard) {
+		request.CachedCardDeliveryID = clientContext.cachedCard.DeliveryID
 	}
 	if err := request.Validate(); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("validate user-message request: %w", err)
@@ -154,14 +142,9 @@ func (f *HTTPFetcher) Fetch(
 	if err := json.Unmarshal(data, &response); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("decode user-message response: %w", err)
 	}
-	if m := response.Message; m != nil && m.Surface == wire.SurfaceImageCard && m.Card != nil {
-		if len(m.Card.Image) == 0 && cache.deliveryID != "" && m.DeliveryID == cache.deliveryID {
-			m.Card.Image = slices.Clone(cache.image)
-		} else if m.Validate() == nil {
-			f.cacheMu.Lock()
-			f.cached = cardImageCache{userID: clientContext.UserID, deliveryID: m.DeliveryID, image: slices.Clone(m.Card.Image)}
-			f.cacheMu.Unlock()
-		}
+	if m := response.Message; m != nil && m.Surface == wire.SurfaceImageCard && m.Card != nil &&
+		len(m.Card.Image) == 0 && request.CachedCardDeliveryID != "" && m.DeliveryID == request.CachedCardDeliveryID {
+		m.Card.Image = slices.Clone(clientContext.cachedCard.Card.Image)
 	}
 	return response, nil
 }

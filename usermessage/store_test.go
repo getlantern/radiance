@@ -114,6 +114,28 @@ func TestStoreSanitizesInvalidPersistedSeenIDs(t *testing.T) {
 	require.Equal(t, []string{"valid-id"}, reloaded.seen("1"))
 }
 
+func TestInvalidPersistedImageKeepsSnackbar(t *testing.T) {
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	state, err := newStore(dir)
+	require.NoError(t, err)
+	card := testImageCard(t, now.Add(time.Hour))
+	card.Card.Image = card.Card.Image[:pngSignatureAndIHDRBytes]
+	snack := testMessage("snack:1", now.Add(time.Hour))
+	client := testClientContext()
+	_, err = state.offer(client.UserID, client.Locale, card, snack, now)
+	require.NoError(t, err)
+
+	reloaded, err := newStore(dir)
+	require.NoError(t, err)
+	request, _ := reloaded.fetchContext(client)
+	require.Nil(t, request.cachedCard)
+	current, err := reloaded.current(client.UserID, client.Locale, now, true)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	require.Equal(t, *snack, current.ResolvedUserMessage)
+}
+
 func TestStoreQuarantinesInvalidPersistedState(t *testing.T) {
 	tests := map[string][]byte{
 		"invalid JSON":        []byte("not-json"),
@@ -169,6 +191,11 @@ func TestStoreKeepsPendingWhenAcknowledgmentWriteFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "display-1", message.DisplayID)
 	require.Empty(t, state.seen("1"))
+}
+
+func (s *store) seen(userID string) []string {
+	_, seen := s.fetchContext(ClientContext{UserID: userID})
+	return seen
 }
 
 func requireOffer(t *testing.T, state *store, userID string, message *wire.ResolvedUserMessage, now time.Time) bool {

@@ -640,3 +640,26 @@ func TestLocalCardSelectionSurvivesRestartAndKeepsSnackbarsAvailable(t *testing.
 	require.NoError(t, state.acknowledge("123", card.DisplayID, now))
 	require.ElementsMatch(t, []string{card.DisplayID, snack.DisplayID}, state.seen("123"))
 }
+
+func TestInvalidImageUsesSnackbarWithoutAdvertisingCache(t *testing.T) {
+	now := time.Now().UTC()
+	clock := newFakeClock(now)
+	fetcher := newScriptedFetcher()
+	service := newTestService(t, clock, fetcher, testClientContext)
+	service.imageCardEligible = func() bool { return true }
+	service.Start(t.Context())
+
+	card := testImageCard(t, now.Add(time.Hour))
+	card.Card.Image = card.Card.Image[:pngSignatureAndIHDRBytes]
+	snack := testMessage("snack:1", now.Add(time.Hour))
+	receiveFetch(t, fetcher)
+	fetcher.results <- fetchResult{response: wire.UserMessageResponse{
+		Message: card, FallbackMessage: snack, PollIntervalSeconds: 300,
+	}}
+	clock.Advance(receiveTimer(t, clock))
+	require.Nil(t, receiveFetch(t, fetcher).clientContext.cachedCard)
+	selected, err := service.Current()
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	require.Equal(t, *snack, selected.ResolvedUserMessage)
+}

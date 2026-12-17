@@ -97,15 +97,19 @@ func (s *store) resetInvalidState(data []byte, reason string) {
 	slog.Warn("Quarantined invalid user-message state", "reason", reason)
 }
 
-// seen returns a copy so callers cannot mutate persisted state without a commit.
-func (s *store) seen(userID string) []string {
+// fetchContext pairs a copy of the account's seen IDs with its immutable pending card.
+func (s *store) fetchContext(client ClientContext) (ClientContext, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := s.state.Users[userID]
+	client.cachedCard = nil
+	state := s.state.Users[client.UserID]
 	if state == nil {
-		return nil
+		return client, nil
 	}
-	return slices.Clone(state.Seen)
+	if state.Pending != nil && state.Pending.Card != nil {
+		client.cachedCard = state.Pending
+	}
+	return client, slices.Clone(state.Seen)
 }
 
 func (u *userState) promoteFallback(locale string, now time.Time) {
@@ -292,11 +296,16 @@ func (s *store) sanitize() {
 			seen = seen[len(seen)-wire.MaxSeenDisplayIDs:]
 		}
 		state.Seen = seen
-		if state.Pending != nil && (state.Locale == "" || state.Pending.Validate() != nil) {
+		if state.Locale == "" {
 			state.Pending = nil
 		}
-		if state.Fallback != nil && (state.Pending == nil || state.Pending.Surface != wire.SurfaceImageCard || state.Fallback.Surface != wire.SurfaceSnackbar || state.Fallback.Validate() != nil || slices.Contains(state.Seen, state.Fallback.DisplayID)) {
+		if state.Fallback != nil && (state.Pending == nil || state.Pending.Surface != wire.SurfaceImageCard ||
+			state.Fallback.Surface != wire.SurfaceSnackbar || state.Fallback.Validate() != nil ||
+			slices.Contains(state.Seen, state.Fallback.DisplayID)) {
 			state.Fallback = nil
+		}
+		if state.Pending != nil && state.Pending.Validate() != nil {
+			state.Pending, state.Fallback = state.Fallback, nil
 		}
 		validUsers[userID] = state
 	}

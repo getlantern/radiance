@@ -160,6 +160,8 @@ func testMessage(displayID string, expiresAt time.Time) *wire.ResolvedUserMessag
 	}
 }
 
+const pngSignatureAndIHDRBytes = 33
+
 func testImageCard(t *testing.T, expires time.Time) *wire.ResolvedUserMessage {
 	t.Helper()
 	var raster bytes.Buffer
@@ -195,17 +197,25 @@ func TestImageCacheIsPerAccount(t *testing.T) {
 	caps := testCapabilities()
 	caps.Surfaces = append(caps.Surfaces, wire.SurfaceImageCard)
 	f := NewHTTPFetcher(server.Client(), server.URL, caps)
-	client := testClientContext()
-	for i, wantHint := range []string{"", message.DeliveryID, ""} {
-
+	dir := t.TempDir()
+	for i, wantHint := range []string{"", message.DeliveryID, "", message.DeliveryID} {
+		store, err := newStore(dir)
+		require.NoError(t, err)
+		client := testClientContext()
 		if i == 2 {
 			client.UserID = "456"
 		}
-		resp, err := f.Fetch(t.Context(), client, nil)
+		request, seen := store.fetchContext(client)
+		resp, err := f.Fetch(t.Context(), request, seen)
 		require.NoError(t, err)
 		require.Equal(t, wantHint, <-hints)
 		require.NoError(t, resp.Validate())
 		require.Equal(t, message.Card.Image, resp.Message.Card.Image)
+		_, err = store.offer(client.UserID, client.Locale, resp.Message, nil, time.Now())
+		require.NoError(t, err)
 		resp.Message.Card.Image[0] = 0
+		if request.cachedCard != nil {
+			require.Equal(t, message.Card.Image, request.cachedCard.Card.Image)
+		}
 	}
 }
