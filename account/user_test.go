@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
@@ -452,6 +453,63 @@ func TestLogoutRejectsRecoveryUntilAnonymousUserIsSaved(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "fresh", settings.GetString(settings.TokenKey))
 	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
+func TestLogoutClearsSaltOnSettingsFailure(t *testing.T) {
+	ac, _ := newTestClient(t)
+	settings.Reset()
+	dir := t.TempDir()
+	require.NoError(t, settings.InitSettings(dir))
+	ac.setData(&UserData{LegacyID: 1, LegacyToken: "previous"})
+	ac.setSalt([]byte("old salt"))
+	require.NoError(t, writeSalt(ac.getSaltCached(), ac.saltPath))
+	require.NoError(t, os.Rename(dir, filepath.Join(t.TempDir(), "moved")))
+
+	_, err := ac.Logout(t.Context(), "test@example.com")
+	require.ErrorContains(t, err, "saving logout state")
+	require.Empty(t, ac.getSaltCached())
+	salt, err := readSalt(ac.saltPath)
+	require.NoError(t, err)
+	require.Empty(t, salt)
+}
+
+func TestLogoutRetriesSaltCleanup(t *testing.T) {
+	ac, _ := newTestClient(t)
+	ac.setData(&UserData{LegacyID: 1, LegacyToken: "previous"})
+	path := ac.saltPath
+	require.NoError(t, writeSalt([]byte("old salt"), path))
+	ac.saltPath = filepath.Join(path, "invalid")
+
+	_, err := ac.Logout(t.Context(), "test@example.com")
+	require.ErrorContains(t, err, "writing salt after logout")
+	_, err = ac.NewUser(t.Context())
+	require.ErrorContains(t, err, "writing salt after logout")
+	require.True(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+
+	ac.saltPath = path
+	ac.authURL = "://invalid"
+	_, err = ac.Logout(t.Context(), "test@example.com")
+	require.NoError(t, err)
+	salt, err := readSalt(path)
+	require.NoError(t, err)
+	require.Empty(t, salt)
+	require.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
+}
+
+func TestLogoutDiscardsUnlinkAfterAccountChange(t *testing.T) {
+	ac, _ := newTestClient(t)
+	ac.setData(&UserData{LegacyID: 1, LegacyToken: "previous"})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ac.setData(&UserData{LegacyID: 2, LegacyToken: "current"})
+		writeProtoResponse(w, &protos.EmptyResponse{})
+	}))
+	defer server.Close()
+	ac.authURL = server.URL
+
+	_, err := ac.Logout(t.Context(), "test@example.com")
+	require.ErrorContains(t, err, "account changed")
+	require.Equal(t, int64(2), settings.GetInt64(settings.UserIDKey))
+	require.Equal(t, "current", settings.GetString(settings.TokenKey))
 }
 
 func TestLogoutDiscardsPreviousAccountResponses(t *testing.T) {
