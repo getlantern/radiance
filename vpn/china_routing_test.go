@@ -35,8 +35,16 @@ func chinaRoute() *O.RouteOptions {
 			Tag:    []string{"geosite-cn"},
 			Format: C.RuleSetFormatBinary,
 			RemoteOptions: O.RemoteRuleSet{
-				URL:            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs",
+				URL:            "https://example.org/domains.srs",
 				DownloadDetour: "direct",
+			},
+		}, {
+			Type:   C.RuleSetTypeRemote,
+			Tag:    []string{"geoip-cn-fallback"},
+			Format: C.RuleSetFormatBinary,
+			RemoteOptions: O.RemoteRuleSet{
+				URL:            "https://example.org/ips.srs",
+				DownloadDetour: "proxyless",
 			},
 		}},
 		Rules: []O.Rule{{
@@ -52,7 +60,6 @@ func chinaRoute() *O.RouteOptions {
 func TestChinaIPFallback(t *testing.T) {
 	cloud, _ := testBoxOptions(t)
 	cloud.Route = chinaRoute()
-	cloud.Route.RuleSet[0].RemoteOptions.DownloadDetour = "proxyless"
 	cloud.Route.Rules = append([]O.Rule{{
 		Type: C.RuleTypeDefault,
 		DefaultOptions: O.DefaultRule{
@@ -66,7 +73,8 @@ func TestChinaIPFallback(t *testing.T) {
 	b := BoxOptions{BasePath: dir, Options: cloud, DirectChinaIPs: true}
 	opts, _, err := buildOptions(b)
 	require.NoError(t, err)
-	require.Len(t, cloud.Route.RuleSet, 1)
+	require.Len(t, cloud.Route.RuleSet, 2)
+	require.Empty(t, cloud.Route.RuleSet[1].RemoteOptions.InitialPath)
 	require.Contains(t, cloud.Route.RuleSet[0].Tag, "geosite-cn")
 	rules := opts.Route.Rules
 	i := slices.IndexFunc(rules, func(r O.Rule) bool { return r.DefaultOptions.ClashMode == AutoSelectTag })
@@ -81,8 +89,8 @@ func TestChinaIPFallback(t *testing.T) {
 		assert.True(t, slices.ContainsFunc(rules[:i-1], func(r O.Rule) bool { return r.DefaultOptions.Action == action }), action)
 	}
 	rs := opts.Route.RuleSet[len(opts.Route.RuleSet)-1]
-	require.Contains(t, rs.Tag, "geoip-cn")
-	assert.Equal(t, "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs", rs.RemoteOptions.URL)
+	require.Contains(t, rs.Tag, "geoip-cn-fallback")
+	assert.Equal(t, "https://example.org/ips.srs", rs.RemoteOptions.URL)
 
 	fixture := O.PlainRuleSet{Rules: []O.HeadlessRule{{
 		Type: C.RuleTypeDefault, DefaultOptions: O.DefaultHeadlessRule{IPCIDR: []string{"101.91.37.36/32", "175.6.84.111/32", "240e::/16"}},
@@ -100,7 +108,7 @@ func TestChinaIPFallback(t *testing.T) {
 	service.MustRegister[adapter.CacheFile](ctx, cache)
 	modes, err := newClashModeManager(ctx, logger, AutoSelectTag)
 	require.NoError(t, err)
-	set, err := R.NewRuleSet(ctx, logger, "geoip-cn", rs)
+	set, err := R.NewRuleSet(ctx, logger, "geoip-cn-fallback", rs)
 	require.NoError(t, err)
 	require.NoError(t, set.StartContext(ctx, new(adapter.HTTPStartContext)))
 	t.Cleanup(func() { assert.NoError(t, set.Close()) })
@@ -127,8 +135,8 @@ func TestChinaIPFallback(t *testing.T) {
 	assert.False(t, matches(inboundTag, "tcp", "[240e::1]:443", ""))
 	assert.False(t, matches(inboundTag, "icmp", "101.91.37.36", ""))
 	assert.False(t, matches("other", "tcp", "101.91.37.36:8080", ""))
-	require.Eventually(t, func() bool { return cache.LoadRuleSet("geoip-cn") != nil }, 2*time.Second, 10*time.Millisecond)
-	restored, err := R.NewRuleSet(ctx, logger, "geoip-cn", rs)
+	require.Eventually(t, func() bool { return cache.LoadRuleSet("geoip-cn-fallback") != nil }, 2*time.Second, 10*time.Millisecond)
+	restored, err := R.NewRuleSet(ctx, logger, "geoip-cn-fallback", rs)
 	require.NoError(t, err)
 	require.NoError(t, restored.StartContext(ctx, new(adapter.HTTPStartContext)))
 	t.Cleanup(func() { assert.NoError(t, restored.Close()) })
@@ -160,25 +168,33 @@ func (d *ruleSetDownload) RoundTrip(*http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(d.data))}, nil
 }
 
-func TestChinaIPFallbackRequiresStockDirectRule(t *testing.T) {
+func TestChinaIPFallbackDisabled(t *testing.T) {
+	cloud, _ := testBoxOptions(t)
+	cloud.Route = chinaRoute()
+	opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: cloud})
+	require.NoError(t, err)
+	assert.Contains(t, opts.Route.RuleSet, cloud.Route.RuleSet[0])
+	for _, rs := range opts.Route.RuleSet {
+		assert.NotContains(t, rs.Tag, "geoip-cn-fallback")
+	}
+	assert.Contains(t, cloud.Route.RuleSet[1].Tag, "geoip-cn-fallback")
+}
+
+func TestChinaIPFallbackRequiresCloudList(t *testing.T) {
 	for name, change := range map[string]func(*O.RouteOptions){
-		"missing":        func(r *O.RouteOptions) { r.Rules = nil },
-		"inverted":       func(r *O.RouteOptions) { r.Rules[0].DefaultOptions.Invert = true },
-		"TCP only":       func(r *O.RouteOptions) { r.Rules[0].DefaultOptions.Network = []string{"tcp"} },
-		"proxy":          func(r *O.RouteOptions) { r.Rules[0].DefaultOptions.RouteOptions.Outbound = AutoSelectTag },
-		"port override":  func(r *O.RouteOptions) { r.Rules[0].DefaultOptions.RouteOptions.OverridePort = 443 },
-		"custom source":  func(r *O.RouteOptions) { r.RuleSet[0].RemoteOptions.URL = "https://example.org/other.srs" },
-		"custom format":  func(r *O.RouteOptions) { r.RuleSet[0].Format = C.RuleSetFormatSource },
-		"custom tag":     func(r *O.RouteOptions) { r.RuleSet[0].Tag = []string{"custom"} },
-		"existing GeoIP": func(r *O.RouteOptions) { r.RuleSet = append(r.RuleSet, O.RuleSet{Tag: []string{"geoip-cn"}}) },
+		"old Cloud":   func(r *O.RouteOptions) { r.RuleSet = r.RuleSet[:1] },
+		"duplicate":   func(r *O.RouteOptions) { r.RuleSet = append(r.RuleSet, r.RuleSet[1]) },
+		"missing URL": func(r *O.RouteOptions) { r.RuleSet[1].RemoteOptions.URL = "" },
+		"local":       func(r *O.RouteOptions) { r.RuleSet[1].Type = C.RuleSetTypeLocal },
+		"source":      func(r *O.RouteOptions) { r.RuleSet[1].Format = C.RuleSetFormatSource },
+		"alias":       func(r *O.RouteOptions) { r.RuleSet[1].Tag = append(r.RuleSet[1].Tag, "other") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			route := chinaRoute()
 			change(route)
-			count, sets := len(route.Rules), len(route.RuleSet)
-			addChinaIPFallback(route, t.TempDir())
-			assert.Len(t, route.Rules, count)
-			assert.Len(t, route.RuleSet, sets)
+			configureChinaIPFallback(route, t.TempDir(), true)
+			assert.Len(t, route.Rules, 1)
+			assert.Equal(t, chinaRoute().RuleSet[:1], route.RuleSet)
 		})
 	}
 }
@@ -186,7 +202,7 @@ func TestChinaIPFallbackRequiresStockDirectRule(t *testing.T) {
 func TestChinaIPFallbackWithoutSeedPath(t *testing.T) {
 	for _, dir := range []string{"", filepath.Join(t.TempDir(), "missing")} {
 		route := chinaRoute()
-		addChinaIPFallback(route, dir)
+		configureChinaIPFallback(route, dir, true)
 		assert.Len(t, route.RuleSet, 1)
 		assert.Len(t, route.Rules, 1)
 	}
@@ -197,7 +213,7 @@ func TestChinaIPFallbackReusesSeed(t *testing.T) {
 	build := func() string {
 		t.Helper()
 		route := chinaRoute()
-		addChinaIPFallback(route, dir)
+		configureChinaIPFallback(route, dir, true)
 		require.Len(t, route.RuleSet, 2)
 		return route.RuleSet[1].RemoteOptions.InitialPath
 	}

@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -468,9 +467,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	}
 
 	// Cloud's proxy exceptions must take precedence over IP geography.
-	if bOptions.DirectChinaIPs && hasTunInbound(opts.Inbounds) {
-		addChinaIPFallback(opts.Route, bOptions.BasePath)
-	}
+	configureChinaIPFallback(opts.Route, bOptions.BasePath, bOptions.DirectChinaIPs && hasTunInbound(opts.Inbounds))
 
 	// add mode selector outbounds and rules
 	opts.Outbounds = append(opts.Outbounds, urlTestOutbound(AutoSelectTag, tags, bOptions.BanditURLOverrides, bOptions.AutoSelectOptions))
@@ -588,45 +585,21 @@ func prepareEmptyRuleSet(path string) error {
 	return atomicfile.WriteFile(path, seed, fileperm.File)
 }
 
-// hasChinaDirectRule reports whether geosite-cn routes directly without
-// extra match conditions or outbound overrides.
-func hasChinaDirectRule(rules []O.Rule) bool {
-	return slices.ContainsFunc(rules, func(r O.Rule) bool {
-		tags := r.DefaultOptions.RuleSet
-		return r.Type == C.RuleTypeDefault && slices.Contains(tags, "geosite-cn") &&
-			reflect.DeepEqual(r.DefaultOptions, O.DefaultRule{
-				RawDefaultRule: O.RawDefaultRule{RuleSet: tags},
-				RuleAction: O.RuleAction{
-					Action:       C.RuleActionTypeRoute,
-					RouteOptions: O.RouteActionOptions{Outbound: "direct"},
-				},
-			})
-	})
-}
-
-// addChinaIPFallback extends the stock China routing policy to IPv4
-// connections without a hostname in Auto mode.
-func addChinaIPFallback(route *O.RouteOptions, basePath string) {
-	const baseURL = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/"
-	if basePath == "" || !hasChinaDirectRule(route.Rules) {
-		slog.Debug("Skipping China IP fallback without a data path or stock direct rule")
-		return
-	}
-
+// configureChinaIPFallback removes the Cloud list unless it can be used without a startup fetch.
+func configureChinaIPFallback(route *O.RouteOptions, basePath string, enabled bool) {
+	// sing-box starts every remote set, even when no rule references it.
 	var ips O.RuleSet
-	for _, rs := range route.RuleSet {
-		if slices.Contains(rs.Tag, "geoip-cn") {
-			return
+	var count int
+	route.RuleSet = slices.DeleteFunc(route.RuleSet, func(rs O.RuleSet) bool {
+		if !slices.Contains(rs.Tag, "geoip-cn-fallback") {
+			return false
 		}
-		if slices.Contains(rs.Tag, "geosite-cn") && rs.Type == C.RuleSetTypeRemote &&
-			rs.Format == C.RuleSetFormatBinary && rs.RemoteOptions.URL == baseURL+"geosite/cn.srs" {
-			ips = rs
-			ips.Tag = []string{"geoip-cn"}
-			ips.RemoteOptions.URL = baseURL + "geoip/cn.srs"
-		}
-	}
-	if ips.Type == "" {
-		slog.Debug("Skipping China IP fallback without the stock geosite source")
+		ips = rs
+		count++
+		return true
+	})
+	if !enabled || basePath == "" || count != 1 || len(ips.Tag) != 1 ||
+		ips.Type != C.RuleSetTypeRemote || ips.Format != C.RuleSetFormatBinary || ips.RemoteOptions.URL == "" {
 		return
 	}
 
