@@ -2539,3 +2539,14 @@ func TestServerListFromConfig_AutoSelectOptions(t *testing.T) {
 	require.NotNil(t, list.AutoSelectOptions, "a config without the field must still clear earlier timeouts")
 	assert.Empty(t, list.AutoSelectOptions.ProbeTimeoutsMs)
 }
+
+func TestGetBoxOptionsCountryCode(t *testing.T) {
+	t.Setenv("RADIANCE_COUNTRY", "")
+	r := proxylessBackend(t, t.TempDir(), cachedConfig())
+
+	require.NoError(t, settings.Set(settings.CountryCodeKey, "RU"))
+	assert.Equal(t, "RU", r.getBoxOptions().CountryCode)
+
+	t.Setenv("RADIANCE_COUNTRY", " nl ")
+	assert.Equal(t, "NL", r.getBoxOptions().CountryCode)
+}

@@ -102,9 +102,8 @@ func (r serviceRegistry) Create(ctx context.Context, logger log.ContextLogger, t
 
 type evalStatePathKey struct{}
 
-// WithEvalStatePath returns ctx under which outbound-eval services keep their
-// state at path, which must be absolute or empty. Those built under a context
-// without one keep none.
+// WithEvalStatePath sets the absolute path for evaluation progress in the returned context.
+// An empty or unset path keeps progress in memory for the service lifetime.
 func WithEvalStatePath(ctx context.Context, path string) context.Context {
 	return context.WithValue(ctx, evalStatePathKey{}, path)
 }

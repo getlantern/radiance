@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -36,7 +37,7 @@ var deniedTypes = map[string]bool{
 // allowedServiceTypes is an allowlist: most sing-box services listen on the
 // device or drive host components.
 var allowedServiceTypes = map[string]bool{
-	lbC.TypeOutboundEval: true,
+	lbC.TypeOutboundEval: runtime.GOOS != "ios",
 }
 
 var deniedDNSTypes = map[string]bool{

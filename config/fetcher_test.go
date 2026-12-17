@@ -32,7 +32,10 @@ func TestFetchConfig(t *testing.T) {
 	privateKey, err := wgtypes.GenerateKey()
 	require.NoError(t, err)
 
-	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability, C.CapabilityOutboundEvaluation}
+	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
+	if !common.IsIOS() {
+		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1")
+	}
 	tests := []struct {
 		name               string
 		preferredServerLoc *C.ServerLocation
@@ -95,13 +98,18 @@ func TestFetchConfig(t *testing.T) {
 			f.baseURL = srv.URL
 			f.hasGlobalIPv6 = func() bool { return tt.globalIPv6 }
 
-			gotConfig, err := f.fetchConfig(t.Context(), *tt.preferredServerLoc, privateKey.PublicKey().String())
+			gotConfig, err := f.fetchConfig(t.Context(), *tt.preferredServerLoc, privateKey.PublicKey().String(), configVersion{})
 
 			if tt.expectError {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				assert.Equal(t, tt.expectedConfig, gotConfig)
+				if tt.expectedConfig == nil {
+					assert.Nil(t, gotConfig)
+				} else {
+					require.NotNil(t, gotConfig)
+					assert.Equal(t, tt.expectedConfig, gotConfig.raw)
+				}
 			}
 
 			require.NotNil(t, capturedReq)
