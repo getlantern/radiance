@@ -106,6 +106,8 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		// through by detour (servers.Server.Detours); the server assigns a
 		// spec only up to the level this glamour build compiles.
 		glamour.Capability,
+		// Cloud only sends the GeoIP list to clients that guard it by mode and hostname.
+		"cn_geoip_fallback_v1",
 	}
 	if !common.IsIOS() {
 		capabilities = append(capabilities, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate)
