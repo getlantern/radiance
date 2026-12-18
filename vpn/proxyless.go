@@ -32,8 +32,9 @@ const (
 // ProxylessOptions builds the proxyless hedge into the tunnel. The hedge is
 // built only when the server sent its proxyless outbound. It starts switched
 // off and is switched on, after the tunnel starts, to the state last given to
-// [VPNClient.SetProxylessEnabled], or to Enabled when none was. A switch made
-// while the tunnel starts therefore can't be overtaken by a stale Enabled.
+// [VPNClient.SetProxylessEnabled], or to Enabled when none was, unless
+// ServerEnabled is false. A switch made while the tunnel starts therefore
+// can't be overtaken by a stale Enabled.
 //
 // ExploreRate and TelemetrySites tune how the hedge is measured; the server
 // sets them per country. They apply when the hedge is built, so a change
