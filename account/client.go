@@ -5,6 +5,7 @@ package account
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -169,7 +170,7 @@ func (a *Client) sendRequest(
 
 	if env.GetBool(env.PrintCurl) || common.Stage() {
 		// On staging the command holds credentials and the device ID, which upload redaction doesn't catch.
-		a.logger.DebugContext(rlog.WithoutUpload(ctx), "CURL command", "curl", curlFromRequest(req))
+		a.logger.DebugContext(rlog.WithoutUpload(ctx), logsafe.CurlMessage, "curl", curlFromRequest(req))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -224,9 +225,11 @@ func (a *Client) sendProRequest(
 
 // curlFromRequest renders req as a curl command, replacing req.Body with an unread copy
 // of the same bytes. Except on staging, secret headers, secret JSON body fields and the
-// device ID are redacted, and a body that isn't JSON is replaced by its size.
+// device ID are redacted, and a body that isn't JSON is replaced by its size. On staging
+// a body that isn't JSON is piped in as base64, which log quoting leaves intact.
 func curlFromRequest(req *http.Request) string {
 	redact := !common.Stage()
+	var stdin string
 	var b strings.Builder
 	fmt.Fprintf(&b, "curl -X %s", req.Method)
 
@@ -247,19 +250,25 @@ func curlFromRequest(req *http.Request) string {
 	if req.Body != nil {
 		buf, _ := io.ReadAll(req.Body)
 		req.Body = io.NopCloser(bytes.NewBuffer(buf))
-		body := string(buf)
-		if redact {
-			body = fmt.Sprintf("[REDACTED %d bytes]", len(buf))
-			if json.Valid(buf) {
-				if r := logsafe.RedactJSONFields(buf); r != nil {
-					body = string(r)
-				} else {
-					body = string(buf)
+		isJSON := json.Valid(buf)
+		if !redact && len(buf) > 0 && !isJSON {
+			stdin = fmt.Sprintf("echo '%s' | base64 -d | ", base64.StdEncoding.EncodeToString(buf))
+			b.WriteString(" --data-binary @-")
+		} else {
+			body := string(buf)
+			if redact {
+				body = fmt.Sprintf("[REDACTED %d bytes]", len(buf))
+				if isJSON {
+					if r := logsafe.RedactJSONFields(buf); r != nil {
+						body = string(r)
+					} else {
+						body = string(buf)
+					}
+					body = redactDeviceID(body)
 				}
-				body = redactDeviceID(body)
 			}
+			fmt.Fprintf(&b, " -d '%s'", shellEscape(body))
 		}
-		fmt.Fprintf(&b, " -d '%s'", shellEscape(body))
 	}
 
 	u := req.URL.String()
@@ -267,7 +276,7 @@ func curlFromRequest(req *http.Request) string {
 		u = redactDeviceID(u)
 	}
 	fmt.Fprintf(&b, " '%s'", u)
-	return b.String()
+	return stdin + b.String()
 }
 
 func shellEscape(s string) string {
