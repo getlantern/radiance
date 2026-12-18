@@ -254,10 +254,12 @@ func TestProxylessOptionsFromConfig(t *testing.T) {
 		Proxyless: &common.ProxylessConfig{ExploreRate: 0.05, TelemetrySites: []string{"youtube.com"}},
 	}
 	p := proxylessOptions(cfg)
+	assert.True(t, p.ServerEnabled)
 	assert.Equal(t, 0.05, p.ExploreRate)
 	assert.Equal(t, []string{"youtube.com"}, p.TelemetrySites)
 
 	p = proxylessOptions(&config.Config{})
+	assert.False(t, p.ServerEnabled, "the flag off is recorded so a later poll can't switch the hedge on")
 	assert.Zero(t, p.ExploreRate, "no settings from the server leave the hedge's defaults")
 	assert.Empty(t, p.TelemetrySites)
 }
