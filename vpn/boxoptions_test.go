@@ -3,6 +3,7 @@ package vpn
 import (
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -18,8 +19,26 @@ import (
 	lbO "github.com/getlantern/lantern-box/option"
 
 	"github.com/getlantern/radiance/config"
+	"github.com/getlantern/radiance/internal"
 	"github.com/getlantern/radiance/internal/hostaccess"
 )
+
+func evalService(tag, token string) O.Service {
+	return O.Service{Type: lbC.TypeOutboundEval, Tag: tag, Options: &lbO.OutboundEvalServiceOptions{Token: token}}
+}
+
+func TestBuildOptionsExcludesEval(t *testing.T) {
+	dir := t.TempDir()
+	options, _ := testBoxOptions(t)
+	options.Services = append(options.Services, evalService("overlay-eval", "canary-credential"))
+	opts, _, err := buildOptions(BoxOptions{BasePath: dir, Options: options})
+	require.NoError(t, err)
+	require.Empty(t, opts.Services)
+	data, err := os.ReadFile(filepath.Join(dir, internal.DebugBoxOptionsFileName))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "canary-credential")
+	require.NotEmpty(t, options.Services)
+}
 
 func TestBuildOptions(t *testing.T) {
 	options, tags := testBoxOptions(t)

@@ -269,8 +269,11 @@ type MockFetcher struct {
 	err      error
 }
 
-func (mf *MockFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) ([]byte, error) {
-	return mf.response, mf.err
+func (mf *MockFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error) {
+	if mf.err != nil || mf.response == nil {
+		return nil, mf.err
+	}
+	return &fetchedConfig{raw: mf.response}, nil
 }
 
 var _ Fetcher = (*BlockingFetcher)(nil)
@@ -285,14 +288,17 @@ type BlockingFetcher struct {
 	calls    atomic.Int32
 }
 
-func (bf *BlockingFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string) ([]byte, error) {
+func (bf *BlockingFetcher) fetchConfig(ctx context.Context, preferred C.ServerLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error) {
 	bf.calls.Add(1)
 	select {
 	case bf.entered <- struct{}{}:
 	default:
 	}
 	<-bf.release
-	return bf.response, bf.err
+	if bf.err != nil || bf.response == nil {
+		return nil, bf.err
+	}
+	return &fetchedConfig{raw: bf.response}, nil
 }
 
 func TestUserChangeSkipsConfigFetchWithoutCredentials(t *testing.T) {

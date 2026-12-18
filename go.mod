@@ -51,10 +51,10 @@ replace github.com/refraction-networking/water => github.com/getlantern/water v0
 // strategy probe's connection closes when its test times out.
 replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
 
-// v0.1.0 plus DNS fixes: queries end when their context is cancelled, a failed
+// v0.1.1 plus DNS fixes: queries end when their context is cancelled, a failed
 // DNS-over-TLS handshake closes its socket, and idle DNS-over-HTTPS
-// connections close.
-replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-lantern.1
+// connections close after 5 seconds.
+replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.1-lantern.2
 
 // sing-box/sing-tun/tailscale need gvisor's v0.0.0-20260727.0-sing-box-mod.1
 // API (WritePacketDirect, the new udp.NewForwarder signature). That tag's first
@@ -85,9 +85,9 @@ require (
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/glamour v0.0.0-20261214220934-682c4b00e4ba
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
-	github.com/getlantern/lantern-box v0.0.276
+	github.com/getlantern/lantern-box v0.0.277
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
-	github.com/getlantern/publicip v0.0.0-20260328175246-2c460fe80c6b
+	github.com/getlantern/publicip v0.0.0-20261216215038-ffeaaedebe5e
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
 	github.com/getlantern/soar v0.2.6

@@ -8,13 +8,20 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/service"
+
+	lbC "github.com/getlantern/lantern-box/constant"
+	lbO "github.com/getlantern/lantern-box/option"
+
+	"github.com/getlantern/radiance/internal/tlsidentity"
 )
 
 // Context returns ctx with the sing-box and lantern-box registries that
 // box.Context adds, wrapped so every create a box built from it makes,
 // including ones made after the box starts, fails with an error wrapping
-// [ErrDenied] for options that may not be built. box.Context keeps registries
-// already in ctx, and those are wrapped in place at most once.
+// [ErrDenied] for options that may not be built. Outbounds and endpoints are
+// built with [tlsidentity.Options] applied, and outbound-eval services with the
+// state path [WithEvalStatePath] names. box.Context keeps registries already in
+// ctx, and those are wrapped in place at most once.
 func Context(ctx context.Context) context.Context {
 	return ContextWithDNSTransport(ctx, nil)
 }
@@ -57,7 +64,7 @@ func (r outboundRegistry) CreateOutbound(ctx context.Context, router adapter.Rou
 	if err := check(typ, tag, options); err != nil {
 		return nil, err
 	}
-	return r.OutboundRegistry.CreateOutbound(ctx, router, logger, tag, typ, options)
+	return r.OutboundRegistry.CreateOutbound(ctx, router, logger, tag, typ, tlsidentity.Options(options))
 }
 
 type endpointRegistry struct{ adapter.EndpointRegistry }
@@ -68,7 +75,7 @@ func (r endpointRegistry) Create(ctx context.Context, router adapter.Router, log
 	if err := check(typ, tag, options); err != nil {
 		return nil, err
 	}
-	return r.EndpointRegistry.Create(ctx, router, logger, tag, typ, options)
+	return r.EndpointRegistry.Create(ctx, router, logger, tag, typ, tlsidentity.Options(options))
 }
 
 type dnsTransportRegistry struct{ adapter.DNSTransportRegistry }
@@ -90,7 +97,25 @@ func (r serviceRegistry) Create(ctx context.Context, logger log.ContextLogger, t
 	if err := checkService(typ, tag, options); err != nil {
 		return nil, err
 	}
-	return r.ServiceRegistry.Create(ctx, logger, tag, typ, options)
+	return r.ServiceRegistry.Create(ctx, logger, tag, typ, withEvalStatePath(ctx, typ, options))
+}
+
+type evalStatePathKey struct{}
+
+// WithEvalStatePath sets the absolute path for evaluation progress in the returned context.
+// An empty or unset path keeps progress in memory for the service lifetime.
+func WithEvalStatePath(ctx context.Context, path string) context.Context {
+	return context.WithValue(ctx, evalStatePathKey{}, path)
+}
+
+func withEvalStatePath(ctx context.Context, typ string, options any) any {
+	eval, ok := options.(*lbO.OutboundEvalServiceOptions)
+	if typ != lbC.TypeOutboundEval || !ok {
+		return options
+	}
+	device := *eval
+	device.StatePath, _ = ctx.Value(evalStatePathKey{}).(string)
+	return &device
 }
 
 type certificateProviderRegistry struct {
