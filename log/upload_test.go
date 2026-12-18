@@ -96,6 +96,26 @@ func TestRootHandlerUploads(t *testing.T) {
 	assert.Contains(t, local.String(), "uploaded")
 }
 
+func TestStagingRedactsOnlyUploads(t *testing.T) {
+	t.Setenv("RADIANCE_ENV", "staging")
+	t.Cleanup(func() { SetUploadHandler(nil) })
+	var local bytes.Buffer
+	logger := slog.New(newRootHandler(&local, slog.LevelInfo))
+	sink := newRecordingHandler()
+	SetUploadHandler(sink)
+
+	logger.Info("request", "token", canary, "url", "https://api.staging.iantem.io/user?email="+canary)
+
+	assert.Contains(t, local.String(), "token="+canary)
+	assert.Contains(t, local.String(), "?email="+canary)
+
+	got := sink.got()
+	require.Len(t, got, 1)
+	attrs := recordAttrs(got[0])
+	assert.Equal(t, "[REDACTED]", attrs["token"].String())
+	assert.NotContains(t, attrs["url"].String(), canary)
+}
+
 type derefError struct{ msg string }
 
 func (e *derefError) Error() string { return e.msg }
