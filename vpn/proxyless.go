@@ -40,6 +40,11 @@ const (
 // takes effect at the next tunnel start.
 type ProxylessOptions struct {
 	Enabled bool `json:"enabled"`
+	// ServerEnabled is the server's proxyless flag when the options were
+	// built. The server sends the route rules that restrict the hedge only
+	// with the flag on, and route rules are installed only at tunnel start,
+	// so a hedge built with it off stays off until the next start.
+	ServerEnabled bool `json:"server_enabled,omitempty"`
 	// ExploreRate is the fraction, from 0 to 1, of connections the hedge
 	// could send directly that it sends through the proxy instead, so the
 	// two paths can be compared on the same sites.
@@ -217,6 +222,10 @@ func (t *tunnel) setProxylessEnabled(enabled bool) error {
 	if out == nil {
 		return nil
 	}
+	// Built while the server's flag was off, the tunnel lacks the route
+	// rules the server sends with it on, so the hedge would take traffic
+	// they keep off it.
+	enabled = enabled && !t.proxylessServerOff
 	sw, ok := out.(lbA.Switchable)
 	if !ok {
 		return fmt.Errorf("outbound %s (%T) has no proxyless switch", ProxylessHedgeTag, out)

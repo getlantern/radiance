@@ -173,6 +173,7 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		inviterTickets:       c.inviterTickets,
 		usage:                c.usage,
 		staleSource:          &c.staleSource,
+		proxylessServerOff:   boxOptions.Proxyless != nil && !boxOptions.Proxyless.ServerEnabled,
 	}
 	t.restartForStaleSource = c.staleSourceRestart(t)
 	if friend, ok := ParsePersonalProxySelection(boxOptions.InitialServer); ok {
