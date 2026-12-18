@@ -2,10 +2,10 @@ package main
 
 import (
 	"errors"
-	wire "github.com/getlantern/common/usermessage"
 	"testing"
 
 	"github.com/alexflint/go-arg"
+	wire "github.com/getlantern/common/usermessage"
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/common"

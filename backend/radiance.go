@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -276,6 +277,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	}
 
 	vpnClient := vpn.NewVPNClient(dataDir, slog.Default().With("service", "vpn"), opts.PlatformInterface)
+	vpnClient.SetEvaluationCountry(deviceCountry)
 
 	// Degraded, not fatal, per the invariant above: a nil peerClient only
 	// disables Share My Connection, and must not cost the user their ability
@@ -301,6 +303,7 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		AccountClient: accountClient,
 		HTTPClient:    kindling.HTTPClient(),
 		Logger:        slog.Default().With("service", "config_handler"),
+		OnEvaluation:  vpnClient.SetEvaluation,
 	}
 	r := &LocalBackend{
 		ctx:               ctx,
@@ -663,6 +666,17 @@ func setCountryCodeFromConfig(cfg *config.Config) bool {
 	return settings.GetString(settings.CountryCodeKey) == cfg.Country
 }
 
+// deviceCountry returns this device's country, upper-cased, or "" if it is
+// unknown. A country override wins over the saved country, which can be stale
+// while one is set.
+func deviceCountry() string {
+	c := env.GetString(env.Country)
+	if c == "" {
+		c = settings.GetString(settings.CountryCodeKey)
+	}
+	return strings.ToUpper(strings.TrimSpace(c))
+}
+
 // recheckDirectExit re-checks the widget's direct exit against
 // directExitAllowed. Tests replace it.
 var recheckDirectExit = unbounded.RecheckDirectExit
@@ -714,6 +728,9 @@ func directExitVPNReady(hasPlatform bool, status vpn.VPNStatus) bool {
 // unknown or censored, rather than at the next config, so this can wait for
 // the exit to tear down.
 func (r *LocalBackend) CountryCodeChanged() {
+	if r.vpnClient != nil && r.vpnClient.SetEvaluationCountry(deviceCountry) && r.confHandler != nil {
+		r.confHandler.RequestRefresh()
+	}
 	r.syncPairingRoute()
 	recheckDirectExit()
 }
@@ -2252,7 +2269,8 @@ func (r *LocalBackend) getBoxOptions() vpn.BoxOptions {
 	// ignore error, we can still connect with default options if config is not available for some reason
 	cfg, _ := r.confHandler.GetConfig()
 	bOptions := vpn.BoxOptions{
-		BasePath: settings.GetString(settings.DataPathKey),
+		BasePath:    settings.GetString(settings.DataPathKey),
+		CountryCode: deviceCountry(),
 	}
 	if cfg != nil {
 		bOptions.Options = cfg.Options

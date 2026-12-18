@@ -5,20 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
-	"time"
-
 	"slices"
+	"time"
 
 	C "github.com/getlantern/common"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/getlantern/glamour"
 	"github.com/getlantern/kindling"
@@ -33,25 +32,39 @@ import (
 	"github.com/getlantern/radiance/traces"
 )
 
-const tracerName = "github.com/getlantern/radiance/config"
+const (
+	tracerName = "github.com/getlantern/radiance/config"
+	// Older clients advertise CapabilityOutboundEvaluation but can't replace
+	// or withdraw a grant on a running tunnel.
+	capabilityOutboundEvaluationPrivate = "outbound_evaluation_private_v1"
+)
 
+// configVersion identifies the last successfully parsed response for one account.
+type configVersion struct {
+	userID       int64
+	etag         string
+	lastModified time.Time
+}
+
+type fetchedConfig struct {
+	configVersion
+	raw              []byte
+	retainEvaluation bool
+}
+
+// Fetcher retrieves the response body and metadata without interpreting the config.
 type Fetcher interface {
-	// fetchConfig fetches the configuration from the server. Nil is returned if no new config is available.
-	// It returns an error if the request fails.
-	// preferred is used to select the server location.
-	// If preferred is empty, the server will select the best location.
-	// The lastModified time is used to check if the configuration has changed since the last request.
-	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string) ([]byte, error)
+	// A nil response changes nothing. A response with a nil body clears
+	// the validators but retains the last good config.
+	fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error)
 }
 
 // fetcher is responsible for fetching the configuration from the server.
 type fetcher struct {
-	lastModified time.Time
-	locale       string
-	etag         string
-	baseURL      string
-	apiClient    *account.Client
-	httpClient   *http.Client
+	locale     string
+	baseURL    string
+	apiClient  *account.Client
+	httpClient *http.Client
 
 	hasGlobalIPv6 func() bool
 }
@@ -62,18 +75,16 @@ func newFetcher(locale string, apiClient *account.Client, httpClient *http.Clien
 		httpClient = &http.Client{Timeout: common.DefaultHTTPTimeout}
 	}
 	return &fetcher{
-		lastModified: time.Time{},
-		locale:       locale,
-		baseURL:      common.GetBaseURL(),
-		apiClient:    apiClient,
-		httpClient:   httpClient,
+		locale:     locale,
+		baseURL:    common.GetBaseURL(),
+		apiClient:  apiClient,
+		httpClient: httpClient,
 
 		hasGlobalIPv6: common.HasGlobalIPv6,
 	}
 }
 
-// fetchConfig fetches the configuration from the server. Nil is returned if no new config is available.
-func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string) ([]byte, error) {
+func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLocation, wgPublicKey string, previous configVersion) (*fetchedConfig, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "config_fetcher.fetchConfig")
 	defer span.End()
 	// If we don't have a user ID or token, create a new user.
@@ -96,15 +107,22 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		// spec only up to the level this glamour build compiles.
 		glamour.Capability,
 	}
+	if !common.IsIOS() {
+		capabilities = append(capabilities, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate)
+	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
+	}
+	userID := settings.GetInt64(settings.UserIDKey)
+	if previous.userID != userID {
+		previous = configVersion{}
 	}
 	confReq := C.ConfigRequest{
 		SingboxVersion: singVersion(),
 		Platform:       common.Platform,
 		AppName:        common.Name,
 		DeviceID:       settings.GetString(settings.DeviceIDKey),
-		UserID:         fmt.Sprintf("%d", settings.GetInt64(settings.UserIDKey)),
+		UserID:         fmt.Sprintf("%d", userID),
 		ProToken:       settings.GetString(settings.TokenKey),
 		WGPublicKey:    wgPublicKey,
 		Backend:        C.SINGBOX,
@@ -128,18 +146,36 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		"protocol_count", len(confReq.Protocols),
 		"capability_count", len(confReq.Capabilities),
 	)
-	buf, err = f.send(ctx, bytes.NewReader(buf))
+	requestedAt := time.Now().UTC()
+	body, headers, err := f.send(ctx, bytes.NewReader(buf), previous)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
-
-	if buf == nil { // no new config available
+	if userID != settings.GetInt64(settings.UserIDKey) || confReq.ProToken != settings.GetString(settings.TokenKey) {
 		return nil, nil
 	}
-	slog.Log(nil, log.LevelTrace, "received config", "bytes", len(buf))
-
-	f.lastModified = time.Now()
-	return buf, nil
+	noStore := httpguts.HeaderValuesContainsToken(headers.Values("Cache-Control"), "no-store")
+	if body == nil && !noStore {
+		return nil, nil
+	}
+	result := &fetchedConfig{
+		configVersion:    configVersion{userID: userID},
+		raw:              body,
+		retainEvaluation: headers.Get("X-Lantern-Eval-Retain") == "1",
+	}
+	// Cloud marks live grants and pauses no-store. Their body alone isn't
+	// sufficient to revalidate the state of the running VPN.
+	if noStore {
+		return result, nil
+	}
+	result.etag = headers.Get("ETag")
+	result.lastModified, err = http.ParseTime(headers.Get("Last-Modified"))
+	if err != nil {
+		// Older servers don't send Last-Modified. Don't miss a change that
+		// happened while the response was in flight.
+		result.lastModified = requestedAt
+	}
+	return result, nil
 }
 
 func addPayloadToSpan(ctx context.Context, req C.ConfigRequest) {
@@ -178,22 +214,19 @@ func (f *fetcher) ensureUser(ctx context.Context) error {
 }
 
 // send sends a request to the server with the given body and returns the response.
-func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, error) {
+func (f *fetcher) send(ctx context.Context, body io.Reader, previous configVersion) ([]byte, http.Header, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "config_fetcher.send")
 	defer span.End()
 	req, err := common.NewRequestWithHeaders(ctx, http.MethodPost, f.baseURL+"/config-new", body)
 	if err != nil {
-		return nil, fmt.Errorf("could not create request: %w", err)
+		return nil, nil, fmt.Errorf("could not create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
-	// /config-new is POST-shaped (request carries last-known etag/version
-	// + client metadata in the body) but is semantically a read-only
-	// fetch — no server-side state mutates. Tag it idempotent so kindling's
-	// raceTransport falls back to the next transport on transport-level
-	// errors and 5xx, the same way it does for GET/HEAD. Without this, a
-	// single fronting CDN returning 5xx (e.g., during a localized block)
-	// would fail the whole fetch instead of being routed around.
+	// Mark this POST as idempotent so Kindling's raceTransport can try
+	// another transport on a network error or 5xx. Otherwise one failing
+	// fronting CDN can block the whole fetch. A retry is safe because
+	// Cloud reuses a matching evaluation grant rather than issuing another.
 	req.Header.Set(kindling.IdempotentHeader, "1")
 
 	if val := env.GetString(env.Country); val != "" {
@@ -205,39 +238,36 @@ func (f *fetcher) send(ctx context.Context, body io.Reader) ([]byte, error) {
 		req.Header.Set("X-Lantern-Feature-Override", val)
 	}
 
-	// Note that on the first run, lastModified is zero, so the server will return the latest config.
-	req.Header.Set("If-Modified-Since", f.lastModified.Format(http.TimeFormat))
-	if f.etag != "" {
-		req.Header.Set("If-None-Match", f.etag)
+	// The first fetch has no validators, so it requests the full config.
+	if !previous.lastModified.IsZero() {
+		req.Header.Set("If-Modified-Since", previous.lastModified.UTC().Format(http.TimeFormat))
+	}
+	if previous.etag != "" {
+		req.Header.Set("If-None-Match", previous.etag)
 	}
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("could not send request: %w", err))
+		return nil, nil, traces.RecordError(ctx, fmt.Errorf("could not send request: %w", err))
 	}
 	defer resp.Body.Close()
-
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		f.etag = etag
-	}
 
 	// Note that Go's HTTP library should automatically have decompressed the response here.
 	buf, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("could not read response body: %w", err))
+		return nil, nil, traces.RecordError(ctx, fmt.Errorf("could not read response body: %w", err))
 	}
 	switch resp.StatusCode {
-	case http.StatusOK:
-		return buf, nil
-	case http.StatusPartialContent:
-		return buf, nil
+	case http.StatusOK, http.StatusPartialContent:
+		slog.Log(ctx, log.LevelTrace, "received config", "bytes", len(buf))
+		return buf, resp.Header, nil
 	case http.StatusNotModified:
 		slog.Debug("Config is not modified")
-		return nil, nil
+		return nil, resp.Header, nil
 	case http.StatusNoContent:
-		return nil, nil
+		return nil, resp.Header, nil
 	default:
-		return nil, fmt.Errorf("unexpected status code: %d. %s", resp.StatusCode, buf)
+		return nil, nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 }
 
