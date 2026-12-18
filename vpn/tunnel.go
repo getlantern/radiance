@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	runtimeDebug "runtime/debug"
 	"slices"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
+	"github.com/getlantern/radiance/internal"
 	"github.com/getlantern/radiance/internal/hostaccess"
 	"github.com/getlantern/radiance/internal/localproxy"
 	"github.com/getlantern/radiance/kindling"
@@ -62,6 +64,7 @@ type tunnel struct {
 	selectionHistory     lbA.AutoSelectHistoryStorage
 	selectionHistorySeed map[string]lbA.TagHistory
 	logFactory           sblog.ObservableFactory
+	eval                 evaluationUpdater
 
 	// announcedAuto is the auto selection AutoSelectedChangeListener last emitted for this tunnel.
 	// It is stored before the emit, so a reader woken by the event sees that selection or a newer one.
@@ -246,6 +249,9 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	}
 
 	boxCtx := hostaccess.ContextWithDNSTransport(t.ctx, platformIfce)
+	if t.dataPath != "" {
+		boxCtx = hostaccess.WithEvalStatePath(boxCtx, filepath.Join(t.dataPath, internal.EvalStateFileName))
+	}
 	if platformIfce != nil {
 		boxCtx = service.ContextWith[adapter.PlatformInterface](boxCtx, libbox.NewPlatformInterfaceWrapper(platformIfce))
 	}

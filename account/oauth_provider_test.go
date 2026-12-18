@@ -11,7 +11,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/events"
 )
+
+func watchOAuthUserChange(t *testing.T) func() {
+	observed := make(chan settings.Settings, 1)
+	sub := events.SubscribeOnce(func(UserChangeEvent) { observed <- settings.GetAll() })
+	t.Cleanup(sub.Unsubscribe)
+	return func() {
+		t.Helper()
+		select {
+		case snapshot := <-observed:
+			require.Equal(t, settings.GetAll(), snapshot)
+		case <-time.After(3 * time.Second):
+			t.Fatal("no account change after OAuth sign-in")
+		}
+	}
+}
 
 func TestOverlappingOAuthCallbacksUseTheirOwnProvider(t *testing.T) {
 	for _, order := range [][2]string{{"google", "apple"}, {"apple", "google"}} {

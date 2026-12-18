@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/1Password/srp"
 	"github.com/stretchr/testify/assert"
@@ -25,7 +24,6 @@ import (
 	"github.com/getlantern/radiance/account/protos"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
-	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/log"
 )
 
@@ -488,9 +486,7 @@ func TestOAuthLoginCallback(t *testing.T) {
 	_, err := ac.OAuthLoginURL(t.Context(), "google")
 	require.NoError(t, err)
 	require.NoError(t, settings.Set(settings.SkipDeviceRecoveryKey, true))
-	observed := make(chan settings.Settings, 4)
-	sub := events.Subscribe(func(UserChangeEvent) { observed <- settings.GetAll() })
-	t.Cleanup(sub.Unsubscribe)
+	checkChange := watchOAuthUserChange(t)
 	data, err := ac.OAuthLoginCallback(context.Background(), mockToken)
 	assert.NoError(t, err)
 	require.NotNil(t, data)
@@ -501,12 +497,7 @@ func TestOAuthLoginCallback(t *testing.T) {
 	assert.True(t, data.EmailConfirmed)
 	assert.Equal(t, "test@example.com", data.LegacyUserData.Email)
 	assert.Equal(t, data.LegacyUserData.Email, settings.GetString(settings.EmailKey))
-	select {
-	case snapshot := <-observed:
-		assert.Equal(t, settings.GetAll(), snapshot)
-	case <-time.After(3 * time.Second):
-		t.Fatal("no account change after OAuth sign-in")
-	}
+	checkChange()
 	assert.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
 	assert.Equal(t, mockToken, settings.GetString(settings.JwtTokenKey))
 	assert.Equal(t, "google", settings.GetString(settings.OAuthProviderKey))
@@ -567,19 +558,13 @@ func TestOAuthLoginCallbackWithDeferredSettingsSave(t *testing.T) {
 	require.NoError(t, os.Rename(path, path+".saved"))
 	require.NoError(t, os.Mkdir(path, 0700))
 
-	changes := make(chan struct{}, 1)
-	sub := events.Subscribe(func(UserChangeEvent) { changes <- struct{}{} })
-	t.Cleanup(sub.Unsubscribe)
+	checkChange := watchOAuthUserChange(t)
 	token := mockJWT(t, map[string]any{"email": "test@example.com", "oauth_provider": "google", "legacy_user_id": 123, "legacy_token": "test-token"})
 	user, err := ac.OAuthLoginCallback(t.Context(), token)
 	require.NoError(t, err)
 	require.EqualValues(t, 123, user.LegacyID)
 	require.Equal(t, token, settings.GetString(settings.JwtTokenKey))
-	select {
-	case <-changes:
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing account-change event after deferred save")
-	}
+	checkChange()
 
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, os.Rename(path+".saved", path))

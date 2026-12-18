@@ -7,7 +7,12 @@ import (
 )
 
 const (
-	DebugBoxOptionsFileName    = "debug-box-options.json"
+	DebugBoxOptionsFileName = "debug-box-options.json"
+	// EvalStateFileName names the outbound-eval service's state file in the
+	// data directory. Renaming it orphans the recorded tokens, so a finished
+	// token is handed new work and an unfinished assignment is measured again.
+	EvalStateFileName          = "outbound-eval-state"
+	EvalServiceTag             = "overlay-eval"
 	ConfigFileName             = "config.json"
 	ConfigInvalidFileName      = "config.invalid.json"
 	ServersFileName            = "servers.json"
