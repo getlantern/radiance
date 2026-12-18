@@ -448,9 +448,10 @@ func TestProxylessOptionsSanitizeServerValues(t *testing.T) {
 	require.NoError(t, err, "a bad rate from the server doesn't stop the tunnel building")
 }
 
-// A hedge built while the server's flag was off came without the route
-// rules the server sends with it on, so turning it on later, by a poll or
-// at start, leaves it off until the next tunnel. Off always applies, and a
+// TestProxylessHedgeBuiltWithServerOffStaysOff checks that a hedge built
+// while the server's flag was off, which came without the route rules the
+// server sends with it on, stays off when switched on later, by a poll or at
+// start, until the next tunnel. Off always applies, and a
 // tunnel built with the flag on switches freely.
 func TestProxylessHedgeBuiltWithServerOffStaysOff(t *testing.T) {
 	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
