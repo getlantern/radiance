@@ -62,6 +62,9 @@ type Options struct {
 	AccountClient *account.Client
 	Logger        *slog.Logger
 	HTTPClient    *http.Client
+	// OnEvaluation updates the running VPN independently of the cached config.
+	// A nil service withdraws the current grant.
+	OnEvaluation func(*lbO.OutboundEvalServiceOptions)
 }
 
 // ConfigHandler handles fetching the proxy configuration from the proxy server. It provides access
@@ -70,6 +73,7 @@ type ConfigHandler struct {
 	// config holds a configResult.
 	config  atomic.Pointer[Config]
 	ftr     Fetcher
+	version configVersion
 	logger  *slog.Logger
 	options Options
 
@@ -86,7 +90,11 @@ type ConfigHandler struct {
 	fetching bool
 	pending  bool
 
+	evaluationMu   sync.Mutex
+	evaluationUser int64
+
 	pollInterval time.Duration
+	refresh      chan struct{}
 	configPath   string
 	wgKeyPath    string
 	startOnce    sync.Once
@@ -108,6 +116,7 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 		ctx:          ctx,
 		cancel:       cancel,
 		pollInterval: pollInterval,
+		refresh:      make(chan struct{}, 1),
 		configPath:   filepath.Join(dir, internal.ConfigFileName),
 		wgKeyPath:    filepath.Join(dir, "wg.key"),
 		logger:       logger,
@@ -132,6 +141,7 @@ func (ch *ConfigHandler) Start() {
 }
 
 func (ch *ConfigHandler) onUserChange(account.UserChangeEvent) {
+	ch.updateEvaluation(nil, nil)
 	// Clearing an account must not trigger ensureUser during logout.
 	if settings.GetInt64(settings.UserIDKey) == 0 || settings.GetString(settings.TokenKey) == "" {
 		return
@@ -214,31 +224,37 @@ func (ch *ConfigHandler) doFetchConfig() error {
 		ch.logger.Error("failed to get preferred location from settings", "error", err)
 	}
 
-	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String())
+	resp, err := ch.ftr.fetchConfig(ch.ctx, preferred, privateKey.PublicKey().String(), ch.version)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFetchingConfig, err)
 	}
-	if resp == nil {
+	if resp == nil || resp.raw == nil {
+		// A bodyless no-store response invalidates only the validators.
+		if resp != nil {
+			ch.version = configVersion{}
+		}
 		ch.logger.Info("no new config available")
 		return nil
 	}
 	ch.logger.Info("Config fetched from server")
 
-	// Save the raw config for debugging
-	if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", resp, fileperm.File); writeErr != nil {
-		ch.logger.Error("writing raw config file", "error", writeErr)
-	}
-
-	// On fetch/parse error, retain the last-good config since the failure is often transient.
-	confResp, err := singjson.UnmarshalExtendedContext[C.ConfigResponse](box.BaseContext(), resp)
+	// A parse failure leaves the last good config, grant and validators intact.
+	cfg, err := singjson.UnmarshalExtendedContext[Config](box.BaseContext(), resp.raw)
 	if err != nil {
-		ch.logger.Error("failed to parse config", "error", err)
 		return fmt.Errorf("parsing config: %w", err)
 	}
-	cleanTags(&confResp)
-
-	setWireGuardKeyInOptions(confResp.Options.Endpoints, privateKey)
-	if err := ch.setConfig(&confResp); err != nil {
+	services := len(cfg.Options.Services)
+	evaluation := extractEvaluation(&cfg)
+	if len(cfg.Options.Services) == services {
+		if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", resp.raw, fileperm.File); writeErr != nil {
+			ch.logger.Error("writing raw config file", "error", writeErr)
+		}
+	}
+	ch.version = resp.configVersion
+	ch.updateEvaluation(resp, evaluation)
+	cleanTags(&cfg)
+	setWireGuardKeyInOptions(cfg.Options.Endpoints, privateKey)
+	if err := ch.setConfig(&cfg); err != nil {
 		ch.logger.Error("failed to set config", "error", err)
 		return fmt.Errorf("setting config: %w", err)
 	}
@@ -291,7 +307,7 @@ func (ch *ConfigHandler) fetchLoop(defaultPollInterval time.Duration) {
 	for {
 		if err := ch.fetchConfig(); err != nil {
 			ch.logger.Error("Failed to fetch config. Retrying", "error", err)
-			backoff.Wait(ch.ctx)
+			backoff.WaitOn(ch.ctx, ch.refresh)
 			if ch.ctx.Err() != nil {
 				return
 			}
@@ -318,7 +334,16 @@ func (ch *ConfigHandler) fetchLoop(defaultPollInterval time.Duration) {
 		case <-ch.ctx.Done():
 			return
 		case <-time.After(interval):
+		case <-ch.refresh:
 		}
+	}
+}
+
+// RequestRefresh wakes the existing poll loop, coalescing concurrent requests.
+func (ch *ConfigHandler) RequestRefresh() {
+	select {
+	case ch.refresh <- struct{}{}:
+	default:
 	}
 }
 
