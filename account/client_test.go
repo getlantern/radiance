@@ -81,6 +81,24 @@ func TestCurlFromRequestRedactsSecrets(t *testing.T) {
 	assert.Contains(t, curl, "-d '[REDACTED 19 bytes]'")
 }
 
+func TestCurlFromRequestKeepsSecretsOnStaging(t *testing.T) {
+	const deviceID = "device-id-value"
+	t.Setenv("RADIANCE_ENV", "staging")
+	require.NoError(t, settings.InitSettings(t.TempDir()))
+	t.Cleanup(settings.Reset)
+	require.NoError(t, settings.Set(settings.DeviceIDKey, deviceID))
+
+	const body = `{"deviceId":"` + deviceID + `","legacyToken":"legacy-token-value"}`
+	req, err := http.NewRequest(http.MethodPost, "https://api.staging.iantem.io/datacap/"+deviceID+"?email=a@example.com", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("X-Lantern-Pro-Token", "pro-token-value")
+
+	curl := curlFromRequest(req)
+	assert.Contains(t, curl, "-H 'X-Lantern-Pro-Token: pro-token-value'")
+	assert.Contains(t, curl, "-d '"+body+"'")
+	assert.Contains(t, curl, "'https://api.staging.iantem.io/datacap/"+deviceID+"?email=a@example.com'")
+}
+
 func TestSendRequestOmitsDeviceIDAndQuery(t *testing.T) {
 	const deviceID = "device-id-value"
 	require.NoError(t, settings.InitSettings(t.TempDir()))

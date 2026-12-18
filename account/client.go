@@ -26,6 +26,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/internal/logsafe"
+	rlog "github.com/getlantern/radiance/log"
 )
 
 const tracerName = "github.com/getlantern/radiance/account"
@@ -167,7 +168,8 @@ func (a *Client) sendRequest(
 	}
 
 	if env.GetBool(env.PrintCurl) || common.Stage() {
-		a.logger.Debug("CURL command", "curl", curlFromRequest(req))
+		// On staging the command holds credentials and the device ID, which upload redaction doesn't catch.
+		a.logger.DebugContext(rlog.WithoutUpload(ctx), "CURL command", "curl", curlFromRequest(req))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -221,9 +223,10 @@ func (a *Client) sendProRequest(
 }
 
 // curlFromRequest renders req as a curl command, replacing req.Body with an unread copy
-// of the same bytes. Secret headers, secret JSON body fields and the device ID are
-// redacted, and a body that isn't JSON is replaced by its size.
+// of the same bytes. Except on staging, secret headers, secret JSON body fields and the
+// device ID are redacted, and a body that isn't JSON is replaced by its size.
 func curlFromRequest(req *http.Request) string {
+	redact := !common.Stage()
 	var b strings.Builder
 	fmt.Fprintf(&b, "curl -X %s", req.Method)
 
@@ -234,7 +237,7 @@ func curlFromRequest(req *http.Request) string {
 	sort.Strings(keys)
 	for _, k := range keys {
 		for _, v := range req.Header[k] {
-			if logsafe.IsSecretKey(k) {
+			if redact && logsafe.IsSecretKey(k) {
 				v = logsafe.Redacted
 			}
 			fmt.Fprintf(&b, " -H '%s: %s'", k, v)
@@ -244,19 +247,26 @@ func curlFromRequest(req *http.Request) string {
 	if req.Body != nil {
 		buf, _ := io.ReadAll(req.Body)
 		req.Body = io.NopCloser(bytes.NewBuffer(buf))
-		body := fmt.Sprintf("[REDACTED %d bytes]", len(buf))
-		if json.Valid(buf) {
-			if r := logsafe.RedactJSONFields(buf); r != nil {
-				body = string(r)
-			} else {
-				body = string(buf)
+		body := string(buf)
+		if redact {
+			body = fmt.Sprintf("[REDACTED %d bytes]", len(buf))
+			if json.Valid(buf) {
+				if r := logsafe.RedactJSONFields(buf); r != nil {
+					body = string(r)
+				} else {
+					body = string(buf)
+				}
+				body = redactDeviceID(body)
 			}
-			body = redactDeviceID(body)
 		}
 		fmt.Fprintf(&b, " -d '%s'", shellEscape(body))
 	}
 
-	fmt.Fprintf(&b, " '%s'", redactDeviceID(req.URL.String()))
+	u := req.URL.String()
+	if redact {
+		u = redactDeviceID(u)
+	}
+	fmt.Fprintf(&b, " '%s'", u)
 	return b.String()
 }
 

@@ -12,9 +12,9 @@ import (
 var uploadSink atomic.Pointer[slog.Handler]
 
 // SetUploadHandler makes loggers from [NewLogger] also send each record they
-// log to h, at the same level, with the credential redaction the log file
-// gets. A nil h stops it. Records logged with a context from [WithoutUpload]
-// are never sent.
+// log to h, at the same level, with the credential redaction [NewLogger]
+// documents, even on staging. A nil h stops it. Records logged with a
+// context from [WithoutUpload] are never sent.
 func SetUploadHandler(h slog.Handler) {
 	if h == nil {
 		uploadSink.Store(nil)
@@ -26,8 +26,7 @@ func SetUploadHandler(h slog.Handler) {
 type noUploadKey struct{}
 
 // WithoutUpload returns a context whose records go to the log file but not to
-// the upload handler, for logging the upload's own failures without feeding
-// them back into it.
+// the upload handler.
 func WithoutUpload(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

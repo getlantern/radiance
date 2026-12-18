@@ -64,7 +64,7 @@ type Config struct {
 // same key rule. The message, error values and strings, including slice, array and
 // map elements, have URL queries stripped and the values of secret JSON fields
 // redacted. Such text over a size limit that may hold a secret field is replaced
-// whole.
+// whole. On staging, only the copy sent to the upload handler is redacted.
 func NewLogger(cfg Config) *slog.Logger {
 	if env.GetBool(env.Testing) {
 		return NoOpLogger()
@@ -168,6 +168,9 @@ func replaceLogAttr(groups []string, a slog.Attr) slog.Attr {
 		} else if len(groups) == 0 {
 			a.Key = "attr." + slog.LevelKey
 		}
+	}
+	if e := env.GetString(env.ENV); strings.EqualFold(e, "stage") || strings.EqualFold(e, "staging") {
+		return a
 	}
 	return redactAttr(groups, a)
 }
