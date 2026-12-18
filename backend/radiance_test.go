@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -84,7 +86,7 @@ func TestApplyCurrentConfigLoadsCachedServers(t *testing.T) {
 	writeCachedConfig(t, dataDir, cachedConfig())
 	r := newCachedConfigBackend(t, dataDir)
 
-	r.applyCurrentConfig()
+	require.NotNil(t, r.applyCurrentConfig(), "prewarm the cached config once at startup")
 
 	server, found := r.GetServerByTag("cached-out")
 	require.True(t, found)
@@ -92,6 +94,72 @@ func TestApplyCurrentConfigLoadsCachedServers(t *testing.T) {
 	assert.Equal(t, "shadowsocks", server.Type)
 	assert.Equal(t, "Shanghai", server.Location.City)
 	assert.Equal(t, "CN", server.Location.CountryCode)
+}
+
+func TestConfigUpdatesOnlyPrewarmOutstandingProbes(t *testing.T) {
+	t.Setenv("RADIANCE_COUNTRY", "US")
+	r := newCachedConfigBackend(t, t.TempDir())
+	require.Nil(t, r.applyCurrentConfig(), "no startup prewarm without a cache")
+
+	cfg := cachedConfig()
+	require.Nil(t, r.applyFetchedConfig(cfg), "first fetch")
+	_, found := r.GetServerByTag("cached-out")
+	require.True(t, found, "the server must still be available for connect")
+
+	cfg = cachedConfig()
+	cfg.Options.Outbounds[0].Tag = "fresh-out"
+	cfg.OutboundLocations = C.OutboundLocations{"fresh-out": cfg.OutboundLocations["cached-out"]}
+	require.Nil(t, r.applyFetchedConfig(cfg), "subsequent poll")
+	_, found = r.GetServerByTag("fresh-out")
+	require.True(t, found, "polling still adds new servers while disconnected")
+
+	cfg.BanditURLOverrides = map[string]string{"fresh-out": "https://example.com/probe"}
+	require.NotNil(t, r.applyFetchedConfig(cfg), "honor probes issued by older servers")
+
+	tun := &fakeHelperTunnel{}
+	tun.attach(r)
+	require.True(t, r.skipBanditProbes())
+	tun.up()
+	require.False(t, r.skipBanditProbes())
+	require.Nil(t, r.applyFetchedConfig(cfg), "the connected tunnel handles the probes")
+	require.True(t, tun.holds("fresh-out"))
+
+	tun.platformRestart = func() {
+		require.True(t, r.skipBanditProbes())
+		require.NotNil(t, r.applyFetchedConfig(cfg), "the tunnel restarted during the request")
+	}
+	require.NoError(t, tun.Restart(vpn.BoxOptions{}))
+}
+
+func TestOfflinePrewarmUsesAssignedProbe(t *testing.T) {
+	t.Setenv("RADIANCE_COUNTRY", "US")
+	var path atomic.Value
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		path.Store(req.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(probe.Close)
+
+	configFor := func(tag string) *config.Config {
+		cfg := cachedConfig()
+		cfg.Options.Outbounds[0] = option.Outbound{Tag: tag, Type: "direct", Options: &option.DirectOutboundOptions{}}
+		cfg.BanditURLOverrides = map[string]string{tag: probe.URL + "/" + tag}
+		return cfg
+	}
+	dir := t.TempDir()
+	latest := configFor("latest")
+	writeCachedConfig(t, dir, latest)
+	r := newCachedConfigBackend(t, dir)
+
+	pending := r.applyFetchedConfig(configFor("assigned"))
+	require.NotNil(t, pending)
+	require.NoError(t, r.srvManager.RemoveServer("assigned"))
+	r.applyFetchedConfig(latest)
+	r.prewarmOfflineURLTests("config update", pending)
+	require.Equal(t, "/assigned", path.Load(), "a later fetch must not replace the pending callback")
+
+	require.NoError(t, r.RunOfflineURLTests())
+	require.Equal(t, "/latest", path.Load(), "manual tests use the current config")
 }
 
 func TestConfigAppliedEventFollowsServerUpdate(t *testing.T) {

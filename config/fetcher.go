@@ -66,21 +66,24 @@ type fetcher struct {
 	apiClient  *account.Client
 	httpClient *http.Client
 
-	hasGlobalIPv6 func() bool
+	hasGlobalIPv6    func() bool
+	skipBanditProbes func() bool
 }
 
-// newFetcher creates a new fetcher with the given http client.
-func newFetcher(locale string, apiClient *account.Client, httpClient *http.Client) Fetcher {
+// newFetcher retains opts.SkipBanditProbes for use on each request.
+func newFetcher(opts Options) *fetcher {
+	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: common.DefaultHTTPTimeout}
 	}
 	return &fetcher{
-		locale:     locale,
+		locale:     opts.Locale,
 		baseURL:    common.GetBaseURL(),
-		apiClient:  apiClient,
+		apiClient:  opts.AccountClient,
 		httpClient: httpClient,
 
-		hasGlobalIPv6: common.HasGlobalIPv6,
+		hasGlobalIPv6:    common.HasGlobalIPv6,
+		skipBanditProbes: opts.SkipBanditProbes,
 	}
 }
 
@@ -223,6 +226,9 @@ func (f *fetcher) send(ctx context.Context, body io.Reader, previous configVersi
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache")
+	if f.skipBanditProbes != nil && f.skipBanditProbes() {
+		req.Header.Set("X-Lantern-Skip-Bandit-Probes", "true")
+	}
 	// Mark this POST as idempotent so Kindling's raceTransport can try
 	// another transport on a network error or 5xx. Otherwise one failing
 	// fronting CDN can block the whole fetch. A retry is safe because

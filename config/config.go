@@ -65,6 +65,9 @@ type Options struct {
 	// OnEvaluation updates the running VPN independently of the cached config.
 	// A nil service withdraws the current grant.
 	OnEvaluation func(*lbO.OutboundEvalServiceOptions)
+
+	// SkipBanditProbes reports whether to request a config without probe URLs. Nil leaves probes enabled.
+	SkipBanditProbes func() bool
 }
 
 // ConfigHandler handles fetching the proxy configuration from the proxy server. It provides access
@@ -133,7 +136,7 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 
 func (ch *ConfigHandler) Start() {
 	ch.startOnce.Do(func() {
-		ch.ftr = newFetcher(ch.options.Locale, ch.options.AccountClient, ch.options.HTTPClient)
+		ch.ftr = newFetcher(ch.options)
 		ch.started.Store(true)
 		go ch.fetchLoop(ch.pollInterval)
 		events.SubscribeContext(ch.ctx, ch.onUserChange)

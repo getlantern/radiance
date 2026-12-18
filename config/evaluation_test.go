@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/getlantern/kindling"
 	lbO "github.com/getlantern/lantern-box/option"
 	"github.com/stretchr/testify/require"
 
@@ -29,15 +30,23 @@ func TestConfigValidatorsAndEvaluation(t *testing.T) {
 	const modified = "Wed, 21 Oct 2015 07:28:00 GMT"
 	const paused = "Wed, 21 Oct 2015 07:29:00 GMT"
 	var current *lbO.OutboundEvalServiceOptions
-	ch := NewConfigHandler(t.Context(), Options{DataPath: dir, OnEvaluation: func(o *lbO.OutboundEvalServiceOptions) { current = o }})
-	defer ch.Stop()
 	client := &http.Client{}
-	f := newFetcher("en", nil, client).(*fetcher)
+	ch := NewConfigHandler(t.Context(), Options{
+		DataPath:         dir,
+		Locale:           "en",
+		HTTPClient:       client,
+		SkipBanditProbes: func() bool { return true },
+		OnEvaluation:     func(o *lbO.OutboundEvalServiceOptions) { current = o },
+	})
+	defer ch.Stop()
+	f := newFetcher(ch.options)
 	f.hasGlobalIPv6 = func() bool { return false }
 	ch.ftr = f
 	fetch := func(status int, body, date, tag, retain, wantDate, wantTag string) error {
 		t.Helper()
 		client.Transport = accountCreationTransport(func(req *http.Request) (*http.Response, error) {
+			require.Equal(t, "true", req.Header.Get("X-Lantern-Skip-Bandit-Probes"))
+			require.Equal(t, "1", req.Header.Get(kindling.IdempotentHeader))
 			require.Equal(t, wantDate, req.Header.Get("If-Modified-Since"))
 			require.Equal(t, wantTag, req.Header.Get("If-None-Match"))
 			h := http.Header{}
@@ -132,7 +141,7 @@ func TestLastModifiedFallsBackToRequestStart(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
 		})}
-		f := newFetcher("en", nil, client).(*fetcher)
+		f := newFetcher(Options{Locale: "en", HTTPClient: client})
 		f.hasGlobalIPv6 = func() bool { return false }
 		start := time.Now().UTC().Format(http.TimeFormat)
 		resp, err := f.fetchConfig(t.Context(), common.PreferredLocation{}, "", configVersion{})

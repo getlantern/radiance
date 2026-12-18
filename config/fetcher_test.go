@@ -21,6 +21,30 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 )
 
+func TestSkipBanditProbesPerRequest(t *testing.T) {
+	require.NoError(t, settings.InitSettings(t.TempDir()))
+	defer settings.Reset()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.WriteString(w, r.Header.Get("X-Lantern-Skip-Bandit-Probes"))
+		assert.NoError(t, err)
+	}))
+	defer srv.Close()
+
+	disconnected := true
+	f := newFetcher(Options{
+		HTTPClient:       srv.Client(),
+		SkipBanditProbes: func() bool { return disconnected },
+	})
+	f.baseURL = srv.URL
+	for _, want := range []string{"true", "", "true"} {
+		got, _, err := f.send(t.Context(), nil, configVersion{})
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+		disconnected = !disconnected
+	}
+}
+
 func TestFetchConfig(t *testing.T) {
 	settings.InitSettings(t.TempDir())
 	defer settings.Reset()
@@ -94,7 +118,7 @@ func TestFetchConfig(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			f := newFetcher("en-US", nil, srv.Client()).(*fetcher)
+			f := newFetcher(Options{Locale: "en-US", HTTPClient: srv.Client()})
 			f.baseURL = srv.URL
 			f.hasGlobalIPv6 = func() bool { return tt.globalIPv6 }
 
@@ -115,6 +139,7 @@ func TestFetchConfig(t *testing.T) {
 			require.NotNil(t, capturedReq)
 			assert.Equal(t, "application/json", capturedReq.Header.Get("Content-Type"))
 			assert.Equal(t, "no-cache", capturedReq.Header.Get("Cache-Control"))
+			assert.Empty(t, capturedReq.Header.Get("X-Lantern-Skip-Bandit-Probes"))
 
 			var confReq C.ConfigRequest
 			err = json.Unmarshal(capturedBody, &confReq)

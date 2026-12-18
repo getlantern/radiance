@@ -297,21 +297,12 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	cOpts := config.Options{
-		DataPath:      dataDir,
-		Locale:        settings.GetString(settings.LocaleKey),
-		AccountClient: accountClient,
-		HTTPClient:    kindling.HTTPClient(),
-		Logger:        slog.Default().With("service", "config_handler"),
-		OnEvaluation:  vpnClient.SetEvaluation,
-	}
 	r := &LocalBackend{
 		ctx:               ctx,
 		cancel:            cancel,
 		issueReporter:     newIssueReporter(),
 		selectionReporter: newSelectionReporter(kindling.HTTPClient()),
 		accountClient:     accountClient,
-		confHandler:       config.NewConfigHandler(ctx, cOpts),
 		srvManager:        svrMgr,
 		vpnClient:         vpnClient,
 		splitTunnelMgr:    splitTunnelMgr,
@@ -323,6 +314,15 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		deviceID:  platformDeviceID,
 		dataCapCh: make(chan *account.DataCapInfo, 1),
 	}
+	r.confHandler = config.NewConfigHandler(ctx, config.Options{
+		DataPath:         dataDir,
+		Locale:           settings.GetString(settings.LocaleKey),
+		AccountClient:    accountClient,
+		HTTPClient:       kindling.HTTPClient(),
+		Logger:           slog.Default().With("service", "config_handler"),
+		SkipBanditProbes: r.skipBanditProbes,
+		OnEvaluation:     vpnClient.SetEvaluation,
+	})
 	r.helperUsage = &helper.Usage{}
 	r.helperPairingKeys = &helper.PairingKeys{}
 	r.reverseFriends = loadReverseFriends(filepath.Join(dataDir, reverseFriendsFileName))
@@ -509,36 +509,54 @@ func (r *LocalBackend) Start() {
 	unbounded.InitSubscription(cachedCfg)
 
 	events.SubscribeContext(r.ctx, func(evt config.NewConfigEvent) {
-		if setCountryCodeFromConfig(evt.New) {
-			r.CountryCodeChanged()
+		if list := r.applyFetchedConfig(evt.New); list != nil {
+			go r.prewarmOfflineURLTests("config update", list)
 		}
-		r.applyConfig(evt.New, true)
-		go r.prewarmOfflineURLTests("config update")
 	})
-	if r.applyCurrentConfig() {
-		go r.prewarmOfflineURLTests("cached config")
+	if list := r.applyCurrentConfig(); list != nil {
+		go r.prewarmOfflineURLTests("cached config", list)
 	}
 	r.confHandler.Start()
 }
 
-// applyCurrentConfig applies any config already loaded from disk before the
-// fetch loop has a chance to refresh it.
-func (r *LocalBackend) applyCurrentConfig() bool {
+// applyCurrentConfig applies the cached config and returns the servers to prewarm, or nil without a cache.
+func (r *LocalBackend) applyCurrentConfig() *servers.ServerList {
 	cfg, err := r.confHandler.GetConfig()
 	if err != nil {
-		return false
+		return nil
 	}
 	if setCountryCodeFromConfig(cfg) {
 		r.CountryCodeChanged()
 	}
 	r.applyConfig(cfg, false)
-	return true
+	return r.offlineTestServers(cfg)
+}
+
+// skipBanditProbes reports whether to decline new probes until the tunnel is connected.
+func (r *LocalBackend) skipBanditProbes() bool {
+	return r.liveTunnel().Status() != vpn.Connected
+}
+
+// applyFetchedConfig applies cfg and returns nil unless assigned probes need to run offline.
+func (r *LocalBackend) applyFetchedConfig(cfg *config.Config) *servers.ServerList {
+	if cfg == nil {
+		return nil
+	}
+	if setCountryCodeFromConfig(cfg) {
+		r.CountryCodeChanged()
+	}
+	r.applyConfig(cfg, true)
+	// The server counts unanswered probes as failures, even if we disconnected mid-request.
+	if len(cfg.BanditURLOverrides) > 0 && r.skipBanditProbes() {
+		return r.offlineTestServers(cfg)
+	}
+	return nil
 }
 
 // prewarmOfflineURLTests records reachability history for the not-yet-connected
 // tunnel path and treats connected-tunnel races as harmless.
-func (r *LocalBackend) prewarmOfflineURLTests(source string) {
-	if err := r.RunOfflineURLTests(); err != nil && !errors.Is(err, vpn.ErrTunnelAlreadyConnected) {
+func (r *LocalBackend) prewarmOfflineURLTests(source string, list *servers.ServerList) {
+	if err := r.runOfflineURLTests(list); err != nil && !errors.Is(err, vpn.ErrTunnelAlreadyConnected) {
 		// ErrTunnelAlreadyConnected is expected while the VPN is up:
 		// updateServers already pushed the new outbounds into the live
 		// tunnel via UpdateOutbounds, so the offline pre-warm, which
@@ -2732,21 +2750,35 @@ func (r *LocalBackend) ClearTunnelCache() error {
 	return err
 }
 
+// RunOfflineURLTests probes the managed servers with the current config.
 func (r *LocalBackend) RunOfflineURLTests() error {
 	cfg, err := r.confHandler.GetConfig()
 	if err != nil {
 		return fmt.Errorf("no config available: %w", err)
 	}
-	svrs := r.srvManager.AllServers()
-	slog.Debug("Running offline URL tests", "server_count", len(svrs), "url_override_count", len(cfg.BanditURLOverrides))
+	return r.runOfflineURLTests(r.offlineTestServers(cfg))
+}
+
+// offlineTestServers snapshots the managed servers with their callbacks before another config can replace them.
+func (r *LocalBackend) offlineTestServers(cfg *config.Config) *servers.ServerList {
+	return &servers.ServerList{
+		Servers:           r.srvManager.AllServers(),
+		URLOverrides:      cfg.BanditURLOverrides,
+		AutoSelectOptions: vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions),
+	}
+}
+
+// runOfflineURLTests records successful probes in the selection history.
+func (r *LocalBackend) runOfflineURLTests(list *servers.ServerList) error {
+	slog.Debug("Running offline URL tests", "server_count", len(list.Servers), "url_override_count", len(list.URLOverrides))
 	results, err := r.vpnClient.RunOfflineURLTests(
 		// Backend shutdown must stop probes before they use a tunnel started by another process.
 		r.ctx,
 		settings.GetString(settings.DataPathKey),
-		servers.ServerList{Servers: svrs}.Outbounds(),
-		serverDetours(svrs),
-		cfg.BanditURLOverrides,
-		vpn.DecodeAutoSelectOptions(cfg.AutoSelectOptions),
+		list.Outbounds(),
+		serverDetours(list.Servers),
+		list.URLOverrides,
+		list.AutoSelectOptions,
 	)
 	if err != nil {
 		return err
