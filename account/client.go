@@ -42,6 +42,9 @@ type Client struct {
 	salt     []byte
 	saltPath string
 	mu       sync.RWMutex
+
+	userGeneration uint64
+	anonymous      *anonymousCreation
 }
 
 // NewClient returns a Client that caches its salt under dataDir. A nil logger
