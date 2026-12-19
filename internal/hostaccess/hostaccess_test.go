@@ -293,6 +293,12 @@ func TestCheckOptions(t *testing.T) {
 		"outbound eval state path": {Services: []option.Service{{Type: "outbound-eval", Tag: "eval",
 			Options: &lbO.OutboundEvalServiceOptions{StatePath: "/etc/cron.d/x"},
 		}}},
+		"glamour inbound state dir": {Inbounds: []option.Inbound{{Type: "glamour", Tag: "g",
+			Options: &lbO.GlamourInboundOptions{StateDir: "/Library/LaunchDaemons"},
+		}}},
+		"glamour inbound transparent mark": {Inbounds: []option.Inbound{{Type: "glamour", Tag: "g",
+			Options: &lbO.GlamourInboundOptions{Masquerade: lbO.GlamourMasqueradeOptions{Mode: "transparent", Mark: 51}},
+		}}},
 		"openvpn dns server": {DNS: &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 			Servers: []option.DNSServerOptions{{Type: C.DNSTypeOpenVPN, Tag: "openvpn"}},
 		}}},

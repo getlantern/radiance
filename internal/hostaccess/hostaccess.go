@@ -66,6 +66,11 @@ var deniedFields = map[reflect.Type][]string{
 	// Writes the service's progress to this path and removes stale temporary
 	// files beside it; a server must not choose where the client writes.
 	reflect.TypeFor[lbO.OutboundEvalServiceOptions](): {"state_path"},
+	// A glamour inbound creates its replay cache under state_dir, which it
+	// requires, so a peer or exit box can't run one; a transparent masquerade's
+	// mark sets a socket mark on the host's traffic.
+	reflect.TypeFor[lbO.GlamourInboundOptions]():    {"state_dir"},
+	reflect.TypeFor[lbO.GlamourMasqueradeOptions](): {"mark"},
 }
 
 // TypeAllowed reports whether options of the given outbound or endpoint type
@@ -84,10 +89,17 @@ func CheckEndpoint(e option.Endpoint) error {
 	return check(e.Type, e.Tag, e.Options)
 }
 
-// CheckOptions returns an error wrapping [ErrDenied] if any outbound, endpoint,
-// service, DNS server, HTTP client, certificate provider or route rule in o may
-// not be built.
+// CheckOptions returns an error wrapping [ErrDenied] if any inbound, outbound,
+// endpoint, service, DNS server, HTTP client, certificate provider or route
+// rule in o may not be built.
 func CheckOptions(o option.Options) error {
+	for _, in := range o.Inbounds {
+		// Fields only: inbound types share names with outbound ones, such
+		// as glamour, so TypeAllowed doesn't apply.
+		if err := checkKind("inbound ", true, in.Type, in.Tag, in.Options); err != nil {
+			return err
+		}
+	}
 	for _, out := range o.Outbounds {
 		if err := CheckOutbound(out); err != nil {
 			return err
