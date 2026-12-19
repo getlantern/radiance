@@ -83,9 +83,9 @@ require (
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
 	github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
-	github.com/getlantern/glamour v0.0.0-20261214220934-682c4b00e4ba
+	github.com/getlantern/glamour v0.0.0-20261218181610-ee2c52df8092
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
-	github.com/getlantern/lantern-box v0.0.277
+	github.com/getlantern/lantern-box v0.0.281
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20261216215038-ffeaaedebe5e
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
