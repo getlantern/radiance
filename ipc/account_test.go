@@ -1,6 +1,7 @@
 package ipc
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -38,4 +39,25 @@ func TestDeprecatedOAuthDeviceLimitCallbackDoesNotContactDaemon(t *testing.T) {
 	})
 	err := client.OAuthDeviceLimitCallback(t.Context(), "unused")
 	require.ErrorIs(t, err, account.ErrDeviceLimitClient)
+}
+
+func TestFetchUserDataKeepsNotAuthorizedAcrossIPC(t *testing.T) {
+	for _, tt := range []struct {
+		status        int
+		notAuthorized bool
+	}{
+		{status: statusNotAuthorized, notAuthorized: true},
+		{status: http.StatusInternalServerError},
+		{status: http.StatusUnauthorized},
+	} {
+		client := newClient()
+		client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			http.Error(w, account.ErrNotAuthorized.Error(), tt.status)
+			return w.Result(), nil
+		})
+		_, err := client.FetchUserData(t.Context())
+		require.Error(t, err)
+		require.Equal(t, tt.notAuthorized, errors.Is(err, account.ErrNotAuthorized), "status %d", tt.status)
+	}
 }

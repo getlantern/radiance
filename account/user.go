@@ -83,6 +83,10 @@ func normalizeLegacyUserLevel(level string) string {
 }
 
 func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+	if resp.BaseResponse != nil && resp.ErrorId == notAuthorizedErrorID {
+		a.logger.Error("user data", "error", ErrNotAuthorized)
+		return nil, traces.RecordError(ctx, ErrNotAuthorized)
+	}
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -327,6 +331,29 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("logging out: %w", err))
 	}
+	return a.resetToAnonymous(ctx)
+}
+
+// SignOutRejectedAccount signs out on this device only, for an account whose token the server
+// rejects: the logout request needs that token. It returns ErrAccountNotRejected and changes
+// nothing unless a fresh check is rejected too.
+func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) {
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "sign_out_rejected_account")
+	defer span.End()
+	id, token := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)
+	if _, err := a.fetchUserData(ctx); !errors.Is(err, ErrNotAuthorized) {
+		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
+	}
+	// A sign-in that finished during the check must survive.
+	if id != settings.GetInt64(settings.UserIDKey) || token != settings.GetString(settings.TokenKey) {
+		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
+	}
+	a.logger.Info("Signing out an account the server rejected")
+	return a.resetToAnonymous(ctx)
+}
+
+// resetToAnonymous drops the cached account and its sign-in state, then starts an anonymous account.
+func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
 	a.ClearUser()
 	a.setSalt(nil)
 	settings.Set(settings.OAuthLoginKey, false)
@@ -617,6 +644,15 @@ func (auth DeviceLimitAuthorization) removalHeaders() (map[string]string, error)
 		common.ProTokenHeader: token,
 	}, nil
 }
+
+// ErrNotAuthorized indicates the server rejected the stored user ID and token. The cached account is kept.
+var ErrNotAuthorized = errors.New("account token not authorized")
+
+// ErrAccountNotRejected indicates SignOutRejectedAccount left the account alone.
+var ErrAccountNotRejected = errors.New("account token was not rejected")
+
+// notAuthorizedErrorID is the pro-server errorId for a rejected user ID and token.
+const notAuthorizedErrorID = "not-authorized"
 
 // ErrInvalidToken indicates missing, invalid, or conflicting device-limit credentials.
 var ErrInvalidToken = errors.New("invalid device-limit credentials")

@@ -560,6 +560,15 @@ func (c *Client) Logout(ctx context.Context, email string) (*account.UserData, e
 	return &userData, nil
 }
 
+// SignOutRejectedAccount signs out locally when the server rejects the stored token; any error means nothing changed.
+func (c *Client) SignOutRejectedAccount(ctx context.Context) (*account.UserData, error) {
+	var userData account.UserData
+	if err := c.doJSON(ctx, http.MethodPost, accountSignOutRejectedEndpoint, nil, &userData); err != nil {
+		return nil, err
+	}
+	return &userData, nil
+}
+
 // FetchUserData fetches fresh user data from the remote server.
 func (c *Client) FetchUserData(ctx context.Context) (*account.UserData, error) {
 	return c.userData(ctx, true)
@@ -574,6 +583,10 @@ func (c *Client) userData(ctx context.Context, fetch bool) (*account.UserData, e
 	var userData account.UserData
 	url := fmt.Sprintf("%s?fetch=%v", accountUserDataEndpoint, fetch)
 	if err := c.doJSON(ctx, http.MethodGet, url, nil, &userData); err != nil {
+		var ipcErr *Error
+		if errors.As(err, &ipcErr) && ipcErr.Status == statusNotAuthorized {
+			return nil, fmt.Errorf("%w: %w", account.ErrNotAuthorized, err)
+		}
 		return nil, err
 	}
 	return &userData, nil

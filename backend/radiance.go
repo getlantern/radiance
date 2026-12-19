@@ -2953,6 +2953,10 @@ func (r *LocalBackend) Logout(ctx context.Context, email string) (*account.UserD
 	return r.accountClient.Logout(ctx, email)
 }
 
+func (r *LocalBackend) SignOutRejectedAccount(ctx context.Context) (*account.UserData, error) {
+	return r.accountClient.SignOutRejectedAccount(ctx)
+}
+
 func (r *LocalBackend) FetchUserData(ctx context.Context) (*account.UserData, error) {
 	return r.accountClient.FetchUserData(ctx)
 }

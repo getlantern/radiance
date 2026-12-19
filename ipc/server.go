@@ -110,6 +110,7 @@ const (
 	accountLoginEndpoint              = "/account/login"
 	accountScopedLoginEndpoint        = "/account/login/scoped"
 	accountLogoutEndpoint             = "/account/logout"
+	accountSignOutRejectedEndpoint    = "/account/sign-out-rejected"
 	accountUserDataEndpoint           = "/account/user"
 	accountDevicesEndpoint            = "/account/devices/"
 	accountDeviceLimitRemovalEndpoint = "/account/device-limit/remove"
@@ -334,6 +335,7 @@ func newLocalAPI(b *backend.LocalBackend, withAuth bool) *localapi {
 	mux.HandleFunc("POST "+accountLoginEndpoint, traced(s.accountLoginHandler))
 	mux.HandleFunc("POST "+accountScopedLoginEndpoint, traced(s.accountLoginHandler))
 	mux.HandleFunc("POST "+accountLogoutEndpoint, traced(s.accountLogoutHandler))
+	mux.HandleFunc("POST "+accountSignOutRejectedEndpoint, traced(s.accountSignOutRejectedHandler))
 	mux.HandleFunc("GET "+accountUserDataEndpoint, traced(s.accountUserDataHandler))
 	mux.HandleFunc(accountDevicesEndpoint+"{deviceID...}", traced(s.accountDevicesHandler))
 	mux.HandleFunc("POST "+accountDeviceLimitRemovalEndpoint, traced(s.accountDeviceLimitRemovalHandler))
@@ -1192,6 +1194,18 @@ func (s *localapi) accountLogoutHandler(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, userData)
 }
 
+func (s *localapi) accountSignOutRejectedHandler(w http.ResponseWriter, r *http.Request) {
+	userData, err := s.backend(r.Context()).SignOutRejectedAccount(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, userData)
+}
+
+// statusNotAuthorized carries account.ErrNotAuthorized; 401 and 403 already mean a rejected IPC peer.
+const statusNotAuthorized = http.StatusConflict
+
 func (s *localapi) accountUserDataHandler(w http.ResponseWriter, r *http.Request) {
 	var userData *account.UserData
 	var err error
@@ -1201,7 +1215,11 @@ func (s *localapi) accountUserDataHandler(w http.ResponseWriter, r *http.Request
 		userData, err = s.backend(r.Context()).UserData()
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, account.ErrNotAuthorized) {
+			status = statusNotAuthorized
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writeJSON(w, http.StatusOK, userData)
