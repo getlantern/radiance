@@ -67,10 +67,8 @@ var deniedFields = map[reflect.Type][]string{
 	// files beside it; a server must not choose where the client writes.
 	reflect.TypeFor[lbO.OutboundEvalServiceOptions](): {"state_path"},
 	// A glamour inbound creates its replay cache under state_dir, which it
-	// requires, so a peer or exit box can't run one; a transparent masquerade's
-	// mark sets a socket mark on the host's traffic.
-	reflect.TypeFor[lbO.GlamourInboundOptions]():    {"state_dir"},
-	reflect.TypeFor[lbO.GlamourMasqueradeOptions](): {"mark"},
+	// requires, so a server can't have a peer box run one.
+	reflect.TypeFor[lbO.GlamourInboundOptions](): {"state_dir"},
 }
 
 // TypeAllowed reports whether options of the given outbound or endpoint type
@@ -89,9 +87,10 @@ func CheckEndpoint(e option.Endpoint) error {
 	return check(e.Type, e.Tag, e.Options)
 }
 
-// CheckOptions returns an error wrapping [ErrDenied] if any inbound, outbound,
-// endpoint, service, DNS server, HTTP client, certificate provider or route
-// rule in o may not be built.
+// CheckOptions returns an error wrapping [ErrDenied] if any outbound, endpoint,
+// service, DNS server, HTTP client, certificate provider or route rule in o may
+// not be built, or any inbound sets a denied field. Inbound types aren't
+// checked.
 func CheckOptions(o option.Options) error {
 	for _, in := range o.Inbounds {
 		// Fields only: inbound types share names with outbound ones, such

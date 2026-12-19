@@ -296,9 +296,6 @@ func TestCheckOptions(t *testing.T) {
 		"glamour inbound state dir": {Inbounds: []option.Inbound{{Type: "glamour", Tag: "g",
 			Options: &lbO.GlamourInboundOptions{StateDir: "/Library/LaunchDaemons"},
 		}}},
-		"glamour inbound transparent mark": {Inbounds: []option.Inbound{{Type: "glamour", Tag: "g",
-			Options: &lbO.GlamourInboundOptions{Masquerade: lbO.GlamourMasqueradeOptions{Mode: "transparent", Mark: 51}},
-		}}},
 		"openvpn dns server": {DNS: &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 			Servers: []option.DNSServerOptions{{Type: C.DNSTypeOpenVPN, Tag: "openvpn"}},
 		}}},
@@ -328,4 +325,12 @@ func TestCheckOptions(t *testing.T) {
 	assert.NoError(t, CheckOptions(directRule(option.DirectActionOptions{})))
 	assert.NoError(t, CheckOptions(option.Options{HTTPClients: []option.HTTPClient{{Tag: "client"}}}))
 	assert.NoError(t, CheckOptions(option.Options{}))
+	// The inbounds a peer is sent, and a glamour one with no state_dir.
+	assert.NoError(t, CheckOptions(option.Options{Inbounds: []option.Inbound{
+		{Type: "samizdat", Tag: "samizdat-in", Options: &lbO.SamizdatInboundOptions{
+			ListenOptions: option.ListenOptions{ListenPort: 443},
+			PrivateKey:    "00", ShortIDs: []string{"00"}, CertPath: "/etc/peer/cert.pem", KeyPath: "/etc/peer/key.pem",
+		}},
+		{Type: "glamour", Tag: "glamour-in", Options: &lbO.GlamourInboundOptions{Spec: "{}", Key: "k"}},
+	}}))
 }

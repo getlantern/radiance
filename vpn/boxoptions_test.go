@@ -40,6 +40,19 @@ func TestBuildOptionsExcludesEval(t *testing.T) {
 	require.NotEmpty(t, options.Services)
 }
 
+// A server config's own inbounds are never built, so one with a field
+// hostaccess denies must not fail the tunnel.
+func TestBuildOptionsIgnoresConfigInbounds(t *testing.T) {
+	options, _ := testBoxOptions(t)
+	options.Inbounds = append(options.Inbounds, O.Inbound{Type: "glamour", Tag: "glamour-in",
+		Options: &lbO.GlamourInboundOptions{StateDir: "/Library/LaunchDaemons"}})
+	opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: options})
+	require.NoError(t, err)
+	for _, in := range opts.Inbounds {
+		require.NotEqual(t, "glamour-in", in.Tag)
+	}
+}
+
 func TestBuildOptions(t *testing.T) {
 	options, tags := testBoxOptions(t)
 	tests := []struct {

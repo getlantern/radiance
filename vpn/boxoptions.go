@@ -359,6 +359,9 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	_, span := otel.Tracer(tracerName).Start(context.Background(), "buildOptions")
 	defer span.End()
 
+	// The tunnel builds its own inbounds, never the config's, so one there
+	// must not fail it.
+	bOptions.Options.Inbounds = nil
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
 	// Evaluation starts only on the connected user tunnel, never in the static box.
