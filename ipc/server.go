@@ -1194,10 +1194,17 @@ func (s *localapi) accountLogoutHandler(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, userData)
 }
 
+// statusAccountNotRejected carries account.ErrAccountNotRejected: nothing was signed out.
+const statusAccountNotRejected = http.StatusPreconditionFailed
+
 func (s *localapi) accountSignOutRejectedHandler(w http.ResponseWriter, r *http.Request) {
 	userData, err := s.backend(r.Context()).SignOutRejectedAccount(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, account.ErrAccountNotRejected) {
+			status = statusAccountNotRejected
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writeJSON(w, http.StatusOK, userData)

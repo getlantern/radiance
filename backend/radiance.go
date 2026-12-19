@@ -2915,6 +2915,12 @@ func (r *LocalBackend) SetHelperRelayForTest(rl *helper.Relayer) {
 	r.helperRelay = rl
 }
 
+// UseAccountClientForTest sets the client the account calls go to, for tests of
+// the IPC route, which cannot build a full backend.
+func (r *LocalBackend) UseAccountClientForTest(c *account.Client) {
+	r.accountClient = c
+}
+
 // SetLiveTunnelForTest replaces the tunnel every backend tunnel call goes to,
 // for tests of the IPC route, which cannot build a full backend.
 func (r *LocalBackend) SetLiveTunnelForTest(t liveTunnel) {

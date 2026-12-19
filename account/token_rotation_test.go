@@ -77,9 +77,9 @@ func TestFetchUserDataAdoptsRotatedToken(t *testing.T) {
 	ac.setData(cachedProAccount())
 	expect(1)
 
-	var presented []string
+	presented := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		presented = append(presented, r.Header.Get(common.ProTokenHeader)+" from "+r.Header.Get(common.DeviceIDHeader))
+		presented <- r.Header.Get(common.ProTokenHeader) + " from " + r.Header.Get(common.DeviceIDHeader)
 		writeJSONResponse(w, UserDataResponse{
 			LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 123, Token: "new-token", UserLevel: "pro"},
 		})
@@ -95,7 +95,7 @@ func TestFetchUserDataAdoptsRotatedToken(t *testing.T) {
 		// Only the adoption is an account change; it is what refetches config with the new token.
 		expect(1 - i)
 	}
-	assert.Equal(t, []string{"old-token from deviceId", "new-token from deviceId"}, presented)
+	assert.Equal(t, []string{"old-token from deviceId", "new-token from deviceId"}, []string{<-presented, <-presented})
 	require.NoError(t, settings.Reload())
 	assert.Equal(t, "new-token", settings.GetString(settings.TokenKey))
 	assert.Equal(t, int64(123), settings.GetInt64(settings.UserIDKey))
@@ -117,8 +117,9 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			name: "accepted",
 			userData: func(*Client) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
+					// The check stores nothing, so this replacement token is not adopted here.
 					writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{
-						UserId: 123, Token: "old-token", UserLevel: "pro", Email: "user@example.com",
+						UserId: 123, Token: "replacement-token", UserLevel: "free", Email: "user@example.com",
 					}})
 				}
 			},

@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/account"
+	"github.com/getlantern/radiance/backend"
+	"github.com/getlantern/radiance/common/settings"
 )
 
 func TestScopedSignInFailsClosedOnLegacyBackend(t *testing.T) {
@@ -60,4 +62,32 @@ func TestFetchUserDataKeepsNotAuthorizedAcrossIPC(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, tt.notAuthorized, errors.Is(err, account.ErrNotAuthorized), "status %d", tt.status)
 	}
+}
+
+// The real handlers pick the statuses the client turns back into the account errors.
+func TestAccountErrorsCrossIPCFromHandlers(t *testing.T) {
+	settings.InitSettings(t.TempDir())
+	t.Cleanup(settings.Reset)
+	answer := `{"status":"error","error":"rejected","errorId":"not-authorized"}`
+	ac := account.NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		_, _ = w.WriteString(answer)
+		return w.Result(), nil
+	})}, t.TempDir(), nil)
+	b := &backend.LocalBackend{}
+	b.UseAccountClientForTest(ac)
+	client := newClient()
+	client.http.Transport = localTransport{api: newLocalAPI(b, false)}
+
+	var ipcErr *Error
+	_, err := client.FetchUserData(t.Context())
+	require.ErrorIs(t, err, account.ErrNotAuthorized)
+	require.ErrorAs(t, err, &ipcErr)
+	require.Equal(t, http.StatusConflict, ipcErr.Status)
+
+	answer = `{"userId":123,"token":"token"}`
+	_, err = client.SignOutRejectedAccount(t.Context())
+	require.ErrorIs(t, err, account.ErrAccountNotRejected)
+	require.ErrorAs(t, err, &ipcErr)
+	require.Equal(t, http.StatusPreconditionFailed, ipcErr.Status)
 }

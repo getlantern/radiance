@@ -336,25 +336,45 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 
 // SignOutRejectedAccount signs out on this device only, for an account whose token the server
 // rejects: the logout request needs that token. It returns ErrAccountNotRejected and changes
-// nothing unless a fresh check is rejected too.
+// nothing unless a fresh check is rejected too. Any other error can follow a cleared account.
 func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "sign_out_rejected_account")
 	defer span.End()
 	id, token := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)
-	if _, err := a.fetchUserData(ctx); !errors.Is(err, ErrNotAuthorized) {
-		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
+	rejected, err := a.userDataRejected(ctx)
+	if err != nil {
+		return nil, traces.RecordError(ctx, fmt.Errorf("%w: %w", ErrAccountNotRejected, err))
 	}
 	// A sign-in that finished during the check must survive.
-	if id != settings.GetInt64(settings.UserIDKey) || token != settings.GetString(settings.TokenKey) {
+	if !rejected || !a.clearUserIf(id, token) {
 		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
 	}
-	a.logger.Info("Signing out an account the server rejected")
-	return a.resetToAnonymous(ctx)
+	a.logger.Info("Signed out an account the server rejected")
+	return a.startAnonymous(ctx)
+}
+
+// userDataRejected asks the server whether it rejects the stored user ID and token.
+// It stores nothing, so an accepted answer cannot replace a newer sign-in.
+func (a *Client) userDataRejected(ctx context.Context) (bool, error) {
+	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	var userResp UserDataResponse
+	if err := json.Unmarshal(resp, &userResp); err != nil {
+		return false, err
+	}
+	return userResp.BaseResponse != nil && userResp.ErrorId == notAuthorizedErrorID, nil
 }
 
 // resetToAnonymous drops the cached account and its sign-in state, then starts an anonymous account.
 func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
 	a.ClearUser()
+	return a.startAnonymous(ctx)
+}
+
+// startAnonymous drops the sign-in state of a cleared account and starts an anonymous account.
+func (a *Client) startAnonymous(ctx context.Context) (*UserData, error) {
 	a.setSalt(nil)
 	settings.Set(settings.OAuthLoginKey, false)
 	settings.Set(settings.OAuthProviderKey, "")
@@ -902,6 +922,21 @@ func (a *Client) setDataLocked(data *UserData, preserveLoginFields bool) *UserDa
 func (a *Client) ClearUser() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.clearUserLocked()
+}
+
+// clearUserIf clears the account only while it is still the given one, so a newer sign-in survives.
+func (a *Client) clearUserIf(id int64, token string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if id != settings.GetInt64(settings.UserIDKey) || token != settings.GetString(settings.TokenKey) {
+		return false
+	}
+	a.clearUserLocked()
+	return true
+}
+
+func (a *Client) clearUserLocked() {
 	hadIdentity := settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != ""
 	err := settings.Clear(
 		settings.UserIDKey,

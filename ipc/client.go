@@ -560,10 +560,15 @@ func (c *Client) Logout(ctx context.Context, email string) (*account.UserData, e
 	return &userData, nil
 }
 
-// SignOutRejectedAccount signs out locally when the server rejects the stored token; any error means nothing changed.
+// SignOutRejectedAccount signs out locally when the server rejects the stored token.
+// ErrAccountNotRejected means nothing changed; any other error can follow a cleared account.
 func (c *Client) SignOutRejectedAccount(ctx context.Context) (*account.UserData, error) {
 	var userData account.UserData
 	if err := c.doJSON(ctx, http.MethodPost, accountSignOutRejectedEndpoint, nil, &userData); err != nil {
+		var ipcErr *Error
+		if errors.As(err, &ipcErr) && ipcErr.Status == statusAccountNotRejected {
+			return nil, fmt.Errorf("%w: %w", account.ErrAccountNotRejected, err)
+		}
 		return nil, err
 	}
 	return &userData, nil
