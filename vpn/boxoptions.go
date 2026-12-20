@@ -353,12 +353,15 @@ func tunHasIPv6(opts O.Options) bool {
 
 // buildOptions builds the box options using the config options and user servers,
 // and returns the clash mode the tunnel must start in.
-// Denied outbounds, endpoints and services are dropped; denied DNS or route
-// options fail the build with an error wrapping [hostaccess.ErrDenied].
+// The config's inbounds are discarded, since the tunnel builds its own.
+// Denied outbounds, endpoints and services are dropped; denied DNS, route,
+// HTTP client or certificate provider options fail the build with an error
+// wrapping [hostaccess.ErrDenied].
 func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	_, span := otel.Tracer(tracerName).Start(context.Background(), "buildOptions")
 	defer span.End()
 
+	bOptions.Options.Inbounds = nil
 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
 	// Evaluation starts only on the connected user tunnel, never in the static box.
