@@ -107,10 +107,15 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse, keepNewer
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if keepNewer && (settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != "") {
+	id, token := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)
+	if keepNewer && (id != 0 || token != "") {
 		stored := new(UserData)
 		if err := settings.GetStruct(settings.UserDataKey, stored); err != nil {
 			return nil, traces.RecordError(ctx, fmt.Errorf("reading the stored account: %w", err))
+		}
+		// A sign-up stores its identity before any account data.
+		if stored.LegacyID != id {
+			stored = &UserData{LegacyID: id, LegacyToken: token}
 		}
 		return stored, nil
 	}
@@ -387,7 +392,6 @@ func (a *Client) userDataRejected(ctx context.Context) (bool, error) {
 	return userResp.BaseResponse != nil && userResp.ErrorId == notAuthorizedErrorID, nil
 }
 
-// resetToAnonymous signs out, then starts an anonymous account unless an account was stored meanwhile.
 func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
 	a.mu.Lock()
 	err := a.signOutLocked()
@@ -395,7 +399,7 @@ func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
 	if err != nil {
 		return nil, traces.RecordError(ctx, err)
 	}
-	return a.newUser(ctx, true)
+	return a.NewUser(ctx)
 }
 
 // StartRecoveryByEmail initializes the account recovery process for the provided email.

@@ -106,6 +106,14 @@ func TestSignOutRejectedAccount(t *testing.T) {
 	rejected := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONResponse(w, map[string]string{"status": "error", "error": "rejected", "errorId": "not-authorized"})
 	}
+	// A sign-in that lands while the anonymous account is being created.
+	signedIn := func(store func(ac *Client)) func(ac *Client) {
+		return func(ac *Client) {
+			store(ac)
+			ac.setSalt([]byte("fresh-salt"))
+			require.NoError(t, settings.Set(settings.OAuthLoginKey, true))
+		}
+	}
 	for _, tt := range []struct {
 		name               string
 		userData           func(ac *Client) http.HandlerFunc
@@ -147,14 +155,21 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			name:      "signed in during the anonymous sign-up",
 			userData:  func(*Client) http.HandlerFunc { return rejected },
 			signedOut: true,
-			signInDuringCreate: func(ac *Client) {
+			signInDuringCreate: signedIn(func(ac *Client) {
 				ac.setData(&UserData{
 					LegacyID: 789, LegacyToken: "fresh-token",
 					LegacyUserData: &protos.LoginResponse_UserData{UserId: 789, Token: "fresh-token", UserLevel: "pro"},
 				})
-				ac.setSalt([]byte("fresh-salt"))
-				require.NoError(t, settings.Set(settings.OAuthLoginKey, true))
-			},
+			}),
+			wantID: 789,
+		},
+		{
+			name:      "signed up during the anonymous sign-up",
+			userData:  func(*Client) http.HandlerFunc { return rejected },
+			signedOut: true,
+			signInDuringCreate: signedIn(func(ac *Client) {
+				require.NoError(t, ac.storeIdentity(789, "fresh-token"))
+			}),
 			wantID: 789,
 		},
 	} {
@@ -196,6 +211,7 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, got.LegacyID)
 			if tt.signInDuringCreate != nil {
+				assert.Equal(t, "fresh-token", got.LegacyToken)
 				assert.Equal(t, "fresh-token", settings.GetString(settings.TokenKey))
 				assert.Equal(t, []byte("fresh-salt"), ac.getSaltCached())
 				assert.True(t, settings.GetBool(settings.OAuthLoginKey))
