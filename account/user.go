@@ -24,6 +24,8 @@ import (
 
 const saltFileName = ".salt"
 
+const skipDeviceRecoveryHeader = "X-Lantern-Skip-Device-Recovery"
+
 type UserDataResponse struct {
 	*protos.BaseResponse
 	*protos.LoginResponse_UserData
@@ -32,12 +34,105 @@ type UserDataResponse struct {
 type SignupResponse = protos.SignupResponse
 type UserData = protos.LoginResponse
 
-// NewUser creates a new user account
+type userRequest struct {
+	id         int64
+	generation uint64
+	anonymous  *anonymousCreation
+}
+
+type anonymousCreation struct {
+	done chan struct{}
+	data *UserData
+	err  error
+}
+
+func (a *Client) beginUserRequest() userRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.userRequestLocked()
+}
+
+func (a *Client) userRequestLocked() userRequest {
+	req := userRequest{id: settings.GetInt64(settings.UserIDKey), generation: a.userGeneration}
+	if settings.GetBool(settings.SkipDeviceRecoveryKey) {
+		if a.anonymous == nil {
+			a.anonymous = &anonymousCreation{}
+		}
+		req.anonymous = a.anonymous
+	}
+	return req
+}
+
+func (a *Client) currentUserLocked(req userRequest) bool {
+	// The user ID can return to zero while a pre-logout request is in flight.
+	return req.generation == a.userGeneration && req.id == settings.GetInt64(settings.UserIDKey)
+}
+
+// NewUser recovers the device's account or creates an anonymous one.
+// After logout it rejects any linked account returned by the server.
 func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
+	return a.newUser(ctx, a.beginUserRequest())
+}
+
+func (a *Client) newUser(ctx context.Context, req userRequest) (*UserData, error) {
+	creation := req.anonymous
+	if creation == nil {
+		return a.createUser(ctx, req)
+	}
+
+	if err := a.startAnonymousCreation(ctx, req); err != nil {
+		return nil, traces.RecordError(ctx, err)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-creation.done:
+		return proto.CloneOf(creation.data), creation.err
+	}
+}
+
+func (a *Client) startAnonymousCreation(ctx context.Context, req userRequest) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if req.anonymous.done != nil {
+		return nil
+	}
+	if !a.currentUserLocked(req) || a.anonymous != req.anonymous {
+		return errors.New("account changed during anonymous creation")
+	}
+	// A failed cleanup must be retried before any caller can save an anonymous account.
+	if err := a.clearSaltLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req.anonymous.done = make(chan struct{})
+	// The HTTP timeout bounds creation independently of either caller's cancellation.
+	go a.createAnonymousUser(context.WithoutCancel(ctx), req)
+	return nil
+}
+
+func (a *Client) createAnonymousUser(ctx context.Context, req userRequest) {
+	creation := req.anonymous
+	creation.data, creation.err = a.createUser(ctx, req)
+	a.mu.Lock()
+	if a.anonymous == creation {
+		a.anonymous = nil
+	}
+	close(creation.done)
+	a.mu.Unlock()
+}
+
+func (a *Client) createUser(ctx context.Context, req userRequest) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
 
-	resp, err := a.sendProRequest(ctx, "POST", "/user-create", nil, nil, nil)
+	var headers map[string]string
+	if req.anonymous != nil {
+		headers = map[string]string{skipDeviceRecoveryHeader: "true"}
+	}
+	resp, err := a.sendProRequest(ctx, "POST", "/user-create", nil, headers, nil)
 	if err != nil {
 		a.logger.Error("creating new user", "error", err)
 		return nil, traces.RecordError(ctx, err)
@@ -46,11 +141,16 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	userData, err := a.storeData(ctx, userResp)
-	if err != nil {
-		return nil, err
+	// Older servers may ignore the header and return a linked account.
+	if data := userResp.LoginResponse_UserData; req.anonymous != nil && data != nil {
+		if data.Email != "" || data.UnpassRegistered || len(data.Devices) > 0 || normalizeLegacyUserLevel(data.UserLevel) != "free" {
+			return nil, traces.RecordError(ctx, errors.New("unexpected account recovery after logout"))
+		}
+		if data.UserId <= 0 || data.Token == "" {
+			return nil, traces.RecordError(ctx, errors.New("missing anonymous account credentials after logout"))
+		}
 	}
-	return userData, nil
+	return a.storeData(ctx, userResp, req)
 }
 
 // FetchUserData fetches user data from the server.
@@ -62,6 +162,10 @@ func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 
 // fetchUserData fetches the user's account data and stores it.
 func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
+	req := a.beginUserRequest()
+	if req.id == 0 && req.anonymous != nil {
+		return a.newUser(ctx, req)
+	}
 	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
@@ -71,7 +175,7 @@ func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	return a.storeData(ctx, userResp)
+	return a.storeData(ctx, userResp, req)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -82,7 +186,7 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse, req userRequest) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -97,7 +201,10 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserDat
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
+	if !a.currentUserLocked(req) {
+		return nil, traces.RecordError(ctx, errors.New("account changed during user data request"))
+	}
+	if resp.Token == "" && resp.UserId != 0 && resp.UserId == req.id {
 		resp.Token = settings.GetString(settings.TokenKey)
 	}
 	login := &UserData{
@@ -237,6 +344,14 @@ func (a *Client) SignupEmailConfirmation(ctx context.Context, email, code string
 	return traces.RecordError(ctx, err)
 }
 
+func (a *Client) clearSaltLocked() error {
+	a.salt = nil
+	if err := writeSalt(nil, a.saltPath); err != nil {
+		return fmt.Errorf("writing salt after logout: %w", err)
+	}
+	return nil
+}
+
 func writeSalt(salt []byte, path string) error {
 	if err := atomicfile.WriteFile(path, salt, fileperm.File); err != nil {
 		return fmt.Errorf("writing salt to %s: %w", path, err)
@@ -307,34 +422,49 @@ func (a *Client) Login(ctx context.Context, email, password string) (*UserData, 
 	return &loginResp, nil
 }
 
-// Logout logs the user out. No-op if there is no user account logged in.
+// Logout unlinks this device before replacing the local account with an anonymous one.
 func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "logout")
 	defer span.End()
+	a.mu.Lock()
+	req := a.userRequestLocked()
 	logout := &protos.LogoutRequest{
 		Email:        email,
 		DeviceId:     settings.GetString(settings.DeviceIDKey),
-		LegacyUserID: settings.GetInt64(settings.UserIDKey),
+		LegacyUserID: req.id,
 		LegacyToken:  settings.GetString(settings.TokenKey),
+		Token:        settings.GetString(settings.JwtTokenKey),
 	}
-	// JWT token is only set for OAuth users; omit the field entirely when empty
-	jwtToken := settings.GetString(settings.JwtTokenKey)
-	if jwtToken != "" {
-		logout.Token = jwtToken
+	a.mu.Unlock()
+	// A retry must not repeat a successful unlink.
+	if req.id == 0 && req.anonymous != nil {
+		return a.newUser(ctx, req)
 	}
-	a.logger.Info("Logout request", "JWTTokenSet", jwtToken != "")
-	_, err := a.sendRequest(ctx, "POST", "/users/logout", nil, nil, logout)
+	a.logger.Info("Logout request", "JWTTokenSet", logout.Token != "")
+	headers := map[string]string{skipDeviceRecoveryHeader: "true"}
+	_, err := a.sendRequest(ctx, "POST", "/users/logout", nil, headers, logout)
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("logging out: %w", err))
 	}
-	a.ClearUser()
-	a.setSalt(nil)
-	settings.Set(settings.OAuthLoginKey, false)
-	settings.Set(settings.OAuthProviderKey, "")
-	if err := writeSalt(nil, a.saltPath); err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("writing salt after logout: %w", err))
+	a.mu.Lock()
+	if !a.currentUserLocked(req) {
+		a.mu.Unlock()
+		return nil, traces.RecordError(ctx, errors.New("account changed during logout"))
 	}
-	return a.NewUser(ctx)
+	// Clear credentials and disable recovery together so a config fetch cannot sign the user back in.
+	clearErr := a.clearUserLocked(settings.Settings{
+		settings.SkipDeviceRecoveryKey: true,
+		settings.OAuthLoginKey:         false,
+		settings.OAuthProviderKey:      "",
+	})
+	if clearErr != nil {
+		err := errors.Join(fmt.Errorf("saving logout state: %w", clearErr), a.clearSaltLocked())
+		a.mu.Unlock()
+		return nil, traces.RecordError(ctx, err)
+	}
+	req = a.userRequestLocked()
+	a.mu.Unlock()
+	return a.newUser(ctx, req)
 }
 
 // StartRecoveryByEmail initializes the account recovery process for the provided email.
@@ -760,6 +890,9 @@ func (a *Client) storeIdentityLocked(id int64, token string) (bool, error) {
 	previousID := settings.GetInt64(settings.UserIDKey)
 	previousToken := settings.GetString(settings.TokenKey)
 	updates := settings.Settings{}
+	if id != 0 && token != "" && settings.GetBool(settings.SkipDeviceRecoveryKey) {
+		updates[settings.SkipDeviceRecoveryKey] = false
+	}
 	// The cached response can lag behind signup or OAuth, so compare the active identity.
 	if id != 0 && id != previousID {
 		updates[settings.TokenKey] = ""
@@ -866,8 +999,16 @@ func (a *Client) setDataLocked(data *UserData, preserveLoginFields bool) *UserDa
 func (a *Client) ClearUser() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.clearUserLocked(nil); err != nil {
+		a.logger.Warn("failed to clear user info", "error", err)
+	}
+}
+
+func (a *Client) clearUserLocked(updates settings.Settings) error {
+	a.userGeneration++
+	a.anonymous = nil
 	hadIdentity := settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != ""
-	err := settings.Clear(
+	err := settings.PatchAndClear(updates,
 		settings.UserIDKey,
 		settings.TokenKey,
 		settings.UserLevelKey,
@@ -877,10 +1018,8 @@ func (a *Client) ClearUser() {
 		settings.UserDataKey,
 		settings.PendingOAuthProviderKey,
 	)
-	if err != nil {
-		a.logger.Warn("failed to clear user info", "error", err)
-	}
 	if hadIdentity {
 		events.Emit(UserChangeEvent{})
 	}
+	return err
 }
