@@ -5,6 +5,7 @@ package account
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/internal/logsafe"
+	rlog "github.com/getlantern/radiance/log"
 )
 
 const tracerName = "github.com/getlantern/radiance/account"
@@ -167,7 +169,8 @@ func (a *Client) sendRequest(
 	}
 
 	if env.GetBool(env.PrintCurl) || common.Stage() {
-		a.logger.Debug("CURL command", "curl", curlFromRequest(req))
+		// An unredacted command holds credentials and the device ID, which upload redaction doesn't catch.
+		a.logger.DebugContext(rlog.WithoutUpload(ctx), logsafe.CurlMessage, "curl", curlFromRequest(req, logsafe.LocalRedaction))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -221,9 +224,11 @@ func (a *Client) sendProRequest(
 }
 
 // curlFromRequest renders req as a curl command, replacing req.Body with an unread copy
-// of the same bytes. Secret headers, secret JSON body fields and the device ID are
-// redacted, and a body that isn't JSON is replaced by its size.
-func curlFromRequest(req *http.Request) string {
+// of the same bytes. With redact, secret headers, secret JSON body fields and the device
+// ID are redacted, and a body that isn't JSON is replaced by its size. Without it, a body
+// that isn't JSON is piped in as base64, which log quoting leaves intact.
+func curlFromRequest(req *http.Request, redact bool) string {
+	var stdin string
 	var b strings.Builder
 	fmt.Fprintf(&b, "curl -X %s", req.Method)
 
@@ -234,7 +239,7 @@ func curlFromRequest(req *http.Request) string {
 	sort.Strings(keys)
 	for _, k := range keys {
 		for _, v := range req.Header[k] {
-			if logsafe.IsSecretKey(k) {
+			if redact && logsafe.IsSecretKey(k) {
 				v = logsafe.Redacted
 			}
 			fmt.Fprintf(&b, " -H '%s: %s'", k, v)
@@ -244,20 +249,33 @@ func curlFromRequest(req *http.Request) string {
 	if req.Body != nil {
 		buf, _ := io.ReadAll(req.Body)
 		req.Body = io.NopCloser(bytes.NewBuffer(buf))
-		body := fmt.Sprintf("[REDACTED %d bytes]", len(buf))
-		if json.Valid(buf) {
-			if r := logsafe.RedactJSONFields(buf); r != nil {
-				body = string(r)
-			} else {
-				body = string(buf)
+		isJSON := json.Valid(buf)
+		if !redact && len(buf) > 0 && !isJSON {
+			stdin = fmt.Sprintf("echo '%s' | base64 -d | ", base64.StdEncoding.EncodeToString(buf))
+			b.WriteString(" --data-binary @-")
+		} else {
+			body := string(buf)
+			if redact {
+				body = fmt.Sprintf("[REDACTED %d bytes]", len(buf))
+				if isJSON {
+					if r := logsafe.RedactJSONFields(buf); r != nil {
+						body = string(r)
+					} else {
+						body = string(buf)
+					}
+					body = redactDeviceID(body)
+				}
 			}
-			body = redactDeviceID(body)
+			fmt.Fprintf(&b, " -d '%s'", shellEscape(body))
 		}
-		fmt.Fprintf(&b, " -d '%s'", shellEscape(body))
 	}
 
-	fmt.Fprintf(&b, " '%s'", redactDeviceID(req.URL.String()))
-	return b.String()
+	u := req.URL.String()
+	if redact {
+		u = redactDeviceID(u)
+	}
+	fmt.Fprintf(&b, " '%s'", u)
+	return stdin + b.String()
 }
 
 func shellEscape(s string) string {

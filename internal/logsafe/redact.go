@@ -9,6 +9,10 @@ import (
 // Redacted is the placeholder that replaces a redacted value.
 const Redacted = "[REDACTED]"
 
+// CurlMessage is the message of log records holding a request's curl command, which
+// can include unredacted credentials.
+const CurlMessage = "CURL command"
+
 // IsSecretField reports whether values under a JSON object field named name are
 // secrets. Unlike [IsSecretKey], it matches "key", the field sing-box TLS options
 // carry an inline private key under.

@@ -16,6 +16,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/fileperm"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/internal/logsafe"
 
 	lsync "github.com/getlantern/common/sync"
 )
@@ -64,7 +65,8 @@ type Config struct {
 // same key rule. The message, error values and strings, including slice, array and
 // map elements, have URL queries stripped and the values of secret JSON fields
 // redacted. Such text over a size limit that may hold a secret field is replaced
-// whole.
+// whole. In a with_unredacted_logs build, only the copy sent to the upload handler is
+// redacted.
 func NewLogger(cfg Config) *slog.Logger {
 	if env.GetBool(env.Testing) {
 		return NoOpLogger()
@@ -125,7 +127,7 @@ func NewLogger(cfg Config) *slog.Logger {
 		logWriter = io.MultiWriter(logWriter, Publisher())
 	}
 	logWriter = newRedactingWriter(logWriter)
-	logger := slog.New(newRootHandler(logWriter, leveler))
+	logger := slog.New(newRootHandler(logWriter, leveler, logsafe.LocalRedaction))
 	if toStdout {
 		fmt.Printf("Logging to stdout only, level: %s\n", FormatLogLevel(slevel))
 	} else if !loggingToStdOut {
@@ -140,23 +142,40 @@ func NewLogger(cfg Config) *slog.Logger {
 	return logger
 }
 
-func newRootHandler(w io.Writer, level slog.Leveler) *Handler {
-	return &Handler{Handler: newTeeHandler(newHandler(w, level)), w: w}
+func newRootHandler(w io.Writer, level slog.Leveler, redact bool) *Handler {
+	return &Handler{Handler: newTeeHandler(newHandler(w, level, redact)), w: w}
 }
 
-func newHandler(w io.Writer, level slog.Leveler) slog.Handler {
+func newHandler(w io.Writer, level slog.Leveler, redact bool) slog.Handler {
+	replace := replaceLogAttr
+	if !redact {
+		replace = func(groups []string, a slog.Attr) slog.Attr {
+			a, _ = formatLogAttr(groups, a)
+			return a
+		}
+	}
 	return newSourceHandler(slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level:       level,
-		ReplaceAttr: replaceLogAttr,
+		ReplaceAttr: replace,
 	}))
 }
 
 func replaceLogAttr(groups []string, a slog.Attr) slog.Attr {
+	a, builtin := formatLogAttr(groups, a)
+	if builtin {
+		return a
+	}
+	return redactAttr(groups, a)
+}
+
+// formatLogAttr formats slog's own time and level attributes, renames top-level user
+// attributes that reuse their keys, and reports whether a is slog's own.
+func formatLogAttr(groups []string, a slog.Attr) (slog.Attr, bool) {
 	switch a.Key {
 	case slog.TimeKey:
 		if t, ok := a.Value.Any().(time.Time); ok {
 			a.Value = slog.StringValue(t.UTC().Format("2006-01-02 15:04:05.000 UTC"))
-			return a
+			return a, true
 		} else if len(groups) == 0 {
 			a.Key = "attr." + slog.TimeKey
 		}
@@ -164,12 +183,12 @@ func replaceLogAttr(groups []string, a slog.Attr) slog.Attr {
 		// slog renders custom levels like trace as "DEBUG-4"; FormatLogLevel gives them real names.
 		if level, ok := a.Value.Any().(slog.Level); ok {
 			a.Value = slog.StringValue(FormatLogLevel(level))
-			return a
+			return a, true
 		} else if len(groups) == 0 {
 			a.Key = "attr." + slog.LevelKey
 		}
 	}
-	return redactAttr(groups, a)
+	return a, false
 }
 
 type Handler struct {
