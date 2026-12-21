@@ -76,7 +76,14 @@ func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.O
 // ProxylessProbePath is the running tunnel's probe outbound and DNS router.
 type ProxylessProbePath struct {
 	adapter.Outbound
-	dns adapter.DNSRouter
+	dns          adapter.DNSRouter
+	selfCaptured func() bool
+}
+
+// SelfCaptured reports whether the tunnel has blocked sockets the TUN
+// captured from outside it. Once true, it stays true for the tunnel's life.
+func (p *ProxylessProbePath) SelfCaptured() bool {
+	return p.selfCaptured != nil && p.selfCaptured()
 }
 
 // Identity returns the probe outbound, so a tunnel restart or a config
@@ -106,5 +113,5 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	if out == nil || dns == nil {
 		return nil, false
 	}
-	return &ProxylessProbePath{Outbound: out, dns: dns}, true
+	return &ProxylessProbePath{Outbound: out, dns: dns, selfCaptured: c.tunnel.selfCaptured}, true
 }

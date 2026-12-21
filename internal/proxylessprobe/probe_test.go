@@ -513,3 +513,63 @@ func TestTCPProbeTTFBIsTheFirstResponseByte(t *testing.T) {
 	assert.Less(t, result.TTFBMs, 400, "a delayed body doesn't move the first byte")
 	assert.GreaterOrEqual(t, result.DurationMs, 500)
 }
+
+// capturedPath is a directPath whose tunnel reports self-capture.
+type capturedPath struct {
+	*directPath
+	captured atomic.Bool
+}
+
+func (c *capturedPath) SelfCaptured() bool { return c.captured.Load() }
+
+func TestRunnerDiscardsFailuresOnASelfCapturedPath(t *testing.T) {
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "5")
+		_, _ = w.Write([]byte("hello"))
+	})
+	run := func(t *testing.T, path Path, url string) *Store {
+		t.Helper()
+		store := NewStore()
+		r := &Runner{Store: store, Path: func() (Path, bool) { return path, true }, jitter: func() time.Duration { return 0 },
+			prober: prober{rootCAs: pool, now: time.Now}}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		store.Add([]C.ProxylessProbe{probeFor(url, C.ProxylessProbeNetworkTCP, 5, 2000)}, time.Now())
+		require.Eventually(t, func() bool {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			return len(store.pending) == 0 && store.running == ""
+		}, 5*time.Second, 10*time.Millisecond)
+		return store
+	}
+
+	t.Run("failed on a self-captured path", func(t *testing.T) {
+		path := &capturedPath{directPath: &directPath{}}
+		path.onDial = func() error {
+			path.captured.Store(true)
+			return errors.New("blocked")
+		}
+		store := run(t, path, srv.URL+"/a")
+		time.Sleep(50 * time.Millisecond)
+		assert.Empty(t, store.Results(time.Now()), "a failure the host may have caused isn't reported")
+		assert.Empty(t, pendingTokens(store), "nor run again")
+		assert.EqualValues(t, 1, path.dials.Load())
+	})
+	t.Run("completed on a self-captured path", func(t *testing.T) {
+		path := &capturedPath{directPath: &directPath{}}
+		path.captured.Store(true)
+		store := run(t, path, srv.URL+"/a")
+		results := store.Results(time.Now())
+		require.Len(t, results, 1, "a success is genuine")
+		assert.Equal(t, C.ProxylessProbeOutcomeCompleted, results[0].Outcome)
+	})
+	t.Run("failed on a clean path", func(t *testing.T) {
+		path := &capturedPath{directPath: &directPath{dialErr: errors.New("blocked")}}
+		store := run(t, path, srv.URL+"/a")
+		results := store.Results(time.Now())
+		require.Len(t, results, 1)
+		assert.Equal(t, C.ProxylessProbeOutcomeDialFailed, results[0].Outcome)
+	})
+}

@@ -258,6 +258,17 @@ func TestProxylessProbePathNeedsTheTag(t *testing.T) {
 	assert.False(t, ok, "probes never run through a user's server under the tag")
 
 	tun.manageProbe = true
+	path, ok = c.ProxylessProbePath()
+	require.True(t, ok)
+	assert.False(t, path.SelfCaptured(), "no diagnostics attached, no self-capture")
+	var captured bool
+	tun.selfCaptured = func() bool { return captured }
+	path, ok = c.ProxylessProbePath()
+	require.True(t, ok)
+	assert.False(t, path.SelfCaptured())
+	captured = true
+	assert.True(t, path.SelfCaptured(), "it follows the live diagnostics")
+
 	c.status.Store(Restarting)
 	_, ok = c.ProxylessProbePath()
 	assert.False(t, ok, "nor through a tunnel that isn't connected")

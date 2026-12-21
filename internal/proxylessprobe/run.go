@@ -41,6 +41,7 @@ func (r *Runner) Run(ctx context.Context) {
 	if jitter == nil {
 		jitter = func() time.Duration { return rand.N(maxJitter) }
 	}
+	loggedSelfCapture := false
 	retry := r.pathRetry
 	if retry <= 0 {
 		retry = defaultPathRetry
@@ -75,10 +76,19 @@ func (r *Runner) Run(ctx context.Context) {
 			continue
 		}
 		result, ok := r.prober.run(ctx, path, p.probe)
+		failed := ok && result.Outcome != C.ProxylessProbeOutcomeCompleted
 		switch {
 		// A failure over a path that has since gone says nothing about that path.
-		case ctx.Err() != nil, ok && result.Outcome != C.ProxylessProbeOutcomeCompleted && r.pathChanged(path):
+		case ctx.Err() != nil, failed && r.pathChanged(path):
 			r.Store.requeue(p)
+		// A failure after self-capture may be the host's, not the network's, and
+		// self-capture lasts the session, so the probe is dropped, not retried.
+		case failed && selfCaptured(path):
+			if !loggedSelfCapture {
+				loggedSelfCapture = true
+				slog.Debug("Discarding failed proxyless probes while the TUN captures the tunnel's own sockets")
+			}
+			r.Store.finish(p, nil)
 		case !ok:
 			r.Store.finish(p, nil)
 		default:
@@ -93,6 +103,13 @@ func (r *Runner) Run(ctx context.Context) {
 func (r *Runner) pathChanged(path Path) bool {
 	now, ok := r.Path()
 	return !ok || pathIdentity(now) != pathIdentity(path)
+}
+
+// selfCaptured reports whether path implements SelfCaptured and it returns
+// true.
+func selfCaptured(path Path) bool {
+	p, ok := path.(interface{ SelfCaptured() bool })
+	return ok && p.SelfCaptured()
 }
 
 func (r *Runner) hasPending() bool {
