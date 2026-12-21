@@ -28,7 +28,8 @@ func TestProxylessProbeOutbound(t *testing.T) {
 	_, ok := ProxylessProbeOutbound([]O.Outbound{{Type: "direct", Tag: "direct"}}, nil)
 	assert.False(t, ok, "no proxyless outbound, no probe outbound")
 
-	probe, ok := ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound()}, nil)
+	src := ruleSetOutbound()
+	probe, ok := ProxylessProbeOutbound([]O.Outbound{src}, nil)
 	require.True(t, ok, "the rule-set outbound, sent whatever the proxyless flag says, is a source")
 	assert.Equal(t, ProxylessProbeTag, probe.Tag)
 	assert.Equal(t, lbC.TypeOutline, probe.Type)
@@ -38,7 +39,7 @@ func TestProxylessProbeOutbound(t *testing.T) {
 	assert.Equal(t, proxylessUDP, *opts.UDP)
 	require.NotNil(t, opts.PerSite)
 	assert.False(t, *opts.PerSite)
-	assert.Nil(t, ruleSetOutbound().Options.(*lbO.OutboundOutlineOptions).UDP)
+	assert.Nil(t, src.Options.(*lbO.OutboundOutlineOptions).UDP, "the source is not modified")
 
 	plain := ""
 	proxyless := WithProxylessDefaults(proxylessOutbound(&plain), []string{"youtube.com"})
@@ -222,4 +223,43 @@ func TestProxylessProbeBuildMatchesReconcile(t *testing.T) {
 		{Tag: probe.Tag, Type: probe.Type, IsLantern: true, Options: probe},
 	}})
 	assert.Empty(t, update.Servers)
+}
+
+func TestBuildOptions_SavedSelectionOfTheReservedProbeTag(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Options.Outbounds = append(cfg.Options.Outbounds, ruleSetOutbound())
+	opts, mode, err := buildOptions(BoxOptions{
+		BasePath: t.TempDir(), Options: cfg.Options,
+		NonSelectableOutbounds: []string{ProxylessRuleSetTag}, InitialServer: ProxylessProbeTag,
+	})
+	require.NoError(t, err, "a saved selection of the probe's tag starts on auto-select")
+	assert.Equal(t, AutoSelectTag, mode)
+	assert.NotNil(t, findOutbound(opts.Outbounds, ProxylessProbeTag))
+}
+
+func TestProxylessProbePathNeedsTheTag(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	probe, ok := ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound()}, nil)
+	require.True(t, ok)
+	router := service.FromContext[adapter.Router](tun.ctx)
+	require.NoError(t, tun.outboundMgr.Create(tun.ctx, router, tun.logFactory.NewLogger("probe"), probe.Tag, probe.Type, probe.Options))
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	c.tunnel = tun
+	c.status.Store(Connected)
+
+	tun.manageProbe = true
+	path, ok := c.ProxylessProbePath()
+	require.True(t, ok)
+	live, _ := tun.outboundMgr.Outbound(ProxylessProbeTag)
+	assert.Same(t, live, path.Identity())
+
+	tun.manageProbe = false
+	_, ok = c.ProxylessProbePath()
+	assert.False(t, ok, "probes never run through a user's server under the tag")
+
+	tun.manageProbe = true
+	c.status.Store(Restarting)
+	_, ok = c.ProxylessProbePath()
+	assert.False(t, ok, "nor through a tunnel that isn't connected")
+	c.tunnel = nil
 }

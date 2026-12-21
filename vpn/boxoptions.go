@@ -452,10 +452,10 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	if initial == PersonalProxiesTag && len(helpers) == 0 {
 		initial = AutoSelectTag
 	}
-	// A user server saved under proxyless-hedge or proxyless, before those
-	// tags were reserved, isn't selectable any more, so a saved selection of
-	// it starts on auto-select rather than failing to connect.
-	if initial == ProxylessHedgeTag || initial == ProxylessTag {
+	// A user server saved under a proxyless tag, before those tags were
+	// reserved, isn't selectable any more, so a saved selection of it starts
+	// on auto-select rather than failing to connect.
+	if initial == ProxylessHedgeTag || initial == ProxylessTag || initial == ProxylessProbeTag {
 		initial = AutoSelectTag
 	}
 	mode := modeForServer(initial)

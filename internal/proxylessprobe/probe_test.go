@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -335,4 +336,146 @@ func TestRunnerRequeuesOnDisconnect(t *testing.T) {
 	<-done
 	assert.Equal(t, []string{"tok"}, pendingTokens(store), "the interrupted probe runs again on the next connect")
 	assert.Empty(t, store.Results(time.Now()))
+}
+
+// hijacked serves raw as the whole response, then, if hold, keeps the
+// connection open until the test ends.
+func hijacked(t *testing.T, raw string, hold bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = rw.WriteString(raw)
+		_ = rw.Flush()
+		if hold {
+			<-t.Context().Done()
+		}
+		_ = conn.Close()
+	}
+}
+
+func TestTCPProbeEndsWithItsContext(t *testing.T) {
+	for name, raw := range map[string]string{
+		"after headers": "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n",
+		"mid-body":      "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("x", 100),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, pool := newTLSServer(t, hijacked(t, raw, true))
+			pr := &prober{rootCAs: pool, now: time.Now}
+			ctx, cancel := context.WithCancel(t.Context())
+			time.AfterFunc(300*time.Millisecond, cancel)
+			start := time.Now()
+			_, ok := pr.run(ctx, &directPath{}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 1000, 30_000))
+			assert.False(t, ok)
+			assert.Less(t, time.Since(start), 3*time.Second, "a disconnect ends the probe promptly")
+		})
+	}
+}
+
+func TestTCPProbeDoesNotDrainPastWant(t *testing.T) {
+	// Chunked, so closing the body before the socket would read it to its end.
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		chunk := []byte(strings.Repeat("x", 32<<10))
+		for range 128 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	})
+	pr := &prober{rootCAs: pool, now: time.Now}
+	start := time.Now()
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 64<<10, 10_000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.Less(t, time.Since(start), time.Second, "the probe returns without reading the rest of the body")
+}
+
+func TestTCPProbeSkipsInformationalResponses(t *testing.T) {
+	srv, pool := newTLSServer(t, hijacked(t, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"+
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false))
+	pr := &prober{rootCAs: pool, now: time.Now}
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.EqualValues(t, 5, result.Bytes)
+
+	srv, pool = newTLSServer(t, hijacked(t, strings.Repeat("HTTP/1.1 103 Early Hints\r\n\r\n", max1xxResponses+1)+
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false))
+	pr = &prober{rootCAs: pool, now: time.Now}
+	result, ok = pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome, "only so many")
+}
+
+func TestTCPProbeChunkedBodyOfExactlyWant(t *testing.T) {
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 1000)))
+		w.(http.Flusher).Flush()
+	})
+	pr := &prober{rootCAs: pool, now: time.Now}
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 1000, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+}
+
+// eofWithData returns all its data with io.EOF in one read.
+type eofWithData struct{ data []byte }
+
+func (e *eofWithData) Read(p []byte) (int, error) {
+	n := copy(p, e.data)
+	e.data = e.data[n:]
+	return n, io.EOF
+}
+
+func TestReadCountsBytesReturnedWithEOF(t *testing.T) {
+	pr := &prober{now: time.Now}
+	resp := &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(&eofWithData{data: make([]byte, 100)})}
+	dl := pr.read(resp, 100)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, dl.outcome, "want bytes arriving with EOF complete the probe")
+	assert.EqualValues(t, 100, dl.bytes)
+}
+
+func TestRunnersDoNotOverlap(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	store := NewStore()
+	release := make(chan struct{})
+	slow := &directPath{}
+	slow.onDial = func() error {
+		if slow.dials.Load() == 2 {
+			<-release
+		}
+		return nil
+	}
+	newRunner := func(path Path) *Runner {
+		return &Runner{Store: store, Path: func() (Path, bool) { return path, true }, jitter: func() time.Duration { return 0 }, prober: prober{now: time.Now}}
+	}
+	store.Add([]C.ProxylessProbe{probeFor("https://"+ln.Addr().String()+"/a", C.ProxylessProbeNetworkTCP, 5, 10_000)}, time.Now())
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	doneA := make(chan struct{})
+	go func() { newRunner(slow).Run(ctxA); close(doneA) }()
+	require.Eventually(t, func() bool { return slow.dials.Load() == 2 }, 5*time.Second, 10*time.Millisecond, "A's probe is in its dial")
+	cancelA()
+
+	other := &directPath{}
+	ctxB, cancelB := context.WithCancel(t.Context())
+	doneB := make(chan struct{})
+	go func() { newRunner(other).Run(ctxB); close(doneB) }()
+	t.Cleanup(func() { cancelB(); <-doneB })
+	time.Sleep(200 * time.Millisecond)
+	assert.Zero(t, other.dials.Load(), "B can't take a probe while A's is running")
+
+	close(release)
+	<-doneA
+	assert.Empty(t, store.Results(time.Now()), "A records nothing for the probe it was stopped in")
+	require.Eventually(t, func() bool { return other.dials.Load() > 0 }, 5*time.Second, 10*time.Millisecond, "A put it back, and B runs it")
 }

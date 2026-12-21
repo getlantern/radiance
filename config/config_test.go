@@ -417,6 +417,11 @@ func TestHandlerQueuesProxylessProbes(t *testing.T) {
 
 	require.NoError(t, ch.fetchConfig())
 	assert.Equal(t, 1, proxylessprobe.PendingForTest(store), "the fetched probes are queued")
+	raw, err := os.ReadFile(strings.TrimSuffix(ch.configPath, ".json") + "_raw.json")
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"IR"`, "the raw copy is still written")
+	assert.NotContains(t, string(raw), "tok-1", "without the probes' tokens")
+	assert.NotContains(t, string(raw), "example.com/a", "or URLs")
 	cfg, err := ch.GetConfig()
 	require.NoError(t, err)
 	assert.Equal(t, "IR", cfg.Country)

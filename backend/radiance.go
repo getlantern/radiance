@@ -167,9 +167,11 @@ type LocalBackend struct {
 
 	stopSelectionHistoryListener context.CancelFunc
 	selectionHistoryMu           sync.Mutex
-	// stopProxylessProber ends the proxyless prober of the connected tunnel.
-	// Guarded by proxylessProberMu.
+	// stopProxylessProber ends the proxyless prober of the connected tunnel,
+	// and proxylessProberDone is closed once the last prober started has
+	// returned. Guarded by proxylessProberMu.
 	stopProxylessProber context.CancelFunc
+	proxylessProberDone chan struct{}
 	proxylessProberMu   sync.Mutex
 	// stopSelectionRestore ends the periodic restoreSavedSelection of the
 	// connected tunnel and waits for a restore in progress. Guarded by
@@ -1954,13 +1956,27 @@ func (r *LocalBackend) updateProxylessProber(status vpn.VPNStatus) {
 		ctx, cancel := context.WithCancel(r.ctx)
 		r.stopProxylessProber = cancel
 		runner := &proxylessprobe.Runner{Store: proxylessprobe.Default, Path: r.proxylessProbePath}
-		go runner.Run(ctx)
+		r.proxylessProberDone = runAfter(r.proxylessProberDone, func() { runner.Run(ctx) })
 	case vpn.Disconnecting, vpn.Disconnected, vpn.Restarting, vpn.ErrorStatus:
 		if r.stopProxylessProber != nil {
 			r.stopProxylessProber()
 			r.stopProxylessProber = nil
 		}
 	}
+}
+
+// runAfter runs run once prev, if any, is closed, and returns a channel
+// closed when run returns.
+func runAfter(prev <-chan struct{}, run func()) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		run()
+	}()
+	return done
 }
 
 func (r *LocalBackend) proxylessProbePath() (proxylessprobe.Path, bool) {

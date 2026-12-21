@@ -13,6 +13,9 @@ const (
 	maxJitter = 60 * time.Second
 	// defaultPathRetry is how often Run rechecks Path while probes are waiting.
 	defaultPathRetry = time.Minute
+	// takeRetry is how often Run retries take while another runner, ending,
+	// still holds a probe.
+	takeRetry = time.Second
 )
 
 // Runner runs the probes queued in a store, one at a time.
@@ -28,8 +31,8 @@ type Runner struct {
 	prober    prober
 }
 
-// Run runs probes until ctx ends. A probe ended by ctx goes back on the
-// queue unless the queue is full.
+// Run runs probes until ctx ends. A probe ended by ctx goes back on the front
+// of the queue.
 func (r *Runner) Run(ctx context.Context) {
 	if r.prober.now == nil {
 		r.prober.now = time.Now
@@ -66,6 +69,9 @@ func (r *Runner) Run(ctx context.Context) {
 		}
 		p, ok := r.Store.take(r.prober.now())
 		if !ok {
+			if !sleep(ctx, takeRetry) {
+				return
+			}
 			continue
 		}
 		result, ok := r.prober.run(ctx, path, p.probe)

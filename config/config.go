@@ -257,13 +257,20 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 	// Probes are single-use: queued for this fetch only, never stored with the
 	// config or applied again from it.
+	hasProbes := len(cfg.ProxylessProbes) > 0
 	ch.probeStore().Add(cfg.ProxylessProbes, time.Now())
 	cfg.ProxylessProbes = nil
 	services := len(cfg.Options.Services)
 	evaluation := extractEvaluation(&cfg)
 	if len(cfg.Options.Services) == services {
-		if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", resp.raw, fileperm.File); writeErr != nil {
-			ch.logger.Error("writing raw config file", "error", writeErr)
+		raw := resp.raw
+		if hasProbes {
+			raw = withoutProxylessProbes(raw)
+		}
+		if raw != nil {
+			if writeErr := atomicfile.WriteFile(strings.TrimSuffix(ch.configPath, ".json")+"_raw.json", raw, fileperm.File); writeErr != nil {
+				ch.logger.Error("writing raw config file", "error", writeErr)
+			}
 		}
 	}
 	ch.version = resp.configVersion
@@ -276,6 +283,21 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	}
 	ch.logger.Info("Config fetched")
 	return nil
+}
+
+// withoutProxylessProbes returns raw without its proxyless_probes, or nil
+// when raw isn't a JSON object.
+func withoutProxylessProbes(raw []byte) []byte {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	delete(fields, "proxyless_probes")
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func cleanTags(cfg *C.ConfigResponse) {

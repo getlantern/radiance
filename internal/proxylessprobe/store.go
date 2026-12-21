@@ -72,10 +72,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 		s.pending = append(s.pending[:0:0], s.pending[over:]...)
 	}
 	if added {
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
+		s.signalLocked()
 	}
 }
 
@@ -115,12 +112,13 @@ func (s *Store) expireLocked(now time.Time) {
 }
 
 // take removes and returns the oldest fresh probe, marking it running until
-// finish or requeue is called with it.
+// finish or requeue is called with it. It returns false while another probe
+// is running.
 func (s *Store) take(now time.Time) (pendingProbe, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
-	if len(s.pending) == 0 {
+	if s.running != "" || len(s.pending) == 0 {
 		return pendingProbe{}, false
 	}
 	p := s.pending[0]
@@ -134,20 +132,38 @@ func (s *Store) take(now time.Time) (pendingProbe, bool) {
 func (s *Store) finish(p pendingProbe, result *C.ProxylessProbeResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.running = ""
+	s.clearRunningLocked(p)
 	if result != nil {
 		s.results = append(s.results, pendingResult{result: *result, received: p.received})
 	}
 }
 
-// requeue puts the running probe back at the front of the queue, or drops
-// it when the queue is full.
+// requeue puts the running probe back at the front of the queue, dropping
+// the oldest waiting probe when the queue is full.
 func (s *Store) requeue(p pendingProbe) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.running = ""
-	if len(s.pending) < MaxPending {
-		s.pending = append([]pendingProbe{p}, s.pending...)
+	s.clearRunningLocked(p)
+	s.pending = append([]pendingProbe{p}, s.pending...)
+	if len(s.pending) > MaxPending {
+		s.pending = append(s.pending[:1], s.pending[2:]...)
+	}
+	s.signalLocked()
+}
+
+// signalLocked wakes a runner waiting for a probe.
+func (s *Store) signalLocked() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// clearRunningLocked clears the running marker if p holds it, so only the
+// runner that took p can clear it.
+func (s *Store) clearRunningLocked(p pendingProbe) {
+	if s.running == p.probe.Token {
+		s.running = ""
 	}
 }
 

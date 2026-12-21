@@ -91,14 +91,14 @@ func (p *ProxylessProbePath) Lookup(ctx context.Context, host string) ([]netip.A
 }
 
 // ProxylessProbePath returns the connected tunnel's probe outbound, or false
-// when there is none. It doesn't wait for a tunnel that is starting or
-// stopping.
+// when there is none or a user server holds its tag. It doesn't wait for a
+// tunnel that is starting or stopping.
 func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	if !c.mu.TryRLock() {
 		return nil, false
 	}
 	defer c.mu.RUnlock()
-	if c.tunnel == nil || c.Status() != Connected {
+	if c.tunnel == nil || !c.tunnel.manageProbe || c.Status() != Connected {
 		return nil, false
 	}
 	out := c.tunnel.liveOutbound(ProxylessProbeTag)

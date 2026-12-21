@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
@@ -311,4 +313,16 @@ func TestProxylessProberFollowsTheTunnel(t *testing.T) {
 	}
 	r.updateProxylessProber(vpn.Connecting)
 	assert.Nil(t, r.stopProxylessProber, "only a connected tunnel starts it")
+}
+
+func TestRunAfterWaitsForThePreviousProber(t *testing.T) {
+	prev := make(chan struct{})
+	var ran atomic.Bool
+	done := runAfter(prev, func() { ran.Store(true) })
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, ran.Load(), "a replacement waits for the prober it replaces")
+	close(prev)
+	<-done
+	assert.True(t, ran.Load())
+	<-runAfter(nil, func() {})
 }

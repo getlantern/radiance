@@ -27,6 +27,9 @@ const (
 	warmUpTimeout = 60 * time.Second
 	// maxBytes is the server's bound on a probe's download.
 	maxBytes = 4 << 20
+	// max1xxResponses bounds the informational responses skipped before the
+	// final one, as quic-go's HTTP/3 client does.
+	max1xxResponses = 5
 )
 
 // Path is the proxyless path probes run through.
@@ -155,6 +158,9 @@ func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int6
 		return download{outcome: C.ProxylessProbeOutcomeDialFailed}
 	}
 	defer conn.Close()
+	// Ending ctx unblocks every read and write on the connection.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	tlsConn := tls.Client(conn, pr.tlsConfig(host, "http/1.1"))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return download{outcome: handshakeOutcome(ctx, err, isTimeout)}
@@ -169,12 +175,31 @@ func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int6
 	if err := req.Write(tlsConn); err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	resp, err := readFinalResponse(bufio.NewReader(tlsConn), req)
 	if err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
-	defer resp.Body.Close()
-	return pr.read(resp, want)
+	dl := pr.read(resp, want)
+	// Closing the socket first stops the body's Close draining past want.
+	_ = conn.Close()
+	_ = resp.Body.Close()
+	return dl
+}
+
+// readFinalResponse reads the response to req from br, skipping
+// informational responses other than 101, and fails after max1xxResponses of
+// them.
+func readFinalResponse(br *bufio.Reader, req *http.Request) (*http.Response, error) {
+	for range max1xxResponses + 1 {
+		resp, err := http.ReadResponse(br, req)
+		if err != nil {
+			return nil, fmt.Errorf("reading response: %w", err)
+		}
+		if resp.StatusCode < 100 || resp.StatusCode > 199 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, nil
+		}
+	}
+	return nil, errors.New("too many informational responses")
 }
 
 func newRequest(ctx context.Context, u *url.URL) (*http.Request, error) {
@@ -197,13 +222,17 @@ func (pr *prober) read(resp *http.Response, want int64) download {
 		return dl
 	}
 	buf := make([]byte, 32<<10)
-	for dl.bytes < want {
+	for {
 		n, err := resp.Body.Read(buf[:min(int64(len(buf)), want-dl.bytes)])
 		if n > 0 {
 			if dl.firstByte.IsZero() {
 				dl.firstByte = pr.now()
 			}
 			dl.bytes += int64(n)
+		}
+		if dl.bytes >= want {
+			dl.outcome = C.ProxylessProbeOutcomeCompleted
+			return dl
 		}
 		if errors.Is(err, io.EOF) {
 			if resp.ContentLength >= 0 && dl.bytes == resp.ContentLength {
@@ -215,8 +244,6 @@ func (pr *prober) read(resp *http.Response, want int64) download {
 			return dl
 		}
 	}
-	dl.outcome = C.ProxylessProbeOutcomeCompleted
-	return dl
 }
 
 func isTimeout(err error) bool {
