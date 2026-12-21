@@ -4,7 +4,7 @@ go 1.26.12
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.7
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.9
 
 // v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
 // sets for ech.outer_server_name; lantern.5 above does not build without it.
@@ -19,9 +19,14 @@ replace github.com/sagernet/sing-quic => github.com/getlantern/sing-quic v0.7.1-
 // an upstream release includes it.
 replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209132750-fc6505c7aee1
 
-// v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
-// buffers per ss2022 connection for its whole life, even while idle.
-replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.4
+// v0.2.8 plus pooled shadowaead chunk buffers (upstream holds two ~64 KB
+// buffers per ss2022 connection for its whole life, even while idle) and a
+// locked per-session XChaCha20 nonce reader. sing-box-minimal v1.14.2-lantern.9
+// builds the Shadowsocks outbound on it rather than sing-shadowsocks2, whose
+// 2022 UDP client reuses nonces when written from several goroutines; lantern.7's
+// client matches sing-shadowsocks2's on the wire. Repeated from lantern-box, as
+// replaces aren't inherited.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.7
 
 // replace github.com/sagernet/wireguard-go => github.com/getlantern/wireguard-go v0.0.1-beta.7.0.20251208214020-d78e69f1eff4
 
@@ -382,7 +387,6 @@ require (
 	github.com/sagernet/sing-mux v0.3.8 // indirect
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99 // indirect
 	github.com/sagernet/sing-shadowsocks v0.2.8 // indirect
-	github.com/sagernet/sing-shadowsocks2 v0.2.1 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.1 // indirect
 	github.com/sagernet/sing-tun v0.9.6-0.20260924001923-ddaa4ca25e3b
 	github.com/sagernet/sing-vmess v0.2.9-0.20260929152519-9b95ab8c9478 // indirect
