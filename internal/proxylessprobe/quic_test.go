@@ -1,0 +1,132 @@
+//go:build !ios
+
+package proxylessprobe
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	C "github.com/getlantern/common"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newH3Server serves handler over HTTP/3 on 127.0.0.1 with httptest's
+// certificate, and returns its port and a pool trusting it.
+func newH3Server(t *testing.T, handler http.HandlerFunc) (int, *httptest.Server) {
+	t.Helper()
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(certSrv.Close)
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	srv := &http3.Server{
+		Handler:   handler,
+		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: certSrv.TLS.Certificates}),
+	}
+	go func() { _ = srv.Serve(conn) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = conn.Close() })
+	return conn.LocalAddr().(*net.UDPAddr).Port, certSrv
+}
+
+func TestQUICProbeCompleted(t *testing.T) {
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 200_000)))
+	})
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.EqualValues(t, 100_000, result.Bytes)
+}
+
+func TestQUICProbeStalled(t *testing.T) {
+	release := make(chan struct{})
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 1000)))
+		w.(http.Flusher).Flush()
+		<-release
+	})
+	// Registered after the server, so it runs before the server closes and the
+	// handler returns.
+	t.Cleanup(func() { close(release) })
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 700))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
+	assert.EqualValues(t, 1000, result.Bytes)
+}
+
+func TestQUICProbeHandshakeFailed(t *testing.T) {
+	port, _ := newH3Server(t, func(http.ResponseWriter, *http.Request) {})
+	// No root trusts the server's certificate.
+	pr := &prober{rootCAs: x509.NewCertPool(), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeFailed, result.Outcome)
+}
+
+func TestQUICProbeNoUDPPath(t *testing.T) {
+	// A socket that swallows every datagram, as a censor dropping UDP does.
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { sink.Close() })
+	pr := &prober{now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(sink.LocalAddr().(*net.UDPAddr).Port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 500))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeDialFailed, result.Outcome)
+}
+
+func TestQUICProbeTTFBIsTheFirstResponseByte(t *testing.T) {
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Length", "5")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write([]byte("hello"))
+	})
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100)
+	assert.Less(t, result.TTFBMs, 400, "a delayed body doesn't move the first byte")
+
+	result, ok = pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 300))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100, "headers before a stalled body still time the first byte")
+}
+
+func TestQUICProbeCountsTransferredBytes(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(strings.Repeat("compressible ", 10_000)))
+	require.NoError(t, zw.Close())
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(gz.Len()))
+		_, _ = w.Write(gz.Bytes())
+	})
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 1<<20, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "a whole gzip body smaller than bytes completes at its Content-Length")
+	assert.EqualValues(t, gz.Len(), result.Bytes, "counting the bytes transferred, not the decompressed ones")
+}

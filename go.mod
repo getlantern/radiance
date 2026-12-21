@@ -86,7 +86,7 @@ require (
 	github.com/alexflint/go-arg v1.6.1
 	github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
-	github.com/getlantern/common v1.2.1-0.20261210233050-4491e8abbdb4
+	github.com/getlantern/common v1.2.1-0.20261220144552-41504105047a
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/glamour v0.0.0-20261218181610-ee2c52df8092
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
@@ -105,6 +105,7 @@ require (
 	github.com/knadh/koanf/providers/rawbytes v1.0.0
 	github.com/knadh/koanf/v2 v2.3.0
 	github.com/pion/transport/v5 v5.1.1
+	github.com/quic-go/quic-go v0.62.0
 	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/stretchr/testify v1.12.1
@@ -260,7 +261,6 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pkg/sftp v1.13.10 // indirect
 	github.com/protolambda/ctxlock v0.1.0 // indirect
-	github.com/quic-go/quic-go v0.62.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/refraction-networking/water v0.7.1-alpha // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect

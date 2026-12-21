@@ -39,6 +39,7 @@ import (
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
 	"github.com/getlantern/radiance/internal/localproxy"
+	"github.com/getlantern/radiance/internal/proxylessprobe"
 	"github.com/getlantern/radiance/issue"
 	"github.com/getlantern/radiance/kindling"
 	"github.com/getlantern/radiance/log"
@@ -166,6 +167,12 @@ type LocalBackend struct {
 
 	stopSelectionHistoryListener context.CancelFunc
 	selectionHistoryMu           sync.Mutex
+	// stopProxylessProber ends the proxyless prober of the connected tunnel,
+	// and proxylessProberDone is closed once the last prober started has
+	// returned. Guarded by proxylessProberMu.
+	stopProxylessProber context.CancelFunc
+	proxylessProberDone chan struct{}
+	proxylessProberMu   sync.Mutex
 	// stopSelectionRestore ends the periodic restoreSavedSelection of the
 	// connected tunnel and waits for a restore in progress. Guarded by
 	// selectionRestoreMu.
@@ -818,6 +825,11 @@ func nonSelectableOutboundsFromConfig(cfg *config.Config) servers.ServerList {
 		out = vpn.WithProxylessDefaults(out, proxylessPerSiteSites(cfg))
 		srvs = append(srvs, &servers.Server{Tag: out.Tag, Type: out.Type, IsLantern: true, Options: out})
 	}
+	// Listed so a config update rebuilds the probe outbound, or removes it
+	// when the config has no proxyless outbound to build it from.
+	if probe, ok := vpn.ConfigProxylessProbeOutbound(cfg.Options, proxylessPerSiteSites(cfg)); ok {
+		srvs = append(srvs, &servers.Server{Tag: probe.Tag, Type: probe.Type, IsLantern: true, Options: probe})
+	}
 	return servers.ServerList{Servers: srvs}
 }
 
@@ -885,6 +897,9 @@ func (r *LocalBackend) startVPNStatusListeners() {
 	})
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
 		r.updateSelectionHistoryListener(evt.Status)
+	})
+	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
+		r.updateProxylessProber(evt.Status)
 	})
 	events.SubscribeContext(r.ctx, func(vpn.ExhaustionEvent) {
 		r.refetchOnExhaustion()
@@ -1927,6 +1942,50 @@ func (r *LocalBackend) clearSelectedIfMissingLocked() {
 }
 
 const selectionHistoryFlushInterval = 5 * time.Second
+
+// updateProxylessProber runs the queued proxyless probes while the tunnel is
+// connected, stopping them as soon as it starts to go down or restart.
+func (r *LocalBackend) updateProxylessProber(status vpn.VPNStatus) {
+	r.proxylessProberMu.Lock()
+	defer r.proxylessProberMu.Unlock()
+	switch status {
+	case vpn.Connected:
+		if r.stopProxylessProber != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(r.ctx)
+		r.stopProxylessProber = cancel
+		runner := &proxylessprobe.Runner{Store: proxylessprobe.Default, Path: r.proxylessProbePath}
+		r.proxylessProberDone = runAfter(r.proxylessProberDone, func() { runner.Run(ctx) })
+	case vpn.Disconnecting, vpn.Disconnected, vpn.Restarting, vpn.ErrorStatus:
+		if r.stopProxylessProber != nil {
+			r.stopProxylessProber()
+			r.stopProxylessProber = nil
+		}
+	}
+}
+
+// runAfter runs run once prev, if any, is closed, and returns a channel
+// closed when run returns.
+func runAfter(prev <-chan struct{}, run func()) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		run()
+	}()
+	return done
+}
+
+func (r *LocalBackend) proxylessProbePath() (proxylessprobe.Path, bool) {
+	path, ok := r.vpnClient.ProxylessProbePath()
+	if !ok {
+		return nil, false
+	}
+	return path, true
+}
 
 func (r *LocalBackend) updateSelectionHistoryListener(status vpn.VPNStatus) {
 	r.selectionHistoryMu.Lock()
