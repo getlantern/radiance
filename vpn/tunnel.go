@@ -85,6 +85,10 @@ type tunnel struct {
 	injector *clientcontext.Injector
 
 	initialLanternTags []string
+	// proxylessServerOff is set when the tunnel was built while the server's
+	// proxyless flag was off; its hedge then stays off (see
+	// ProxylessOptions.ServerEnabled).
+	proxylessServerOff bool
 	// initialNonSelectable is the config's non-selectable tags at connect. It seeds
 	// nonSelectableTags so an outbound dropped before the first reconcile is still
 	// torn down rather than left dialable.

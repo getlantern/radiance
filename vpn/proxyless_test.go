@@ -447,3 +447,28 @@ func TestProxylessOptionsSanitizeServerValues(t *testing.T) {
 	_, _, err := buildOptions(bOptions)
 	require.NoError(t, err, "a bad rate from the server doesn't stop the tunnel building")
 }
+
+// TestProxylessHedgeBuiltWithServerOffStaysOff checks that a hedge built
+// while the server's flag was off, which came without the route rules the
+// server sends with it on, stays off when switched on later, by a poll or at
+// start, until the next tunnel. Off always applies, and a
+// tunnel built with the flag on switches freely.
+func TestProxylessHedgeBuiltWithServerOffStaysOff(t *testing.T) {
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	for _, tc := range []struct {
+		opts      *ProxylessOptions
+		canSwitch bool
+	}{
+		{&ProxylessOptions{ServerEnabled: false}, false},
+		{&ProxylessOptions{ServerEnabled: true}, true},
+		{nil, true},
+	} {
+		tun := c.newTunnel(BoxOptions{Proxyless: tc.opts}, AutoSelectTag)
+		hedge := &switchStub{}
+		tun.outboundMgr = stubOutboundManager{outbounds: map[string]adapter.Outbound{ProxylessHedgeTag: hedge}}
+		require.NoError(t, tun.setProxylessEnabled(true))
+		assert.Equal(t, tc.canSwitch, hedge.enabled.Load(), "opts=%+v", tc.opts)
+		require.NoError(t, tun.setProxylessEnabled(false))
+		assert.False(t, hedge.enabled.Load())
+	}
+}
