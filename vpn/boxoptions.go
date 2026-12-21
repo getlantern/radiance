@@ -61,7 +61,7 @@ var (
 
 const blockOutboundTag = "block"
 
-var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", blockOutboundTag, ProxylessTag, ProxylessHedgeTag}
+var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", blockOutboundTag, ProxylessTag, ProxylessHedgeTag, ProxylessProbeTag}
 
 func ReservedTags() []string {
 	return slices.Clone(reservedTags)
@@ -410,7 +410,7 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	}
 	// After the merge, so neither the probe outbound nor the hedge is among
 	// the selectable tags.
-	if probe, ok := ProxylessProbeOutbound(opts.Outbounds); ok {
+	if probe, ok := ProxylessProbeOutbound(opts.Outbounds, opts.Endpoints); ok {
 		opts.Outbounds = append(opts.Outbounds, probe)
 	}
 	hedged := bOptions.Proxyless != nil && addProxylessHedge(&opts, bOptions.Proxyless)

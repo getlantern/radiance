@@ -825,7 +825,7 @@ func nonSelectableOutboundsFromConfig(cfg *config.Config) servers.ServerList {
 	}
 	// Listed so a config update rebuilds the probe outbound, or removes it
 	// when the config has no proxyless outbound to build it from.
-	if probe, ok := vpn.ConfigProxylessProbeOutbound(cfg.Options.Outbounds, proxylessPerSiteSites(cfg)); ok {
+	if probe, ok := vpn.ConfigProxylessProbeOutbound(cfg.Options, proxylessPerSiteSites(cfg)); ok {
 		srvs = append(srvs, &servers.Server{Tag: probe.Tag, Type: probe.Type, IsLantern: true, Options: probe})
 	}
 	return servers.ServerList{Servers: srvs}
@@ -1942,7 +1942,7 @@ func (r *LocalBackend) clearSelectedIfMissingLocked() {
 const selectionHistoryFlushInterval = 5 * time.Second
 
 // updateProxylessProber runs the queued proxyless probes while the tunnel is
-// connected.
+// connected, stopping them as soon as it starts to go down or restart.
 func (r *LocalBackend) updateProxylessProber(status vpn.VPNStatus) {
 	r.proxylessProberMu.Lock()
 	defer r.proxylessProberMu.Unlock()
@@ -1955,7 +1955,7 @@ func (r *LocalBackend) updateProxylessProber(status vpn.VPNStatus) {
 		r.stopProxylessProber = cancel
 		runner := &proxylessprobe.Runner{Store: proxylessprobe.Default, Path: r.proxylessProbePath}
 		go runner.Run(ctx)
-	case vpn.Disconnected, vpn.ErrorStatus:
+	case vpn.Disconnecting, vpn.Disconnected, vpn.Restarting, vpn.ErrorStatus:
 		if r.stopProxylessProber != nil {
 			r.stopProxylessProber()
 			r.stopProxylessProber = nil

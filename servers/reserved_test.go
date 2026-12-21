@@ -112,3 +112,12 @@ func TestRemoveServersReportsRemovalsWhenTheSaveFails(t *testing.T) {
 	_, held := mgr.GetServerByTag("a")
 	assert.False(t, held)
 }
+
+func TestProxylessProbeTagReserved(t *testing.T) {
+	mgr, err := NewManager(t.TempDir(), log.NoOpLogger())
+	require.NoError(t, err)
+	require.ErrorIs(t, mgr.AddServers(ServerList{Servers: []*Server{socksServer("proxyless-probe", false)}}, false), ErrReservedTag)
+	endpoint := &Server{Tag: "proxyless-probe", Type: "wireguard", Options: option.Endpoint{Tag: "proxyless-probe", Type: "wireguard"}}
+	require.ErrorIs(t, mgr.AddServers(ServerList{Servers: []*Server{endpoint}}, false), ErrReservedTag, "an endpoint too")
+	assert.Empty(t, mgr.AllServers())
+}

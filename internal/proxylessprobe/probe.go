@@ -22,6 +22,9 @@ import (
 const (
 	defaultTimeout = 15 * time.Second
 	maxTimeout     = 60 * time.Second
+	// warmUpTimeout bounds the first dial over a path, which runs the
+	// smart dialer's strategy search, several tests of up to 5s each.
+	warmUpTimeout = 60 * time.Second
 	// maxBytes is the server's bound on a probe's download.
 	maxBytes = 4 << 20
 )
@@ -39,23 +42,48 @@ type Path interface {
 type prober struct {
 	rootCAs *x509.CertPool
 	now     func() time.Time
+	// warmed is the identity of the last path warmUp succeeded over, or nil.
+	warmed any
+}
+
+// pathIdentity returns a comparable value that is equal for Paths over the
+// same outbound: path's Identity() if it has one, else path itself.
+func pathIdentity(path Path) any {
+	if p, ok := path.(interface{ Identity() any }); ok {
+		return p.Identity()
+	}
+	return path
 }
 
 // run runs p through path and returns its result, or false when p can't be
 // run or ctx, rather than p's own timeout, ended it.
 func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe) (C.ProxylessProbeResult, bool) {
-	start := pr.now()
 	result := C.ProxylessProbeResult{Token: p.Token}
 	u, err := url.Parse(p.URL)
 	if err != nil || u.Hostname() == "" {
 		return result, false
 	}
+	if p.Network == C.ProxylessProbeNetworkTCP && pr.warmed != pathIdentity(path) {
+		warmStart := pr.now()
+		if err := pr.warmUp(ctx, path, u); err != nil {
+			if ctx.Err() != nil {
+				return result, false
+			}
+			result.Outcome = C.ProxylessProbeOutcomeDialFailed
+			result.DurationMs = int(pr.now().Sub(warmStart).Milliseconds())
+			return result, true
+		}
+	}
+	start := pr.now()
 	timeout := time.Duration(p.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
 	timeout = min(timeout, maxTimeout)
-	want := int64(min(max(p.Bytes, 1), maxBytes))
+	want := int64(p.Bytes)
+	if want <= 0 || want > maxBytes {
+		want = maxBytes
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -107,6 +135,19 @@ func port(u *url.URL) uint16 {
 	return 443
 }
 
+// warmUp dials u's host through path and, on success, records path as
+// warmed, so the path's strategy search runs outside a probe's timeout.
+func (pr *prober) warmUp(ctx context.Context, path Path, u *url.URL) error {
+	ctx, cancel := context.WithTimeout(ctx, warmUpTimeout)
+	defer cancel()
+	conn, err := path.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(u.Hostname(), port(u)))
+	if err != nil {
+		return fmt.Errorf("warming up the path: %w", err)
+	}
+	pr.warmed = pathIdentity(path)
+	return conn.Close()
+}
+
 func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int64) download {
 	host := u.Hostname()
 	conn, err := path.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(host, port(u)))
@@ -133,7 +174,7 @@ func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int6
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
 	defer resp.Body.Close()
-	return pr.read(resp.Body, want)
+	return pr.read(resp, want)
 }
 
 func newRequest(ctx context.Context, u *url.URL) (*http.Request, error) {
@@ -147,13 +188,17 @@ func newRequest(ctx context.Context, u *url.URL) (*http.Request, error) {
 	return req, nil
 }
 
-// read reads body until want bytes, its end, or an error. Reaching either of
-// the first two completes the probe.
-func (pr *prober) read(body io.Reader, want int64) download {
+// read reads a 2xx resp's body up to want bytes. The probe completes at want
+// bytes or at an end matching resp's Content-Length; a non-2xx status, an
+// error, or any other end stalls it.
+func (pr *prober) read(resp *http.Response, want int64) download {
 	dl := download{outcome: C.ProxylessProbeOutcomeStalled}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return dl
+	}
 	buf := make([]byte, 32<<10)
 	for dl.bytes < want {
-		n, err := body.Read(buf[:min(int64(len(buf)), want-dl.bytes)])
+		n, err := resp.Body.Read(buf[:min(int64(len(buf)), want-dl.bytes)])
 		if n > 0 {
 			if dl.firstByte.IsZero() {
 				dl.firstByte = pr.now()
@@ -161,7 +206,10 @@ func (pr *prober) read(body io.Reader, want int64) download {
 			dl.bytes += int64(n)
 		}
 		if errors.Is(err, io.EOF) {
-			break
+			if resp.ContentLength >= 0 && dl.bytes == resp.ContentLength {
+				dl.outcome = C.ProxylessProbeOutcomeCompleted
+			}
+			return dl
 		}
 		if err != nil {
 			return dl

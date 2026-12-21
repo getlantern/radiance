@@ -165,7 +165,8 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		dataPath:             boxOptions.BasePath,
 		selectionHistorySeed: boxOptions.SelectionHistorySeed,
 		initialLanternTags:   boxOptions.LanternServerTags,
-		initialNonSelectable: append(slices.Clone(boxOptions.NonSelectableOutbounds), ProxylessProbeTag),
+		initialNonSelectable: boxOptions.NonSelectableOutbounds,
+		manageProbe:          !hasProbeTag(boxOptions.Options.Outbounds, boxOptions.Options.Endpoints),
 		initialServerDetours: boxOptions.ServerDetours,
 		initialMode:          initialMode,
 		portalMasquerade:     boxOptions.reverseMasquerade,
@@ -174,6 +175,9 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		usage:                c.usage,
 		staleSource:          &c.staleSource,
 		proxylessServerOff:   boxOptions.Proxyless != nil && !boxOptions.Proxyless.ServerEnabled,
+	}
+	if t.manageProbe {
+		t.initialNonSelectable = append(slices.Clone(t.initialNonSelectable), ProxylessProbeTag)
 	}
 	t.restartForStaleSource = c.staleSourceRestart(t)
 	if friend, ok := ParsePersonalProxySelection(boxOptions.InitialServer); ok {

@@ -43,7 +43,7 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, u *url.URL, want int
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
 	defer resp.Body.Close()
-	return pr.read(resp.Body, want)
+	return pr.read(resp, want)
 }
 
 // quicTimedOut reports whether err means no answer came back over UDP at all.

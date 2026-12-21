@@ -24,10 +24,23 @@ import (
 type directPath struct {
 	dialErr error
 	dials   atomic.Int32
+	// firstDialDelay delays the first dial, as a strategy search does.
+	firstDialDelay time.Duration
+	// onDial, if set, runs before each dial and can fail it.
+	onDial func() error
 }
 
 func (d *directPath) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
-	d.dials.Add(1)
+	if d.dials.Add(1) == 1 && d.firstDialDelay > 0 {
+		if !sleep(ctx, d.firstDialDelay) {
+			return nil, ctx.Err()
+		}
+	}
+	if d.onDial != nil {
+		if err := d.onDial(); err != nil {
+			return nil, err
+		}
+	}
 	if d.dialErr != nil {
 		return nil, d.dialErr
 	}
@@ -66,6 +79,7 @@ func probeFor(url, network string, bytes, timeoutMs int) C.ProxylessProbe {
 
 func TestTCPProbeCompleted(t *testing.T) {
 	srv, pool := newTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100000")
 		_, _ = w.Write([]byte(strings.Repeat("x", 100_000)))
 	})
 	pr := &prober{rootCAs: pool, now: time.Now}
@@ -79,8 +93,81 @@ func TestTCPProbeCompleted(t *testing.T) {
 
 	result, ok = pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/asset.js", C.ProxylessProbeNetworkTCP, 1<<22, 5000))
 	require.True(t, ok)
-	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "a body shorter than bytes completes at its end")
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "a whole asset smaller than bytes completes at its declared end")
 	assert.EqualValues(t, 100_000, result.Bytes)
+
+	result, ok = pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/asset.js", C.ProxylessProbeNetworkTCP, 0, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.EqualValues(t, 100_000, result.Bytes, "bytes 0 means the whole body, up to the 4 MiB bound")
+}
+
+func TestTCPProbeNotCompleted(t *testing.T) {
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		case "/forbidden":
+			w.Header().Set("Content-Length", "9")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden"))
+		case "/short":
+			conn, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("x", 500))
+			_ = rw.Flush()
+			_ = conn.Close()
+		case "/unsized":
+			conn, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + strings.Repeat("x", 500))
+			_ = rw.Flush()
+			_ = conn.Close()
+		}
+	})
+	pr := &prober{rootCAs: pool, now: time.Now}
+	for path, why := range map[string]string{
+		"/redirect":  "a 3xx isn't the asset",
+		"/forbidden": "nor is a 403",
+		"/short":     "a body ending before its Content-Length",
+		"/unsized":   "a body ending early with no length to say it is whole",
+	} {
+		result, ok := pr.run(t.Context(), &directPath{}, probeFor(srv.URL+path, C.ProxylessProbeNetworkTCP, 4096, 5000))
+		require.True(t, ok, path)
+		assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome, why)
+	}
+}
+
+func TestTCPProbeWarmsUpThePath(t *testing.T) {
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "5")
+		_, _ = w.Write([]byte("hello"))
+	})
+	pr := &prober{rootCAs: pool, now: time.Now}
+	path := &directPath{firstDialDelay: 500 * time.Millisecond}
+
+	result, ok := pr.run(t.Context(), path, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 300))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "the slow first dial runs outside the probe's timeout")
+	assert.Less(t, result.DurationMs, 400, "and outside its clock")
+	assert.EqualValues(t, 2, path.dials.Load(), "a warm-up dial, then the probe's")
+
+	_, ok = pr.run(t.Context(), path, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 300))
+	require.True(t, ok)
+	assert.EqualValues(t, 3, path.dials.Load(), "a warmed path isn't warmed again")
+
+	other := &directPath{}
+	_, ok = pr.run(t.Context(), other, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 300))
+	require.True(t, ok)
+	assert.EqualValues(t, 2, other.dials.Load(), "a new path is")
+
+	result, ok = (&prober{now: time.Now}).run(t.Context(), &directPath{dialErr: errors.New("no strategy works")}, probeFor(srv.URL+"/a", C.ProxylessProbeNetworkTCP, 5, 300))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeDialFailed, result.Outcome, "a failed warm-up is a failed dial")
 }
 
 func TestTCPProbeStalled(t *testing.T) {
@@ -201,6 +288,31 @@ func TestRunnerRunsQueuedProbes(t *testing.T) {
 	assert.Empty(t, pendingTokens(store))
 }
 
+func TestRunnerRequeuesAProbeFailedByTeardown(t *testing.T) {
+	store := NewStore()
+	var gone atomic.Bool
+	path := &directPath{}
+	path.onDial = func() error {
+		gone.Store(true)
+		return errors.New("outbound closed")
+	}
+	r := &Runner{
+		Store:     store,
+		Path:      func() (Path, bool) { return path, !gone.Load() },
+		jitter:    func() time.Duration { return 0 },
+		pathRetry: time.Hour,
+		prober:    prober{now: time.Now},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	store.Add([]C.ProxylessProbe{probeFor("https://example.com/a", C.ProxylessProbeNetworkTCP, 5, 1000)}, time.Now())
+
+	require.Eventually(t, func() bool { return path.dials.Load() == 1 && len(pendingTokens(store)) == 1 }, 5*time.Second, 10*time.Millisecond)
+	assert.Empty(t, store.Results(time.Now()), "a failure over a path that went away says nothing about it")
+}
+
 func TestRunnerRequeuesOnDisconnect(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -217,7 +329,8 @@ func TestRunnerRequeuesOnDisconnect(t *testing.T) {
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	store.Add([]C.ProxylessProbe{probeFor("https://"+ln.Addr().String()+"/a", C.ProxylessProbeNetworkTCP, 5, 10000)}, time.Now())
-	require.Eventually(t, func() bool { return path.dials.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	// The warm-up dial, then the probe's, which hangs in its handshake.
+	require.Eventually(t, func() bool { return path.dials.Load() == 2 }, 5*time.Second, 10*time.Millisecond)
 	cancel()
 	<-done
 	assert.Equal(t, []string{"tok"}, pendingTokens(store), "the interrupted probe runs again on the next connect")

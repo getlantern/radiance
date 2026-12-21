@@ -303,10 +303,12 @@ func TestProxylessProberFollowsTheTunnel(t *testing.T) {
 	stop := r.stopProxylessProber
 	r.updateProxylessProber(vpn.Connected)
 	assert.Equal(t, fmt.Sprintf("%p", stop), fmt.Sprintf("%p", r.stopProxylessProber), "once")
-	r.updateProxylessProber(vpn.Restarting)
-	assert.NotNil(t, r.stopProxylessProber, "a restart keeps it")
-	r.updateProxylessProber(vpn.Disconnected)
-	assert.Nil(t, r.stopProxylessProber, "disconnecting stops it")
-	r.updateProxylessProber(vpn.ErrorStatus)
-	assert.Nil(t, r.stopProxylessProber)
+	for _, status := range []vpn.VPNStatus{vpn.Disconnecting, vpn.Disconnected, vpn.Restarting, vpn.ErrorStatus} {
+		r.updateProxylessProber(vpn.Connected)
+		require.NotNil(t, r.stopProxylessProber)
+		r.updateProxylessProber(status)
+		assert.Nil(t, r.stopProxylessProber, "%s stops it", status)
+	}
+	r.updateProxylessProber(vpn.Connecting)
+	assert.Nil(t, r.stopProxylessProber, "only a connected tunnel starts it")
 }

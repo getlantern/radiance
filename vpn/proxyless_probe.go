@@ -25,13 +25,14 @@ const (
 // ProxylessProbeOutbound returns the probe outbound, a copy of the ProxylessTag
 // outline outbound (or ProxylessRuleSetTag when that is absent) with per-site
 // searches off and proxylessUDP as its UDP transport if it has none. It
-// reports false when there is no source or an outbound already has
-// ProxylessProbeTag.
-func ProxylessProbeOutbound(outbounds []O.Outbound) (O.Outbound, bool) {
-	if slices.ContainsFunc(outbounds, func(o O.Outbound) bool { return o.Tag == ProxylessProbeTag }) {
+// reports false when there is no source or when an outbound or endpoint
+// already has ProxylessProbeTag.
+func ProxylessProbeOutbound(outbounds []O.Outbound, endpoints []O.Endpoint) (O.Outbound, bool) {
+	if hasProbeTag(outbounds, endpoints) {
 		return O.Outbound{}, false
 	}
 	var src *lbO.OutboundOutlineOptions
+	// Probe results reflect the chosen source's dial strategy.
 	for _, tag := range []string{ProxylessTag, ProxylessRuleSetTag} {
 		i := slices.IndexFunc(outbounds, func(o O.Outbound) bool { return o.Tag == tag && o.Type == lbC.TypeOutline })
 		if i < 0 {
@@ -56,21 +57,32 @@ func ProxylessProbeOutbound(outbounds []O.Outbound) (O.Outbound, bool) {
 	return O.Outbound{Type: lbC.TypeOutline, Tag: ProxylessProbeTag, Options: &probe}, true
 }
 
+func hasProbeTag(outbounds []O.Outbound, endpoints []O.Endpoint) bool {
+	return slices.ContainsFunc(outbounds, func(o O.Outbound) bool { return o.Tag == ProxylessProbeTag }) ||
+		slices.ContainsFunc(endpoints, func(e O.Endpoint) bool { return e.Tag == ProxylessProbeTag })
+}
+
 // ConfigProxylessProbeOutbound returns the probe outbound a tunnel builds
-// from a config's outbounds and per-site sites, for a config update to
+// from a config's options and per-site sites, for a config update to
 // reconcile against.
-func ConfigProxylessProbeOutbound(outbounds []O.Outbound, perSiteSites []string) (O.Outbound, bool) {
-	defaulted := make([]O.Outbound, len(outbounds))
-	for i, out := range outbounds {
+func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.Outbound, bool) {
+	defaulted := make([]O.Outbound, len(options.Outbounds))
+	for i, out := range options.Outbounds {
 		defaulted[i] = WithProxylessDefaults(out, perSiteSites)
 	}
-	return ProxylessProbeOutbound(defaulted)
+	return ProxylessProbeOutbound(defaulted, options.Endpoints)
 }
 
 // ProxylessProbePath is the running tunnel's probe outbound and DNS router.
 type ProxylessProbePath struct {
 	adapter.Outbound
 	dns adapter.DNSRouter
+}
+
+// Identity returns the probe outbound, so a tunnel restart or a config
+// update, which replaces it, changes the identity.
+func (p *ProxylessProbePath) Identity() any {
+	return p.Outbound
 }
 
 // Lookup resolves host with the tunnel's DNS router.

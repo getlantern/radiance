@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"time"
+
+	C "github.com/getlantern/common"
 )
 
 const (
@@ -68,7 +70,8 @@ func (r *Runner) Run(ctx context.Context) {
 		}
 		result, ok := r.prober.run(ctx, path, p.probe)
 		switch {
-		case ctx.Err() != nil:
+		// A failure over a path that has since gone says nothing about that path.
+		case ctx.Err() != nil, ok && result.Outcome != C.ProxylessProbeOutcomeCompleted && r.pathChanged(path):
 			r.Store.requeue(p)
 		case !ok:
 			r.Store.finish(p, nil)
@@ -77,6 +80,13 @@ func (r *Runner) Run(ctx context.Context) {
 			r.Store.finish(p, &result)
 		}
 	}
+}
+
+// pathChanged reports whether the runner no longer has a path, or has one
+// with a different identity from path.
+func (r *Runner) pathChanged(path Path) bool {
+	now, ok := r.Path()
+	return !ok || pathIdentity(now) != pathIdentity(path)
 }
 
 func (r *Runner) hasPending() bool {
