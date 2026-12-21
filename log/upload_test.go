@@ -84,7 +84,7 @@ func TestTeeUploadsOnlyWhileHandlerSet(t *testing.T) {
 func TestRootHandlerUploads(t *testing.T) {
 	t.Cleanup(func() { SetUploadHandler(nil) })
 	var local bytes.Buffer
-	logger := slog.New(newRootHandler(&local, slog.LevelInfo))
+	logger := slog.New(newRootHandler(&local, slog.LevelInfo, true))
 	sink := newRecordingHandler()
 	SetUploadHandler(sink)
 
@@ -96,11 +96,10 @@ func TestRootHandlerUploads(t *testing.T) {
 	assert.Contains(t, local.String(), "uploaded")
 }
 
-func TestStagingRedactsOnlyUploads(t *testing.T) {
-	t.Setenv("RADIANCE_ENV", "staging")
+func TestUnredactedBuildRedactsOnlyUploads(t *testing.T) {
 	t.Cleanup(func() { SetUploadHandler(nil) })
 	var local bytes.Buffer
-	logger := slog.New(newRootHandler(&local, slog.LevelInfo))
+	logger := slog.New(newRootHandler(&local, slog.LevelInfo, false))
 	sink := newRecordingHandler()
 	SetUploadHandler(sink)
 
@@ -122,7 +121,7 @@ func (e *derefError) Error() string { return e.msg }
 
 func TestUploadSurvivesNilPointerError(t *testing.T) {
 	t.Cleanup(func() { SetUploadHandler(nil) })
-	logger := slog.New(newRootHandler(&bytes.Buffer{}, slog.LevelInfo))
+	logger := slog.New(newRootHandler(&bytes.Buffer{}, slog.LevelInfo, true))
 	sink := newRecordingHandler()
 	SetUploadHandler(sink)
 

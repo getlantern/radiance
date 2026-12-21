@@ -169,8 +169,8 @@ func (a *Client) sendRequest(
 	}
 
 	if env.GetBool(env.PrintCurl) || common.Stage() {
-		// On staging the command holds credentials and the device ID, which upload redaction doesn't catch.
-		a.logger.DebugContext(rlog.WithoutUpload(ctx), logsafe.CurlMessage, "curl", curlFromRequest(req))
+		// An unredacted command holds credentials and the device ID, which upload redaction doesn't catch.
+		a.logger.DebugContext(rlog.WithoutUpload(ctx), logsafe.CurlMessage, "curl", curlFromRequest(req, logsafe.LocalRedaction))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -224,11 +224,10 @@ func (a *Client) sendProRequest(
 }
 
 // curlFromRequest renders req as a curl command, replacing req.Body with an unread copy
-// of the same bytes. Except on staging, secret headers, secret JSON body fields and the
-// device ID are redacted, and a body that isn't JSON is replaced by its size. On staging
-// a body that isn't JSON is piped in as base64, which log quoting leaves intact.
-func curlFromRequest(req *http.Request) string {
-	redact := !common.Stage()
+// of the same bytes. With redact, secret headers, secret JSON body fields and the device
+// ID are redacted, and a body that isn't JSON is replaced by its size. Without it, a body
+// that isn't JSON is piped in as base64, which log quoting leaves intact.
+func curlFromRequest(req *http.Request, redact bool) string {
 	var stdin string
 	var b strings.Builder
 	fmt.Fprintf(&b, "curl -X %s", req.Method)

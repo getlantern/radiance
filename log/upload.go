@@ -13,7 +13,7 @@ var uploadSink atomic.Pointer[slog.Handler]
 
 // SetUploadHandler makes loggers from [NewLogger] also send each record they
 // log to h, at the same level, with the credential redaction [NewLogger]
-// documents, even on staging. A nil h stops it. Records logged with a
+// documents, even in a with_unredacted_logs build. A nil h stops it. Records logged with a
 // context from [WithoutUpload] are never sent.
 func SetUploadHandler(h slog.Handler) {
 	if h == nil {

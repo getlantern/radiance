@@ -23,7 +23,7 @@ import (
 const canary = "canary-7f3a"
 
 func newTestLogger(buf *bytes.Buffer) *slog.Logger {
-	return slog.New(newHandler(buf, LevelTrace))
+	return slog.New(newHandler(buf, LevelTrace, true))
 }
 
 type outbound struct {
@@ -250,7 +250,7 @@ func TestRedactLongJSONWhole(t *testing.T) {
 
 func TestLogOutputCanaries(t *testing.T) {
 	var buf bytes.Buffer
-	h := newHandler(newRedactingWriter(&buf), LevelTrace)
+	h := newHandler(newRedactingWriter(&buf), LevelTrace, true)
 	logger := slog.New(h)
 	logger.Info("attrs", "password", canary, "deviceId", canary, "email", canary+"@example.com",
 		"server", outbound{Tag: "hy2", Password: canary}, "headers", map[string]string{"Authorization": canary},

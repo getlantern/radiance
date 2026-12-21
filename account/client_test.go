@@ -23,7 +23,7 @@ func TestCurlFromRequestPreservesBody(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/users/recovery/complete/email", strings.NewReader(body))
 	require.NoError(t, err)
 
-	curl := curlFromRequest(req)
+	curl := curlFromRequest(req, true)
 	assert.Contains(t, curl, "-d '"+body+"'", "curl command dropped the body")
 
 	got, err := io.ReadAll(req.Body)
@@ -61,7 +61,7 @@ func TestCurlFromRequestRedactsSecrets(t *testing.T) {
 	req.Header.Set("X-Lantern-Pro-Token", "pro-token-value")
 	req.Header.Set("Authorization", "Bearer bearer-value")
 	req.Header.Set("Accept", "application/json")
-	curl := curlFromRequest(req)
+	curl := curlFromRequest(req, true)
 	for _, secret := range []string{deviceID, "pro-token-value", "bearer-value"} {
 		assert.NotContains(t, curl, secret)
 	}
@@ -72,20 +72,19 @@ func TestCurlFromRequestRedactsSecrets(t *testing.T) {
 	req, err = http.NewRequest(http.MethodPost, "https://df.iantem.io/users/logout",
 		strings.NewReader(`{"deviceId":"`+deviceID+`","legacyToken":"legacy-token-value","note":"`+deviceID+`"}`))
 	require.NoError(t, err)
-	curl = curlFromRequest(req)
+	curl = curlFromRequest(req, true)
 	assert.NotContains(t, curl, deviceID)
 	assert.NotContains(t, curl, "legacy-token-value")
 
 	req, err = http.NewRequest(http.MethodPost, "https://df.iantem.io/users/logout", strings.NewReader("\x0a\x05binary-proto-body"))
 	require.NoError(t, err)
-	curl = curlFromRequest(req)
+	curl = curlFromRequest(req, true)
 	assert.NotContains(t, curl, "binary-proto-body")
 	assert.Contains(t, curl, "-d '[REDACTED 19 bytes]'")
 }
 
-func TestCurlFromRequestKeepsSecretsOnStaging(t *testing.T) {
+func TestCurlFromRequestKeepsSecretsUnredacted(t *testing.T) {
 	const deviceID = "device-id-value"
-	t.Setenv("RADIANCE_ENV", "staging")
 	require.NoError(t, settings.InitSettings(t.TempDir()))
 	t.Cleanup(settings.Reset)
 	require.NoError(t, settings.Set(settings.DeviceIDKey, deviceID))
@@ -95,20 +94,19 @@ func TestCurlFromRequestKeepsSecretsOnStaging(t *testing.T) {
 	require.NoError(t, err)
 	req.Header.Set("X-Lantern-Pro-Token", "pro-token-value")
 
-	curl := curlFromRequest(req)
+	curl := curlFromRequest(req, false)
 	assert.Contains(t, curl, "-H 'X-Lantern-Pro-Token: pro-token-value'")
 	assert.Contains(t, curl, "-d '"+body+"'")
 	assert.Contains(t, curl, "'https://api.staging.iantem.io/datacap/"+deviceID+"?email=a@example.com'")
 }
 
-func TestCurlFromRequestEncodesBinaryBodyOnStaging(t *testing.T) {
-	t.Setenv("RADIANCE_ENV", "staging")
+func TestCurlFromRequestEncodesBinaryBodyUnredacted(t *testing.T) {
 	const body = "\x0a\x05bin\x00ary\x12\x03'\"\xff"
 	req, err := http.NewRequest(http.MethodPost, "https://api.staging.iantem.io/users/logout", strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-protobuf")
 
-	curl := curlFromRequest(req)
+	curl := curlFromRequest(req, false)
 	encoded := base64.StdEncoding.EncodeToString([]byte(body))
 	assert.Equal(t, "echo '"+encoded+"' | base64 -d | curl -X POST -H 'Content-Type: application/x-protobuf'"+
 		" --data-binary @- 'https://api.staging.iantem.io/users/logout'", curl)
