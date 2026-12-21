@@ -479,3 +479,37 @@ func TestRunnersDoNotOverlap(t *testing.T) {
 	assert.Empty(t, store.Results(time.Now()), "A records nothing for the probe it was stopped in")
 	require.Eventually(t, func() bool { return other.dials.Load() > 0 }, 5*time.Second, 10*time.Millisecond, "A put it back, and B runs it")
 }
+
+func TestTCPProbeTTFBIsTheFirstResponseByte(t *testing.T) {
+	srv, pool := newTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		time.Sleep(100 * time.Millisecond)
+		_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+		_ = rw.Flush()
+		if r.URL.Path == "/frozen" {
+			<-t.Context().Done()
+			return
+		}
+		time.Sleep(400 * time.Millisecond)
+		_, _ = rw.WriteString("hello")
+		_ = rw.Flush()
+	})
+	pr := &prober{rootCAs: pool, now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/frozen", C.ProxylessProbeNetworkTCP, 5, 600))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100, "headers before a frozen body still time the first byte")
+	assert.Zero(t, result.Bytes)
+
+	result, ok = pr.run(t.Context(), &directPath{}, probeFor(srv.URL+"/delayed", C.ProxylessProbeNetworkTCP, 5, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100)
+	assert.Less(t, result.TTFBMs, 400, "a delayed body doesn't move the first byte")
+	assert.GreaterOrEqual(t, result.DurationMs, 500)
+}

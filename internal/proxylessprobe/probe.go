@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	C "github.com/getlantern/common"
@@ -112,8 +113,10 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe) (C.Pro
 }
 
 type download struct {
-	outcome   string
-	bytes     int64
+	outcome string
+	bytes   int64
+	// firstByte is when the response's first byte, not its body's, arrived, or
+	// zero if none did.
 	firstByte time.Time
 }
 
@@ -175,16 +178,56 @@ func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int6
 	if err := req.Write(tlsConn); err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
-	resp, err := readFinalResponse(bufio.NewReader(tlsConn), req)
+	first := &firstByte{now: pr.now}
+	resp, err := readFinalResponse(bufio.NewReader(first.reader(tlsConn)), req)
 	if err != nil {
-		return download{outcome: C.ProxylessProbeOutcomeStalled}
+		return download{outcome: C.ProxylessProbeOutcomeStalled, firstByte: first.time()}
 	}
 	dl := pr.read(resp, want)
+	dl.firstByte = first.time()
 	// Closing the socket first stops the body's Close draining past want.
 	_ = conn.Close()
 	_ = resp.Body.Close()
 	return dl
 }
+
+// firstByte records when a response's first byte arrived. It is safe for
+// concurrent use.
+type firstByte struct {
+	now func() time.Time
+	mu  sync.Mutex
+	at  time.Time
+}
+
+func (f *firstByte) mark() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.at.IsZero() {
+		f.at = f.now()
+	}
+}
+
+// time returns when the first byte arrived, or the zero time if none has.
+func (f *firstByte) time() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.at
+}
+
+// reader wraps r to mark the first read that returns data.
+func (f *firstByte) reader(r io.Reader) io.Reader {
+	return readerFunc(func(p []byte) (int, error) {
+		n, err := r.Read(p)
+		if n > 0 {
+			f.mark()
+		}
+		return n, err
+	})
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // readFinalResponse reads the response to req from br, skipping
 // informational responses other than 101, and fails after max1xxResponses of
@@ -224,12 +267,7 @@ func (pr *prober) read(resp *http.Response, want int64) download {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf[:min(int64(len(buf)), want-dl.bytes)])
-		if n > 0 {
-			if dl.firstByte.IsZero() {
-				dl.firstByte = pr.now()
-			}
-			dl.bytes += int64(n)
-		}
+		dl.bytes += int64(n)
 		if dl.bytes >= want {
 			dl.outcome = C.ProxylessProbeOutcomeCompleted
 			return dl

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 
@@ -34,16 +35,21 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, u *url.URL, want int
 		return download{outcome: handshakeOutcome(ctx, err, quicTimedOut)}
 	}
 	defer conn.CloseWithError(0, "")
-	req, err := newRequest(ctx, u)
+	first := &firstByte{now: pr.now}
+	req, err := newRequest(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: first.mark}), u)
 	if err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
-	resp, err := (&http3.Transport{}).NewClientConn(conn).RoundTrip(req)
+	// Without compression the body's bytes are the bytes transferred, and its
+	// Content-Length stays set, as on the TCP path.
+	resp, err := (&http3.Transport{DisableCompression: true}).NewClientConn(conn).RoundTrip(req)
 	if err != nil {
-		return download{outcome: C.ProxylessProbeOutcomeStalled}
+		return download{outcome: C.ProxylessProbeOutcomeStalled, firstByte: first.time()}
 	}
 	defer resp.Body.Close()
-	return pr.read(resp, want)
+	dl := pr.read(resp, want)
+	dl.firstByte = first.time()
+	return dl
 }
 
 // quicTimedOut reports whether err means no answer came back over UDP at all.

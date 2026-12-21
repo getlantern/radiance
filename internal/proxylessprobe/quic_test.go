@@ -3,6 +3,8 @@
 package proxylessprobe
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"net"
@@ -86,4 +88,45 @@ func TestQUICProbeNoUDPPath(t *testing.T) {
 	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(sink.LocalAddr().(*net.UDPAddr).Port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 500))
 	require.True(t, ok)
 	assert.Equal(t, C.ProxylessProbeOutcomeDialFailed, result.Outcome)
+}
+
+func TestQUICProbeTTFBIsTheFirstResponseByte(t *testing.T) {
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Length", "5")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write([]byte("hello"))
+	})
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100)
+	assert.Less(t, result.TTFBMs, 400, "a delayed body doesn't move the first byte")
+
+	result, ok = pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 300))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
+	assert.GreaterOrEqual(t, result.TTFBMs, 100, "headers before a stalled body still time the first byte")
+}
+
+func TestQUICProbeCountsTransferredBytes(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(strings.Repeat("compressible ", 10_000)))
+	require.NoError(t, zw.Close())
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(gz.Len()))
+		_, _ = w.Write(gz.Bytes())
+	})
+	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+
+	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 1<<20, 5000))
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "a whole gzip body smaller than bytes completes at its Content-Length")
+	assert.EqualValues(t, gz.Len(), result.Bytes, "counting the bytes transferred, not the decompressed ones")
 }
