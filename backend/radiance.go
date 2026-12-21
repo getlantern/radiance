@@ -618,6 +618,7 @@ func proxylessOn(cfg *config.Config) bool {
 func proxylessOptions(cfg *config.Config) *vpn.ProxylessOptions {
 	p := &vpn.ProxylessOptions{Enabled: proxylessOn(cfg)}
 	if cfg != nil {
+		p.ServerEnabled = cfg.Features[proxylessFeature]
 		if s := cfg.Proxyless.Sanitize(); s != nil {
 			p.ExploreRate = s.ExploreRate
 			p.TelemetrySites = s.TelemetrySites
