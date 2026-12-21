@@ -107,10 +107,11 @@ func TestSignOutRejectedAccount(t *testing.T) {
 		writeJSONResponse(w, map[string]string{"status": "error", "error": "rejected", "errorId": "not-authorized"})
 	}
 	for _, tt := range []struct {
-		name      string
-		userData  func(ac *Client) http.HandlerFunc
-		signedOut bool
-		wantID    int64
+		name               string
+		userData           func(ac *Client) http.HandlerFunc
+		signedOut          bool
+		signInDuringCreate func(ac *Client)
+		wantID             int64
 	}{
 		{name: "rejected", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456},
 		{
@@ -142,6 +143,20 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			},
 			wantID: 789,
 		},
+		{
+			name:      "signed in during the anonymous sign-up",
+			userData:  func(*Client) http.HandlerFunc { return rejected },
+			signedOut: true,
+			signInDuringCreate: func(ac *Client) {
+				ac.setData(&UserData{
+					LegacyID: 789, LegacyToken: "fresh-token",
+					LegacyUserData: &protos.LoginResponse_UserData{UserId: 789, Token: "fresh-token", UserLevel: "pro"},
+				})
+				ac.setSalt([]byte("fresh-salt"))
+				require.NoError(t, settings.Set(settings.OAuthLoginKey, true))
+			},
+			wantID: 789,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ac, _ := newTestClient(t)
@@ -152,6 +167,9 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/user-data", tt.userData(ac))
 			mux.HandleFunc("/user-create", func(w http.ResponseWriter, _ *http.Request) {
+				if tt.signInDuringCreate != nil {
+					tt.signInDuringCreate(ac)
+				}
 				writeJSONResponse(w, UserDataResponse{
 					LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 456, Token: "anonymous-token"},
 				})
@@ -176,7 +194,13 @@ func TestSignOutRejectedAccount(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, int64(456), got.LegacyID)
+			assert.Equal(t, tt.wantID, got.LegacyID)
+			if tt.signInDuringCreate != nil {
+				assert.Equal(t, "fresh-token", settings.GetString(settings.TokenKey))
+				assert.Equal(t, []byte("fresh-salt"), ac.getSaltCached())
+				assert.True(t, settings.GetBool(settings.OAuthLoginKey))
+				return
+			}
 			assert.Equal(t, "anonymous-token", settings.GetString(settings.TokenKey))
 			assert.Empty(t, settings.GetString(settings.EmailKey))
 			assert.Empty(t, settings.GetString(settings.JwtTokenKey))

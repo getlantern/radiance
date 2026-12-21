@@ -34,6 +34,10 @@ type UserData = protos.LoginResponse
 
 // NewUser creates a new user account
 func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
+	return a.newUser(ctx, false)
+}
+
+func (a *Client) newUser(ctx context.Context, keepNewer bool) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
 
@@ -46,7 +50,7 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	userData, err := a.storeData(ctx, userResp)
+	userData, err := a.storeData(ctx, userResp, keepNewer)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +75,7 @@ func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	return a.storeData(ctx, userResp)
+	return a.storeData(ctx, userResp, false)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -82,7 +86,9 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserData, error) {
+// storeData stores the account in resp, unless keepNewer is set and an account is already
+// stored, in which case it returns the stored account.
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse, keepNewer bool) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.ErrorId == notAuthorizedErrorID {
 		a.logger.Error("user data", "error", ErrNotAuthorized)
 		return nil, traces.RecordError(ctx, ErrNotAuthorized)
@@ -101,6 +107,13 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserDat
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if keepNewer && (settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != "") {
+		stored := new(UserData)
+		if err := settings.GetStruct(settings.UserDataKey, stored); err != nil {
+			return nil, traces.RecordError(ctx, fmt.Errorf("reading the stored account: %w", err))
+		}
+		return stored, nil
+	}
 	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
 		resp.Token = settings.GetString(settings.TokenKey)
 	}
@@ -337,6 +350,7 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 // SignOutRejectedAccount signs out on this device only, for an account whose token the server
 // rejects: the logout request needs that token. It returns ErrAccountNotRejected and changes
 // nothing unless a fresh check is rejected too. Any other error can follow a cleared account.
+// An account signed in during the call is kept, and returned if the sign-out came first.
 func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "sign_out_rejected_account")
 	defer span.End()
@@ -345,12 +359,18 @@ func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) 
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("%w: %w", ErrAccountNotRejected, err))
 	}
-	// A sign-in that finished during the check must survive.
-	if !rejected || !a.clearUserIf(id, token) {
+	if !rejected {
 		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
 	}
+	signedOut, err := a.signOutIf(id, token)
+	if !signedOut {
+		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
+	}
+	if err != nil {
+		return nil, traces.RecordError(ctx, err)
+	}
 	a.logger.Info("Signed out an account the server rejected")
-	return a.startAnonymous(ctx)
+	return a.newUser(ctx, true)
 }
 
 // userDataRejected asks the server whether it rejects the stored user ID and token.
@@ -367,21 +387,15 @@ func (a *Client) userDataRejected(ctx context.Context) (bool, error) {
 	return userResp.BaseResponse != nil && userResp.ErrorId == notAuthorizedErrorID, nil
 }
 
-// resetToAnonymous drops the cached account and its sign-in state, then starts an anonymous account.
+// resetToAnonymous signs out, then starts an anonymous account unless an account was stored meanwhile.
 func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
-	a.ClearUser()
-	return a.startAnonymous(ctx)
-}
-
-// startAnonymous drops the sign-in state of a cleared account and starts an anonymous account.
-func (a *Client) startAnonymous(ctx context.Context) (*UserData, error) {
-	a.setSalt(nil)
-	settings.Set(settings.OAuthLoginKey, false)
-	settings.Set(settings.OAuthProviderKey, "")
-	if err := writeSalt(nil, a.saltPath); err != nil {
-		return nil, traces.RecordError(ctx, fmt.Errorf("writing salt after logout: %w", err))
+	a.mu.Lock()
+	err := a.signOutLocked()
+	a.mu.Unlock()
+	if err != nil {
+		return nil, traces.RecordError(ctx, err)
 	}
-	return a.NewUser(ctx)
+	return a.newUser(ctx, true)
 }
 
 // StartRecoveryByEmail initializes the account recovery process for the provided email.
@@ -925,15 +939,27 @@ func (a *Client) ClearUser() {
 	a.clearUserLocked()
 }
 
-// clearUserIf clears the account only while it is still the given one, so a newer sign-in survives.
-func (a *Client) clearUserIf(id int64, token string) bool {
+// signOutIf signs out only while the account is still the given one, so a newer sign-in survives.
+// A true result with an error means the account was cleared before the failure.
+func (a *Client) signOutIf(id int64, token string) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if id != settings.GetInt64(settings.UserIDKey) || token != settings.GetString(settings.TokenKey) {
-		return false
+		return false, nil
 	}
+	return true, a.signOutLocked()
+}
+
+// signOutLocked clears the account, its salt and OAuth state. It requires a.mu.
+func (a *Client) signOutLocked() error {
 	a.clearUserLocked()
-	return true
+	a.salt = nil
+	settings.Set(settings.OAuthLoginKey, false)
+	settings.Set(settings.OAuthProviderKey, "")
+	if err := writeSalt(nil, a.saltPath); err != nil {
+		return fmt.Errorf("writing salt after logout: %w", err)
+	}
+	return nil
 }
 
 func (a *Client) clearUserLocked() {
