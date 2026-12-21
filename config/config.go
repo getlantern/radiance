@@ -35,6 +35,7 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/proxylessprobe"
 )
 
 const (
@@ -93,6 +94,10 @@ type ConfigHandler struct {
 	evaluationMu   sync.Mutex
 	evaluationUser int64
 
+	// probes queues the proxyless probes fetched configs carry; nil means
+	// proxylessprobe.Default.
+	probes *proxylessprobe.Store
+
 	pollInterval time.Duration
 	refresh      chan struct{}
 	configPath   string
@@ -129,6 +134,13 @@ func NewConfigHandler(ctx context.Context, options Options) *ConfigHandler {
 		ch.logger.Error("failed to load config", "error", err)
 	}
 	return ch
+}
+
+func (ch *ConfigHandler) probeStore() *proxylessprobe.Store {
+	if ch.probes != nil {
+		return ch.probes
+	}
+	return proxylessprobe.Default
 }
 
 func (ch *ConfigHandler) Start() {
@@ -243,6 +255,10 @@ func (ch *ConfigHandler) doFetchConfig() error {
 	if err != nil {
 		return fmt.Errorf("parsing config: %w", err)
 	}
+	// Probes are single-use: queued for this fetch only, never stored with the
+	// config or applied again from it.
+	ch.probeStore().Add(cfg.ProxylessProbes, time.Now())
+	cfg.ProxylessProbes = nil
 	services := len(cfg.Options.Services)
 	evaluation := extractEvaluation(&cfg)
 	if len(cfg.Options.Services) == services {

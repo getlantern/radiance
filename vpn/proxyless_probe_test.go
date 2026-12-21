@@ -1,0 +1,170 @@
+package vpn
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	O "github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	box "github.com/getlantern/lantern-box"
+	lbC "github.com/getlantern/lantern-box/constant"
+	lbO "github.com/getlantern/lantern-box/option"
+
+	rlog "github.com/getlantern/radiance/log"
+	"github.com/getlantern/radiance/servers"
+)
+
+func ruleSetOutbound() O.Outbound {
+	return O.Outbound{Type: lbC.TypeOutline, Tag: ProxylessRuleSetTag, Options: &lbO.OutboundOutlineOptions{
+		Domains: []string{"raw.githubusercontent.com"}, TLS: []string{"split:2"},
+	}}
+}
+
+func TestProxylessProbeOutbound(t *testing.T) {
+	_, ok := ProxylessProbeOutbound([]O.Outbound{{Type: "direct", Tag: "direct"}})
+	assert.False(t, ok, "no proxyless outbound, no probe outbound")
+
+	probe, ok := ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound()})
+	require.True(t, ok, "the rule-set outbound, sent whatever the proxyless flag says, is a source")
+	assert.Equal(t, ProxylessProbeTag, probe.Tag)
+	assert.Equal(t, lbC.TypeOutline, probe.Type)
+	opts := probe.Options.(*lbO.OutboundOutlineOptions)
+	assert.Equal(t, []string{"raw.githubusercontent.com"}, opts.Domains)
+	require.NotNil(t, opts.UDP, "the probe outbound carries QUIC probes")
+	assert.Equal(t, proxylessUDP, *opts.UDP)
+	require.NotNil(t, opts.PerSite)
+	assert.False(t, *opts.PerSite)
+	assert.Nil(t, ruleSetOutbound().Options.(*lbO.OutboundOutlineOptions).UDP)
+
+	plain := ""
+	proxyless := WithProxylessDefaults(proxylessOutbound(&plain), []string{"youtube.com"})
+	probe, ok = ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound(), proxyless})
+	require.True(t, ok)
+	opts = probe.Options.(*lbO.OutboundOutlineOptions)
+	assert.Equal(t, []string{"cdn.jsdelivr.net"}, opts.Domains, "the proxyless outbound is preferred")
+	assert.Equal(t, "", *opts.UDP, "with the UDP transport the server chose")
+	assert.False(t, *opts.PerSite, "and no per-site searches")
+	assert.Empty(t, opts.PerSiteDomains)
+	assert.True(t, *proxyless.Options.(*lbO.OutboundOutlineOptions).PerSite, "the source is not modified")
+
+	_, ok = ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound(), {Type: "direct", Tag: ProxylessProbeTag}})
+	assert.False(t, ok, "an outbound already under the probe's tag is left alone")
+}
+
+func TestBuildOptions_ProxylessProbe(t *testing.T) {
+	for name, src := range map[string]O.Outbound{"proxyless": proxylessOutbound(nil), "rule-set": ruleSetOutbound()} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.Options.Outbounds = append(cfg.Options.Outbounds, src)
+			opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: cfg.Options, NonSelectableOutbounds: []string{src.Tag}})
+			require.NoError(t, err)
+			probe := findOutbound(opts.Outbounds, ProxylessProbeTag)
+			require.NotNil(t, probe, "built without the hedge or the proxyless flag")
+			others := slices.DeleteFunc(slices.Clone(opts.Outbounds), func(o O.Outbound) bool { return o.Tag == ProxylessProbeTag })
+			want, ok := ProxylessProbeOutbound(others)
+			require.True(t, ok)
+			assert.Equal(t, want, *probe)
+			auto := findOutbound(opts.Outbounds, AutoSelectTag).Options.(*lbO.MutableAutoSelectOutboundOptions)
+			assert.NotContains(t, auto.Outbounds, ProxylessProbeTag, "never an auto member")
+			manual := findOutbound(opts.Outbounds, ManualSelectTag).Options.(*lbO.MutableSelectorOutboundOptions)
+			assert.NotContains(t, manual.Outbounds, ProxylessProbeTag, "nor selectable")
+			for _, r := range opts.Route.Rules {
+				assert.NotEqual(t, ProxylessProbeTag, r.DefaultOptions.RouteOptions.Outbound, "no rule routes to it")
+			}
+		})
+	}
+
+	cfg := testConfig(t)
+	opts, _, err := buildOptions(BoxOptions{BasePath: t.TempDir(), Options: cfg.Options})
+	require.NoError(t, err)
+	assert.Nil(t, findOutbound(opts.Outbounds, ProxylessProbeTag), "no source, no probe outbound")
+}
+
+// TestProxylessProbeReconcile checks that a config update keeps the probe
+// outbound the tunnel was built with, rebuilds it when its source changes and
+// removes it when the source goes.
+func TestProxylessProbeReconcile(t *testing.T) {
+	tun := startPolicyTestTunnel(t)
+	probe, ok := ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound()})
+	require.True(t, ok)
+	list := func(outs ...O.Outbound) servers.ServerList {
+		var l servers.ServerList
+		for _, o := range outs {
+			l.Servers = append(l.Servers, &servers.Server{Tag: o.Tag, Type: o.Type, IsLantern: true, Options: o})
+		}
+		return l
+	}
+	live := func() adapter.Outbound {
+		out, _ := service.FromContext[adapter.OutboundManager](tun.ctx).Outbound(ProxylessProbeTag)
+		return out
+	}
+
+	require.NoError(t, tun.updateNonSelectableOutbounds(list(probe)))
+	first := live()
+	require.NotNil(t, first)
+	assert.Equal(t, []string{ProxylessProbeTag}, tunPathTags(t, tun))
+
+	require.NoError(t, tun.updateNonSelectableOutbounds(list(probe)))
+	assert.Same(t, first, live(), "an unchanged config keeps it")
+
+	changed := ruleSetOutbound()
+	changed.Options.(*lbO.OutboundOutlineOptions).Domains = []string{"example.com"}
+	rebuilt, ok := ProxylessProbeOutbound([]O.Outbound{changed})
+	require.True(t, ok)
+	require.NoError(t, tun.updateNonSelectableOutbounds(list(rebuilt)))
+	require.NotNil(t, live())
+	assert.NotSame(t, first, live(), "a changed source rebuilds it")
+
+	require.NoError(t, tun.updateNonSelectableOutbounds(list()))
+	assert.Nil(t, live(), "no source removes it")
+}
+
+// TestProxylessProbeSeededAtConnect checks that the probe outbound a tunnel
+// was built with is tracked from the start, so a config without a source
+// removes it.
+func TestProxylessProbeSeededAtConnect(t *testing.T) {
+	probe, ok := ProxylessProbeOutbound([]O.Outbound{ruleSetOutbound()})
+	require.True(t, ok)
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)
+	tun := c.newTunnel(BoxOptions{}, ManualSelectTag)
+	seeded := makeNonSelectableTagSet(tun.initialNonSelectable, O.Options{Outbounds: []O.Outbound{probe}})
+	assert.Contains(t, seeded, ProxylessProbeTag)
+	assert.Empty(t, makeNonSelectableTagSet(tun.initialNonSelectable, O.Options{}), "only when it was built")
+}
+
+func tunPathTags(t *testing.T, tun *tunnel) []string {
+	t.Helper()
+	tun.outboundMu.Lock()
+	defer tun.outboundMu.Unlock()
+	var tags []string
+	for tag := range tun.nonSelectableTags {
+		tags = append(tags, tag)
+	}
+	return tags
+}
+
+// TestProxylessProbeBuildMatchesReconcile checks that a config update's probe
+// outbound equals the one the tunnel was built with, so it isn't rebuilt.
+func TestProxylessProbeBuildMatchesReconcile(t *testing.T) {
+	ctx := box.BaseContext()
+	cfg := testConfig(t)
+	cfg.Options.Outbounds = append(cfg.Options.Outbounds, ruleSetOutbound(), proxylessOutbound(nil))
+	sites := []string{"youtube.com"}
+	opts, _, err := buildOptions(BoxOptions{
+		BasePath:               t.TempDir(),
+		Options:                cfg.Options,
+		NonSelectableOutbounds: []string{ProxylessRuleSetTag, ProxylessTag},
+		ProxylessPerSiteSites:  sites,
+	})
+	require.NoError(t, err)
+	probe, ok := ConfigProxylessProbeOutbound(cfg.Options.Outbounds, sites)
+	require.True(t, ok)
+	update := removeDuplicates(ctx, makeOutboundOptsMap(ctx, opts), servers.ServerList{Servers: []*servers.Server{
+		{Tag: probe.Tag, Type: probe.Type, IsLantern: true, Options: probe},
+	}})
+	assert.Empty(t, update.Servers)
+}

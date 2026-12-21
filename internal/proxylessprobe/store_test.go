@@ -1,0 +1,109 @@
+package proxylessprobe
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	C "github.com/getlantern/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func testProbe(token string) C.ProxylessProbe {
+	return C.ProxylessProbe{ID: token, URL: "https://example.com/a", Network: C.ProxylessProbeNetworkTCP, Bytes: 10, Token: token}
+}
+
+func pendingTokens(s *Store) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, p := range s.pending {
+		out = append(out, p.probe.Token)
+	}
+	return out
+}
+
+func TestStoreDedupesByToken(t *testing.T) {
+	s := NewStore()
+	now := time.Now()
+	s.Add([]C.ProxylessProbe{testProbe("a"), testProbe("a"), testProbe("b")}, now)
+	s.Add([]C.ProxylessProbe{testProbe("b"), {Token: ""}}, now)
+	assert.Equal(t, []string{"a", "b"}, pendingTokens(s))
+
+	p, ok := s.take(now)
+	require.True(t, ok)
+	s.Add([]C.ProxylessProbe{testProbe("a")}, now)
+	assert.Equal(t, []string{"b"}, pendingTokens(s), "a running probe isn't queued again")
+	s.finish(p, &C.ProxylessProbeResult{Token: "a", Outcome: C.ProxylessProbeOutcomeCompleted})
+	s.Add([]C.ProxylessProbe{testProbe("a")}, now)
+	assert.Equal(t, []string{"b"}, pendingTokens(s), "nor is one whose result awaits delivery")
+}
+
+func TestStoreCapsPending(t *testing.T) {
+	s := NewStore()
+	now := time.Now()
+	var probes []C.ProxylessProbe
+	for i := range MaxPending + 3 {
+		probes = append(probes, testProbe(fmt.Sprint(i)))
+	}
+	s.Add(probes, now)
+	got := pendingTokens(s)
+	require.Len(t, got, MaxPending)
+	assert.Equal(t, "3", got[0], "the oldest are dropped")
+	assert.Equal(t, fmt.Sprint(MaxPending+2), got[MaxPending-1])
+}
+
+func TestStoreExpiresProbesAndResults(t *testing.T) {
+	s := NewStore()
+	start := time.Now()
+	s.Add([]C.ProxylessProbe{testProbe("old")}, start)
+	s.Add([]C.ProxylessProbe{testProbe("new")}, start.Add(time.Hour))
+	_, ok := s.take(start.Add(MaxAge + time.Minute))
+	require.True(t, ok)
+	assert.Empty(t, pendingTokens(s), "the old probe expired and the new one was taken")
+
+	s = NewStore()
+	s.Add([]C.ProxylessProbe{testProbe("a")}, start)
+	p, ok := s.take(start)
+	require.True(t, ok)
+	s.finish(p, &C.ProxylessProbeResult{Token: "a", Outcome: C.ProxylessProbeOutcomeStalled})
+	assert.Len(t, s.Results(start.Add(MaxAge-time.Minute)), 1)
+	assert.Empty(t, s.Results(start.Add(MaxAge+time.Minute)), "a result ages from when its probe arrived")
+}
+
+func TestStoreResultsDeliveredOnce(t *testing.T) {
+	s := NewStore()
+	now := time.Now()
+	for i := range MaxResults + 2 {
+		token := fmt.Sprint(i)
+		s.Add([]C.ProxylessProbe{testProbe(token)}, now)
+		p, ok := s.take(now)
+		require.True(t, ok)
+		s.finish(p, &C.ProxylessProbeResult{Token: token, Outcome: C.ProxylessProbeOutcomeCompleted})
+	}
+	first := s.Results(now)
+	require.Len(t, first, MaxResults)
+	assert.Equal(t, first, s.Results(now), "results stay until delivered")
+	s.Delivered(first)
+	rest := s.Results(now)
+	require.Len(t, rest, 2)
+	assert.Equal(t, fmt.Sprint(MaxResults), rest[0].Token)
+	s.Delivered(rest)
+	assert.Empty(t, s.Results(now))
+}
+
+func TestStoreRequeue(t *testing.T) {
+	s := NewStore()
+	now := time.Now()
+	s.Add([]C.ProxylessProbe{testProbe("a"), testProbe("b")}, now)
+	p, ok := s.take(now)
+	require.True(t, ok)
+	s.requeue(p)
+	assert.Equal(t, []string{"a", "b"}, pendingTokens(s))
+	p, ok = s.take(now)
+	require.True(t, ok)
+	s.finish(p, nil)
+	assert.Equal(t, []string{"b"}, pendingTokens(s), "a dropped probe is gone")
+	assert.Empty(t, s.Results(now))
+}

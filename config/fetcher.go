@@ -28,6 +28,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/internal/hostaccess"
+	"github.com/getlantern/radiance/internal/proxylessprobe"
 	"github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/traces"
 )
@@ -65,6 +66,7 @@ type fetcher struct {
 	baseURL    string
 	apiClient  *account.Client
 	httpClient *http.Client
+	probes     *proxylessprobe.Store
 
 	hasGlobalIPv6 func() bool
 }
@@ -79,6 +81,7 @@ func newFetcher(locale string, apiClient *account.Client, httpClient *http.Clien
 		baseURL:    common.GetBaseURL(),
 		apiClient:  apiClient,
 		httpClient: httpClient,
+		probes:     proxylessprobe.Default,
 
 		hasGlobalIPv6: common.HasGlobalIPv6,
 	}
@@ -108,7 +111,9 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		glamour.Capability,
 	}
 	if !common.IsIOS() {
-		capabilities = append(capabilities, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate)
+		capabilities = append(capabilities, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate,
+			// The prober's HTTP/3 client doesn't fit iOS's network extension memory limit.
+			C.CapabilityProxylessProbes)
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)
@@ -129,6 +134,8 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 		Locale:         f.locale,
 		Protocols:      supportedProtocols(),
 		Capabilities:   capabilities,
+		// Kept until a response confirms the server received them.
+		ProxylessProbeResults: f.probes.Results(time.Now()),
 	}
 	if preferred.Country != "" {
 		confReq.PreferredLocation = &preferred
@@ -151,6 +158,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
+	f.probes.Delivered(confReq.ProxylessProbeResults)
 	if userID != settings.GetInt64(settings.UserIDKey) || confReq.ProToken != settings.GetString(settings.TokenKey) {
 		return nil, nil
 	}
@@ -187,6 +195,7 @@ func addPayloadToSpan(ctx context.Context, req C.ConfigRequest) {
 	req.ProToken = ""
 	req.DeviceID = ""
 	req.WGPublicKey = ""
+	req.ProxylessProbeResults = nil
 
 	b, _ := json.Marshal(req)
 	span.SetAttributes(attribute.String("http.request.body", string(b)))

@@ -22,6 +22,7 @@ import (
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/internal"
+	"github.com/getlantern/radiance/internal/proxylessprobe"
 	"github.com/getlantern/radiance/log"
 )
 
@@ -393,4 +394,37 @@ func TestSetConfig_EmitsWhenSaveFails(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no NewConfigEvent for a config published but not saved")
 	}
+}
+
+func TestHandlerQueuesProxylessProbes(t *testing.T) {
+	tempDir := t.TempDir()
+	store := proxylessprobe.NewStore()
+	mockFetcher := &MockFetcher{response: []byte(`{
+		"country": "IR",
+		"proxyless_probes": [{"id": "p1", "url": "https://example.com/a", "network": "tcp", "bytes": 10, "token": "tok-1"}]
+	}`)}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch := &ConfigHandler{
+		configPath: filepath.Join(tempDir, internal.ConfigFileName),
+		ftr:        mockFetcher,
+		wgKeyPath:  filepath.Join(tempDir, "wg.key"),
+		ctx:        ctx,
+		cancel:     cancel,
+		logger:     log.NoOpLogger(),
+		probes:     store,
+	}
+
+	require.NoError(t, ch.fetchConfig())
+	assert.Equal(t, 1, proxylessprobe.PendingForTest(store), "the fetched probes are queued")
+	cfg, err := ch.GetConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "IR", cfg.Country)
+	assert.Empty(t, cfg.ProxylessProbes, "and not kept with the config")
+
+	require.NoError(t, ch.loadConfig())
+	cfg, err = ch.GetConfig()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.ProxylessProbes, "nor saved with it, so a restart doesn't run them again")
+	assert.Equal(t, 1, proxylessprobe.PendingForTest(store))
 }

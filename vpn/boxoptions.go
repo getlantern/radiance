@@ -408,7 +408,11 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	for i := range opts.Outbounds {
 		opts.Outbounds[i] = WithProxylessDefaults(opts.Outbounds[i], bOptions.ProxylessPerSiteSites)
 	}
-	// After the merge, so the hedge is never among the selectable tags.
+	// After the merge, so neither the probe outbound nor the hedge is among
+	// the selectable tags.
+	if probe, ok := ProxylessProbeOutbound(opts.Outbounds); ok {
+		opts.Outbounds = append(opts.Outbounds, probe)
+	}
 	hedged := bOptions.Proxyless != nil && addProxylessHedge(&opts, bOptions.Proxyless)
 	if hedged {
 		slog.Info("Adding proxyless hedge", "enabled", bOptions.Proxyless.Enabled)

@@ -96,7 +96,8 @@ func TestNonSelectableProxylessGetsUDP(t *testing.T) {
 	})
 	cfg.NonSelectableOutbounds = []string{vpn.ProxylessTag}
 	list := nonSelectableOutboundsFromConfig(cfg)
-	require.Len(t, list.Servers, 1)
+	require.Len(t, list.Servers, 2, "the proxyless outbound and the probe outbound built from it")
+	require.Equal(t, vpn.ProxylessTag, list.Servers[0].Tag)
 	opts := list.Servers[0].Options.(option.Outbound).Options.(*lbO.OutboundOutlineOptions)
 	require.NotNil(t, opts.UDP, "a config update must not drop the UDP default the tunnel was built with")
 	require.NotNil(t, opts.PerSite)
@@ -262,4 +263,50 @@ func TestProxylessOptionsFromConfig(t *testing.T) {
 	assert.False(t, p.ServerEnabled, "the flag off is recorded so a later poll can't switch the hedge on")
 	assert.Zero(t, p.ExploreRate, "no settings from the server leave the hedge's defaults")
 	assert.Empty(t, p.TelemetrySites)
+}
+
+func TestNonSelectableOutboundsIncludeProxylessProbe(t *testing.T) {
+	ruleSet := option.Outbound{Type: lbC.TypeOutline, Tag: vpn.ProxylessRuleSetTag, Options: &lbO.OutboundOutlineOptions{Domains: []string{"raw.githubusercontent.com"}}}
+	proxyless := option.Outbound{Type: lbC.TypeOutline, Tag: vpn.ProxylessTag, Options: &lbO.OutboundOutlineOptions{Domains: []string{"cdn.jsdelivr.net"}}}
+	probeOf := func(list servers.ServerList) *lbO.OutboundOutlineOptions {
+		for _, s := range list.Servers {
+			if s.Tag == vpn.ProxylessProbeTag {
+				return s.Options.(option.Outbound).Options.(*lbO.OutboundOutlineOptions)
+			}
+		}
+		return nil
+	}
+
+	cfg := cachedConfig()
+	assert.Nil(t, probeOf(nonSelectableOutboundsFromConfig(cfg)), "no source, so a reconcile removes it")
+
+	cfg.Options.Outbounds = append(cfg.Options.Outbounds, ruleSet)
+	cfg.NonSelectableOutbounds = []string{vpn.ProxylessRuleSetTag}
+	probe := probeOf(nonSelectableOutboundsFromConfig(cfg))
+	require.NotNil(t, probe, "the rule-set outbound alone, with the proxyless flag off, is a source")
+	assert.Equal(t, []string{"raw.githubusercontent.com"}, probe.Domains)
+
+	cfg.Options.Outbounds = append(cfg.Options.Outbounds, proxyless)
+	cfg.NonSelectableOutbounds = append(cfg.NonSelectableOutbounds, vpn.ProxylessTag)
+	cfg.Features = map[string]bool{proxylessFeature: true}
+	cfg.Proxyless = &common.ProxylessConfig{PerSiteSites: []string{"youtube.com"}}
+	probe = probeOf(nonSelectableOutboundsFromConfig(cfg))
+	require.NotNil(t, probe)
+	assert.Equal(t, []string{"cdn.jsdelivr.net"}, probe.Domains, "the proxyless outbound is preferred")
+
+}
+
+func TestProxylessProberFollowsTheTunnel(t *testing.T) {
+	r := &LocalBackend{ctx: t.Context(), vpnClient: vpn.NewVPNClient(t.TempDir(), log.NoOpLogger(), nil)}
+	r.updateProxylessProber(vpn.Connected)
+	require.NotNil(t, r.stopProxylessProber, "connecting starts the prober")
+	stop := r.stopProxylessProber
+	r.updateProxylessProber(vpn.Connected)
+	assert.Equal(t, fmt.Sprintf("%p", stop), fmt.Sprintf("%p", r.stopProxylessProber), "once")
+	r.updateProxylessProber(vpn.Restarting)
+	assert.NotNil(t, r.stopProxylessProber, "a restart keeps it")
+	r.updateProxylessProber(vpn.Disconnected)
+	assert.Nil(t, r.stopProxylessProber, "disconnecting stops it")
+	r.updateProxylessProber(vpn.ErrorStatus)
+	assert.Nil(t, r.stopProxylessProber)
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	C "github.com/getlantern/common"
 	"github.com/getlantern/glamour"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/internal/proxylessprobe"
 )
 
 func TestFetchConfig(t *testing.T) {
@@ -34,7 +36,7 @@ func TestFetchConfig(t *testing.T) {
 
 	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
 	if !common.IsIOS() {
-		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1")
+		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1", C.CapabilityProxylessProbes)
 	}
 	tests := []struct {
 		name               string
@@ -198,4 +200,57 @@ func TestSupportedProtocolsOmitsDenied(t *testing.T) {
 // only to clients that list it, and any other client would reject the config.
 func TestSupportedProtocolsAdvertiseDNSPool(t *testing.T) {
 	assert.Contains(t, supportedProtocols(), lbC.TypeDNSPool)
+}
+
+func TestFetchConfigDeliversProxylessProbeResults(t *testing.T) {
+	settings.InitSettings(t.TempDir())
+	defer settings.Reset()
+	settings.Set(settings.UserIDKey, 1234567890)
+	settings.Set(settings.TokenKey, "mock-legacy-token")
+
+	status := http.StatusInternalServerError
+	var got [][]C.ProxylessProbeResult
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req C.ConfigRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		got = append(got, req.ProxylessProbeResults)
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	store := proxylessprobe.NewStore()
+	f := newFetcher("en-US", nil, srv.Client()).(*fetcher)
+	f.baseURL = srv.URL
+	f.hasGlobalIPv6 = func() bool { return false }
+	f.probes = store
+	want := addTestResult(t, store, "tok-1")
+	fetch := func() error {
+		_, err := f.fetchConfig(t.Context(), common.PreferredLocation{}, "", configVersion{})
+		return err
+	}
+
+	require.Error(t, fetch())
+	require.Error(t, fetch())
+	status = http.StatusNotModified
+	require.NoError(t, fetch())
+	require.NoError(t, fetch())
+	status = http.StatusOK
+	require.NoError(t, fetch())
+	require.Len(t, got, 5)
+	assert.Equal(t, []C.ProxylessProbeResult{want}, got[0], "the results ride the next config request")
+	assert.Equal(t, got[0], got[1], "a failed request keeps them for the next")
+	assert.Equal(t, got[0], got[2])
+	assert.Empty(t, got[3], "a successful request delivered them")
+
+	second := addTestResult(t, store, "tok-2")
+	require.NoError(t, fetch())
+	assert.Equal(t, []C.ProxylessProbeResult{second}, got[5], "an OK response delivers too")
+	assert.Empty(t, store.Results(time.Now()))
+}
+
+// addTestResult records one probe result awaiting delivery.
+func addTestResult(t *testing.T, store *proxylessprobe.Store, token string) C.ProxylessProbeResult {
+	t.Helper()
+	result := C.ProxylessProbeResult{Token: token, Outcome: C.ProxylessProbeOutcomeCompleted, Bytes: 10, DurationMs: 5}
+	proxylessprobe.AddResultForTest(store, result, time.Now())
+	return result
 }

@@ -165,7 +165,7 @@ func (c *VPNClient) newTunnel(boxOptions BoxOptions, initialMode string) *tunnel
 		dataPath:             boxOptions.BasePath,
 		selectionHistorySeed: boxOptions.SelectionHistorySeed,
 		initialLanternTags:   boxOptions.LanternServerTags,
-		initialNonSelectable: boxOptions.NonSelectableOutbounds,
+		initialNonSelectable: append(slices.Clone(boxOptions.NonSelectableOutbounds), ProxylessProbeTag),
 		initialServerDetours: boxOptions.ServerDetours,
 		initialMode:          initialMode,
 		portalMasquerade:     boxOptions.reverseMasquerade,
