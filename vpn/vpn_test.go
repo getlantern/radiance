@@ -217,6 +217,86 @@ func TestRestart(t *testing.T) {
 	})
 }
 
+func TestPlatformRestartCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		result    error
+		reconnect bool
+		want      VPNStatus
+	}{
+		{"stopped", context.Canceled, false, Disconnected},
+		{"failed after teardown", errors.New("startup failed"), false, ErrorStatus},
+		{"reconnected before rejection", context.Canceled, true, Connected},
+		{"reconnected before failure", errors.New("restart failed"), true, Connected},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &stubPlatform{}
+			c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), p)
+			c.tunnel = &tunnel{}
+			c.status.Store(Connected)
+			p.restartFn = func() error {
+				require.NoError(t, c.Disconnect())
+				require.Equal(t, Restarting, c.Status())
+				if tt.reconnect {
+					c.mu.Lock()
+					c.setTunnelLocked(&tunnel{})
+					c.setStatus(Connected, nil)
+					c.mu.Unlock()
+				}
+				return tt.result
+			}
+
+			require.ErrorIs(t, c.Restart(BoxOptions{}), tt.result)
+			assert.Equal(t, tt.want, c.Status())
+		})
+	}
+}
+
+func TestPlatformRestartCanceledBeforeTeardown(t *testing.T) {
+	p := &stubPlatform{restartErr: context.Canceled}
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), p)
+	c.tunnel = &tunnel{}
+	c.status.Store(Connected)
+
+	require.ErrorIs(t, c.Restart(BoxOptions{}), context.Canceled)
+	require.Equal(t, Disconnecting, c.Status())
+	require.NoError(t, c.Disconnect())
+	assert.Equal(t, Disconnected, c.Status())
+}
+
+func TestOlderPlatformRestartCannotFailNewRestart(t *testing.T) {
+	p := &stubPlatform{}
+	c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), p)
+	c.tunnel = &tunnel{}
+	c.status.Store(Connected)
+	first := errors.New("first restart failed")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	p.restartFn = func() error {
+		close(entered)
+		<-release
+		return first
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.Restart(BoxOptions{}) }()
+	<-entered
+	require.NoError(t, c.Disconnect())
+	c.mu.Lock()
+	c.setTunnelLocked(&tunnel{})
+	c.setStatus(Connected, nil)
+	c.mu.Unlock()
+
+	p.restartFn = func() error {
+		require.NoError(t, c.Disconnect())
+		close(release)
+		require.ErrorIs(t, <-done, first)
+		assert.Equal(t, Restarting, c.Status())
+		return context.Canceled
+	}
+	require.ErrorIs(t, c.Restart(BoxOptions{}), context.Canceled)
+	assert.Equal(t, Disconnected, c.Status())
+}
+
 func TestSelectServer(t *testing.T) {
 	t.Run("no tunnel", func(t *testing.T) {
 		c := NewVPNClient(t.TempDir(), rlog.NoOpLogger(), nil)

@@ -82,6 +82,8 @@ type VPNClient struct {
 	currentTunnel atomic.Pointer[tunnel]
 
 	platformIfce PlatformInterface
+	// A platform restart can outlive its tunnel and overlap the next restart. Guarded by mu.
+	restartGeneration uint64
 	// boxPlatform is the platform the tunnel's box runs on: platformIfce, or on Android shared.
 	boxPlatform libbox.PlatformInterface
 	// shared is platformIfce with its default interface monitor shared, for the tunnel's box and
@@ -215,10 +217,8 @@ func (c *VPNClient) withReverse(boxOptions BoxOptions) BoxOptions {
 // PlatformInterface defines the methods to interact with platform-specific services
 type PlatformInterface interface {
 	libbox.PlatformInterface
-	// RestartService is called when the VPNClient wants to restart the tunnel instead of direct
-	// disconnect/reconnect. This allows platforms to perform any necessary extra steps to restart
-	// the tunnel. RestartService should block until the tunnel has been restarted and is ready for
-	// use, or return an error if restart fails.
+	// RestartService blocks until the replacement tunnel is ready or fails.
+	// It returns context.Canceled if a platform stop took over teardown.
 	RestartService() error
 	// PostServiceClose is called after the tunnel has been closed. This allows platforms to perform
 	// any necessary cleanup.
@@ -358,7 +358,9 @@ func (c *VPNClient) close() error {
 	c.setTunnelLocked(nil)
 
 	c.logger.Debug("Closing tunnel")
-	c.setStatus(Disconnecting, nil)
+	if c.Status() != Disconnecting {
+		c.setStatus(Disconnecting, nil)
+	}
 	if err := t.close(); err != nil {
 		c.setStatus(ErrorStatus, err)
 		return err
@@ -395,11 +397,12 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 
 	if c.platformIfce != nil {
 		span.SetAttributes(attribute.String("path", "platform_ifce"))
+		c.restartGeneration++
+		generation := c.restartGeneration
 		c.mu.Unlock()
 		if err := c.platformIfce.RestartService(); err != nil {
-			c.logger.Error("Failed to restart tunnel via platform interface", "error", err)
 			err = fmt.Errorf("platform interface restart failed: %w", err)
-			c.setStatus(ErrorStatus, err)
+			c.platformRestartFailed(generation, err)
 			return traces.RecordError(ctx, err)
 		}
 		c.logger.Info("Tunnel restarted successfully")
@@ -424,6 +427,25 @@ func (c *VPNClient) restart(boxOptions BoxOptions, only *tunnel) error {
 	}
 	c.logger.Info("Tunnel restarted successfully")
 	return nil
+}
+
+func (c *VPNClient) platformRestartFailed(generation uint64, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restartGeneration != generation || c.Status() != Restarting {
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		// Stop can reject the restart on either side of native teardown.
+		if c.tunnel == nil {
+			c.publishStatus(Disconnected, nil)
+		} else {
+			c.publishStatus(Disconnecting, nil)
+		}
+		return
+	}
+	c.logger.Error("Failed to restart tunnel via platform interface", "error", err)
+	c.setStatus(ErrorStatus, err)
 }
 
 // ResetNetwork drops the tunnel's connections and re-seeds its interface state,
@@ -495,6 +517,10 @@ func (c *VPNClient) setStatus(s VPNStatus, err error) {
 	if cur, _ := c.status.Load().(VPNStatus); cur == Restarting && s != Connected && s != ErrorStatus {
 		return
 	}
+	c.publishStatus(s, err)
+}
+
+func (c *VPNClient) publishStatus(s VPNStatus, err error) {
 	c.status.Store(s)
 	// Use c.logger (not slog.Info) so this respects the VPNClient's configured
 	// logger — important for tests that pass NoOpLogger via WithLogger.
