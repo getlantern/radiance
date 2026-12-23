@@ -113,7 +113,7 @@ func (f *fetcher) fetchConfig(ctx context.Context, preferred common.PreferredLoc
 	if !common.IsIOS() {
 		capabilities = append(capabilities, C.CapabilityOutboundEvaluation, capabilityOutboundEvaluationPrivate,
 			// The prober's HTTP/3 client doesn't fit iOS's network extension memory limit.
-			C.CapabilityProxylessProbes)
+			C.CapabilityProxylessProbeGroups)
 	}
 	if f.hasGlobalIPv6() {
 		capabilities = append(capabilities, C.CapabilityIPv6)

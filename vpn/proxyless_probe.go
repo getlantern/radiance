@@ -1,14 +1,16 @@
 package vpn
 
 import (
-	"context"
-	"net/netip"
 	"slices"
+	"strings"
 
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/outline"
 	"github.com/sagernet/sing-box/adapter"
 	O "github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/service"
 )
 
@@ -32,7 +34,8 @@ func ProxylessProbeOutbound(outbounds []O.Outbound, endpoints []O.Endpoint) (O.O
 		return O.Outbound{}, false
 	}
 	var src *lbO.OutboundOutlineOptions
-	// Probe results reflect the chosen source's dial strategy.
+	// Probes name their own strategies, so only the source's dialer options and
+	// DNS resolvers matter.
 	for _, tag := range []string{ProxylessTag, ProxylessRuleSetTag} {
 		i := slices.IndexFunc(outbounds, func(o O.Outbound) bool { return o.Tag == tag && o.Type == lbC.TypeOutline })
 		if i < 0 {
@@ -73,10 +76,10 @@ func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.O
 	return ProxylessProbeOutbound(defaulted, options.Endpoints)
 }
 
-// ProxylessProbePath is the running tunnel's probe outbound and DNS router.
+// ProxylessProbePath is the running tunnel's probe outbound.
 type ProxylessProbePath struct {
-	adapter.Outbound
-	dns          adapter.DNSRouter
+	*outline.Outbound
+	network      adapter.NetworkManager
 	selfCaptured func() bool
 }
 
@@ -92,9 +95,33 @@ func (p *ProxylessProbePath) Identity() any {
 	return p.Outbound
 }
 
-// Lookup resolves host with the tunnel's DNS router.
-func (p *ProxylessProbePath) Lookup(ctx context.Context, host string) ([]netip.Addr, error) {
-	return p.dns.Lookup(ctx, host, adapter.DNSQueryOptions{})
+// Network returns the default interface's name and IPv4 addresses, or "" when
+// it is unknown or has no address at all. IPv6 addresses are left out, since
+// privacy extensions replace them while the device stays put. Two networks that
+// give the device the same interface and address can't be told apart.
+func (p *ProxylessProbePath) Network() string {
+	if p.network == nil {
+		return ""
+	}
+	monitor := p.network.InterfaceMonitor()
+	if monitor == nil {
+		return ""
+	}
+	return networkID(monitor.DefaultInterface())
+}
+
+func networkID(iface *control.Interface) string {
+	if iface == nil || len(iface.Addresses) == 0 {
+		return ""
+	}
+	id := []string{iface.Name}
+	for _, prefix := range iface.Addresses {
+		if prefix.Addr().Unmap().Is4() {
+			id = append(id, prefix.String())
+		}
+	}
+	slices.Sort(id[1:])
+	return strings.Join(id, " ")
 }
 
 // ProxylessProbePath returns the connected tunnel's probe outbound, or false
@@ -108,10 +135,14 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	if c.tunnel == nil || !c.tunnel.manageProbe || c.Status() != Connected {
 		return nil, false
 	}
-	out := c.tunnel.liveOutbound(ProxylessProbeTag)
-	dns := service.FromContext[adapter.DNSRouter](c.tunnel.ctx)
-	if out == nil || dns == nil {
+	// Cast sees through the wrapper clientcontext may put around an outbound.
+	out, ok := common.Cast[*outline.Outbound](c.tunnel.liveOutbound(ProxylessProbeTag))
+	if !ok {
 		return nil, false
 	}
-	return &ProxylessProbePath{Outbound: out, dns: dns, selfCaptured: c.tunnel.selfCaptured}, true
+	return &ProxylessProbePath{
+		Outbound:     out,
+		network:      service.FromContext[adapter.NetworkManager](c.tunnel.ctx),
+		selfCaptured: c.tunnel.selfCaptured,
+	}, true
 }

@@ -1,11 +1,15 @@
 package vpn
 
 import (
+	"net/netip"
 	"slices"
 	"testing"
 
+	"github.com/getlantern/lantern-box/protocol/outline"
 	"github.com/sagernet/sing-box/adapter"
 	O "github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -251,7 +255,9 @@ func TestProxylessProbePathNeedsTheTag(t *testing.T) {
 	path, ok := c.ProxylessProbePath()
 	require.True(t, ok)
 	live, _ := tun.outboundMgr.Outbound(ProxylessProbeTag)
-	assert.Same(t, live, path.Identity())
+	unwrapped, ok := common.Cast[*outline.Outbound](live)
+	require.True(t, ok)
+	assert.Same(t, unwrapped, path.Identity())
 
 	tun.manageProbe = false
 	_, ok = c.ProxylessProbePath()
@@ -273,4 +279,21 @@ func TestProxylessProbePathNeedsTheTag(t *testing.T) {
 	_, ok = c.ProxylessProbePath()
 	assert.False(t, ok, "nor through a tunnel that isn't connected")
 	c.tunnel = nil
+}
+
+func TestNetworkID(t *testing.T) {
+	iface := func(name string, prefixes ...string) *control.Interface {
+		out := &control.Interface{Name: name}
+		for _, p := range prefixes {
+			out.Addresses = append(out.Addresses, netip.MustParsePrefix(p))
+		}
+		return out
+	}
+	home := networkID(iface("en0", "192.168.1.5/24", "10.0.0.2/8", "2001:db8::1/64"))
+	assert.Equal(t, home, networkID(iface("en0", "10.0.0.2/8", "2001:db8::2/64", "192.168.1.5/24")), "address order and IPv6 privacy addresses don't matter")
+	assert.NotEqual(t, home, networkID(iface("en0", "192.168.7.5/24")), "another Wi-Fi network")
+	assert.NotEqual(t, home, networkID(iface("pdp_ip0", "192.168.1.5/24", "10.0.0.2/8")), "another interface")
+	assert.Equal(t, "rmnet0", networkID(iface("rmnet0", "2001:db8::1/64")), "an IPv6-only network is still known")
+	assert.Empty(t, networkID(iface("wlan0")), "an interface without addresses tells nothing")
+	assert.Empty(t, networkID(nil))
 }

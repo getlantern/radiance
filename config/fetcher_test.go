@@ -36,7 +36,7 @@ func TestFetchConfig(t *testing.T) {
 
 	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
 	if !common.IsIOS() {
-		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1", C.CapabilityProxylessProbes)
+		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1", C.CapabilityProxylessProbeGroups)
 	}
 	tests := []struct {
 		name               string
@@ -250,7 +250,7 @@ func TestFetchConfigDeliversProxylessProbeResults(t *testing.T) {
 // addTestResult records one probe result awaiting delivery.
 func addTestResult(t *testing.T, store *proxylessprobe.Store, token string) C.ProxylessProbeResult {
 	t.Helper()
-	result := C.ProxylessProbeResult{Token: token, Outcome: C.ProxylessProbeOutcomeCompleted, Bytes: 10, DurationMs: 5}
+	result := C.ProxylessProbeResult{Token: token, ControlBefore: C.ProxylessProbeOutcomeConnectFailed}
 	proxylessprobe.AddResultForTest(store, result, time.Now())
 	return result
 }

@@ -15,15 +15,26 @@ const (
 	// MaxResults bounds the results one config request carries, the most
 	// the server accepts.
 	MaxResults = 16
-	// MaxAge is how long a probe may wait to run, and its result to be
-	// delivered. The server rejects a result whose token is over 24 hours old;
-	// the client doesn't know when a token was issued, only when it arrived.
+	// MaxAge is how long after its probe arrived a result may be delivered.
+	// The server rejects a result whose token is over 24 hours old; the client
+	// doesn't know when a token was issued, only when it arrived.
 	MaxAge = 23 * time.Hour
+	// MaxWait is how long a probe may wait to run. The server sealed the
+	// network the probe was issued on into its token, and the longer it waits
+	// the likelier the device has moved to another.
+	MaxWait = time.Hour
+	// maxTries is how many times a probe may start, the first included, since
+	// each start repeats its fetches.
+	maxTries = 3
 )
 
 type pendingProbe struct {
 	probe    C.ProxylessProbe
 	received time.Time
+	tries    int
+	// network is the one the probe arrived on, or if that wasn't known, the
+	// first one seen after.
+	network string
 }
 
 type pendingResult struct {
@@ -40,6 +51,9 @@ type Store struct {
 	running string
 	results []pendingResult
 	wake    chan struct{}
+	// network returns the network the device is on, "" while unknown. nil until
+	// a Runner sets it.
+	network func() string
 }
 
 // NewStore returns an empty Store.
@@ -57,6 +71,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 	if len(probes) == 0 {
 		return
 	}
+	network := s.currentNetwork()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
@@ -65,7 +80,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 		if p.Token == "" || s.knownLocked(p.Token) {
 			continue
 		}
-		s.pending = append(s.pending, pendingProbe{probe: p, received: now})
+		s.pending = append(s.pending, pendingProbe{probe: p, received: now, network: network})
 		added = true
 	}
 	if over := len(s.pending) - MaxPending; over > 0 {
@@ -74,6 +89,22 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 	if added {
 		s.signalLocked()
 	}
+}
+
+func (s *Store) setNetwork(network func() string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.network = network
+}
+
+func (s *Store) currentNetwork() string {
+	s.mu.Lock()
+	network := s.network
+	s.mu.Unlock()
+	if network == nil {
+		return ""
+	}
+	return network()
 }
 
 func (s *Store) knownLocked(token string) bool {
@@ -94,17 +125,16 @@ func (s *Store) knownLocked(token string) bool {
 }
 
 func (s *Store) expireLocked(now time.Time) {
-	fresh := func(received time.Time) bool { return now.Sub(received) <= MaxAge }
 	pending := s.pending[:0]
 	for _, p := range s.pending {
-		if fresh(p.received) {
+		if now.Sub(p.received) <= MaxWait {
 			pending = append(pending, p)
 		}
 	}
 	s.pending = pending
 	results := s.results[:0]
 	for _, r := range s.results {
-		if fresh(r.received) {
+		if now.Sub(r.received) <= MaxAge {
 			results = append(results, r)
 		}
 	}
@@ -113,17 +143,18 @@ func (s *Store) expireLocked(now time.Time) {
 
 // take removes and returns the oldest fresh probe, marking it running until
 // finish or requeue is called with it. It returns false while another probe
-// is running.
-func (s *Store) take(now time.Time) (pendingProbe, bool) {
+// is running, and when runnableOn(network) would.
+func (s *Store) take(now time.Time, network string) (pendingProbe, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
-	if s.running != "" || len(s.pending) == 0 {
+	if s.running != "" || !s.runnableOnLocked(network) {
 		return pendingProbe{}, false
 	}
 	p := s.pending[0]
 	s.pending = s.pending[1:]
 	s.running = p.probe.Token
+	p.tries++
 	return p, true
 }
 
@@ -139,16 +170,48 @@ func (s *Store) finish(p pendingProbe, result *C.ProxylessProbeResult) {
 }
 
 // requeue puts the running probe back at the front of the queue, dropping
-// the oldest waiting probe when the queue is full.
+// the oldest waiting probe when the queue is full. A probe already taken
+// maxTries times is dropped instead.
 func (s *Store) requeue(p pendingProbe) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.clearRunningLocked(p)
+	if p.tries >= maxTries {
+		return
+	}
 	s.pending = append([]pendingProbe{p}, s.pending...)
 	if len(s.pending) > MaxPending {
 		s.pending = append(s.pending[:1], s.pending[2:]...)
 	}
 	s.signalLocked()
+}
+
+// runnableOn tells the store the device is on network, "" when that isn't
+// known, and reports whether the oldest waiting probe may run there. The server
+// attributes a probe to the network it was issued on, so probes that arrived on
+// another network are dropped. While network is unknown none are dropped, and a
+// probe may run only if its own network is unknown too.
+func (s *Store) runnableOn(network string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runnableOnLocked(network)
+}
+
+func (s *Store) runnableOnLocked(network string) bool {
+	if network == "" {
+		return len(s.pending) > 0 && s.pending[0].network == ""
+	}
+	kept := s.pending[:0]
+	for _, p := range s.pending {
+		if p.network == "" {
+			p.network = network
+		}
+		if p.network == network {
+			kept = append(kept, p)
+		}
+	}
+	s.pending = kept
+	return len(kept) > 0
 }
 
 // signalLocked wakes a runner waiting for a probe.

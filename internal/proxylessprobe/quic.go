@@ -7,36 +7,36 @@ import (
 	"errors"
 	"net"
 	"net/http/httptrace"
-	"net/netip"
-	"net/url"
 
 	C "github.com/getlantern/common"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/http3"
 )
 
-func (pr *prober) fetchQUIC(ctx context.Context, path Path, u *url.URL, want int64) download {
-	host := u.Hostname()
-	addr, err := resolve(ctx, path, host)
+func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy string) download {
+	pc, err := path.ListenPacketStrategy(ctx, strategy, t.addr)
 	if err != nil {
-		return download{outcome: C.ProxylessProbeOutcomeDialFailed}
+		return download{outcome: openOutcome(err)}
 	}
-	p := port(u)
-	pc, err := path.ListenPacket(ctx, M.SocksaddrFrom(addr, p))
-	if err != nil {
-		return download{outcome: C.ProxylessProbeOutcomeDialFailed}
-	}
-	tr := &quic.Transport{Conn: pc}
+	// Chrome's Initials have an empty source connection ID, which quic-go leaves
+	// to the owner of the Transport to match.
+	tr := &quic.Transport{Conn: pc, ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{}}
 	defer pc.Close()
 	defer tr.Close()
-	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, p)), pr.tlsConfig(host, http3.NextProtoH3), &quic.Config{})
+	// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
+	// success with it wouldn't be the strategy's. Chrome's handshake is what
+	// users send.
+	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), &quic.Config{
+		ChromeParrot: true,
+		// The default gives up after 5 seconds of silence, whatever t.timeout allows.
+		HandshakeIdleTimeout: t.timeout,
+	})
 	if err != nil {
-		return download{outcome: handshakeOutcome(ctx, err, quicTimedOut)}
+		return download{outcome: quicHandshakeOutcome(ctx, err)}
 	}
 	defer conn.CloseWithError(0, "")
 	first := &firstByte{now: pr.now}
-	req, err := newRequest(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: first.mark}), u)
+	req, err := newRequest(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: first.mark}), t.url)
 	if err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
@@ -47,33 +47,23 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, u *url.URL, want int
 		return download{outcome: C.ProxylessProbeOutcomeStalled, firstByte: first.time()}
 	}
 	defer resp.Body.Close()
-	dl := pr.read(resp, want)
+	dl := read(resp, t.want)
 	dl.firstByte = first.time()
 	return dl
 }
 
-// quicTimedOut reports whether err means no answer came back over UDP at all.
-func quicTimedOut(err error) bool {
-	var handshake *quic.HandshakeTimeoutError
-	var idle *quic.IdleTimeoutError
-	return errors.As(err, &handshake) || errors.As(err, &idle)
-}
-
-func resolve(ctx context.Context, path Path, host string) (netip.Addr, error) {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Unmap(), nil
+func quicHandshakeOutcome(ctx context.Context, err error) string {
+	var (
+		handshake *quic.HandshakeTimeoutError
+		idle      *quic.IdleTimeoutError
+		stateless *quic.StatelessResetError
+		transport *quic.TransportError
+	)
+	switch {
+	case ctx.Err() != nil, errors.As(err, &handshake), errors.As(err, &idle):
+		return C.ProxylessProbeOutcomeHandshakeTimeout
+	case errors.As(err, &stateless), errors.As(err, &transport) && transport.Remote:
+		return C.ProxylessProbeOutcomeHandshakeReset
 	}
-	addrs, err := path.Lookup(ctx, host)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	for _, a := range addrs {
-		if a.Unmap().Is4() {
-			return a.Unmap(), nil
-		}
-	}
-	if len(addrs) == 0 {
-		return netip.Addr{}, errors.New("no addresses")
-	}
-	return addrs[0], nil
+	return C.ProxylessProbeOutcomeHandshakeFailed
 }

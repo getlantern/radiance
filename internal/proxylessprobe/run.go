@@ -5,8 +5,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"time"
-
-	C "github.com/getlantern/common"
 )
 
 const (
@@ -31,8 +29,11 @@ type Runner struct {
 	prober    prober
 }
 
-// Run runs probes until ctx ends. A probe ended by ctx goes back on the front
-// of the queue.
+// Run runs probes until ctx ends. A probe interrupted before it tried a
+// strategy goes back on the front of the queue, unless it has already started
+// maxTries times; one interrupted later is dropped. When the device changes
+// network, the probes that arrived on the old one are dropped, the running one
+// included.
 func (r *Runner) Run(ctx context.Context) {
 	if r.prober.now == nil {
 		r.prober.now = time.Now
@@ -41,12 +42,19 @@ func (r *Runner) Run(ctx context.Context) {
 	if jitter == nil {
 		jitter = func() time.Duration { return rand.N(maxJitter) }
 	}
+	r.Store.setNetwork(func() string {
+		path, ok := r.Path()
+		if !ok {
+			return ""
+		}
+		return path.Network()
+	})
 	loggedSelfCapture := false
 	retry := r.pathRetry
 	if retry <= 0 {
 		retry = defaultPathRetry
 	}
-	for {
+	for ctx.Err() == nil {
 		if !r.hasPending() {
 			select {
 			case <-ctx.Done():
@@ -55,8 +63,9 @@ func (r *Runner) Run(ctx context.Context) {
 			}
 			continue
 		}
-		if _, ok := r.Path(); !ok {
-			if !sleep(ctx, retry) {
+		path, ok := r.Path()
+		if !ok || !r.Store.runnableOn(path.Network()) {
+			if r.hasPending() && !sleep(ctx, retry) {
 				return
 			}
 			continue
@@ -64,35 +73,56 @@ func (r *Runner) Run(ctx context.Context) {
 		if !sleep(ctx, jitter()) {
 			return
 		}
-		path, ok := r.Path()
+		path, ok = r.Path()
 		if !ok {
 			continue
 		}
-		p, ok := r.Store.take(r.prober.now())
+		network := path.Network()
+		if !r.Store.runnableOn(network) {
+			continue
+		}
+		p, ok := r.Store.take(r.prober.now(), network)
 		if !ok {
 			if !sleep(ctx, takeRetry) {
 				return
 			}
 			continue
 		}
-		result, ok := r.prober.run(ctx, path, p.probe)
-		failed := ok && result.Outcome != C.ProxylessProbeOutcomeCompleted
+		var interrupted, moved bool
+		result, ok := r.prober.run(ctx, path, p.probe, func() bool {
+			now := path.Network()
+			// Probes that arrived while the network was unknown learn it here, the
+			// running one included.
+			r.Store.runnableOn(now)
+			moved = moved || (p.network != "" && now != "" && now != p.network)
+			if p.network == "" {
+				p.network = now
+			}
+			interrupted = interrupted || now != network || r.pathChanged(path)
+			return interrupted
+		})
 		switch {
-		// A failure over a path that has since gone says nothing about that path.
-		case ctx.Err() != nil, failed && r.pathChanged(path):
+		case moved:
+			r.Store.finish(p, nil)
+		// A censor may still be blocking the site because of the fetches already
+		// made, which would fail the strategies of a second run.
+		case !ok && len(result.Attempts) > 0:
+			r.Store.finish(p, nil)
+		case !ok && (ctx.Err() != nil || interrupted):
 			r.Store.requeue(p)
-		// A failure after self-capture may be the host's, not the network's, and
-		// self-capture lasts the session, so the probe is dropped, not retried.
-		case failed && selfCaptured(path):
+		case !ok:
+			slog.Debug("Dropping a proxyless probe this device can't run", "network", p.probe.Network, "strategies", len(p.probe.Strategies))
+			r.Store.finish(p, nil)
+		// A failure after self-capture may be the host's, not the network's.
+		// Dropping only the failures would make every strategy look better.
+		case selfCaptured(path):
 			if !loggedSelfCapture {
 				loggedSelfCapture = true
-				slog.Debug("Discarding failed proxyless probes while the TUN captures the tunnel's own sockets")
+				slog.Debug("Discarding proxyless probes while the TUN captures the tunnel's own sockets")
 			}
 			r.Store.finish(p, nil)
-		case !ok:
-			r.Store.finish(p, nil)
 		default:
-			slog.Debug("Proxyless probe finished", "network", p.probe.Network, "outcome", result.Outcome)
+			slog.Debug("Proxyless probe finished", "network", p.probe.Network, "control", result.ControlBefore, "attempts", len(result.Attempts))
 			r.Store.finish(p, &result)
 		}
 	}
