@@ -46,9 +46,6 @@ replace github.com/refraction-networking/water => github.com/getlantern/water v0
 
 // replace github.com/sagernet/wireguard-go => ../wireguard-go
 
-// lantern-box's quic-go replace, repeated for the same reason as those below.
-replace github.com/quic-go/quic-go => github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded
-
 // A replace only applies in the main module, so radiance repeats
 // lantern-box's two outline-sdk replaces. Drop each once an upstream release
 // has its fixes.
