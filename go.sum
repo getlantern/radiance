@@ -272,6 +272,8 @@ github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e h1:iJfNXnhg
 github.com/getlantern/keepcurrent v0.0.0-20261009194109-22f33eaeac6e/go.mod h1:ag5g9aWUw2FJcX5RVRpJ9EBQBy5yJuy2WXDouIn/m4w=
 github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c h1:o/g+bSuPUZbaMW+uUTva+dJL0z3iggv1tfWjWXhHwGc=
 github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c/go.mod h1:STx0VqyCmhU9x0V/WAqkT5w8FyJyEmF6SzsMtURGfvU=
+github.com/getlantern/lantern-box v0.0.288 h1:lP8gPbZBEVASNGJtNsFGMa6sL7x6Qxd4MRSKNjyrBuc=
+github.com/getlantern/lantern-box v0.0.288/go.mod h1:hrqfnFetvFLzcOKZSTAW8Jyi6la4hCaUw/zamlP90mI=
 github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395 h1:grfGavAUp2E9w9ZoJuM3FyWyQ0sCJ64V4ZMKtZKRqTc=
 github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395/go.mod h1:3JpJgwi4KEI6rS9loOAvcBp+F2jP65d0tTg2GQcTPBU=
 github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534 h1:3BwvWj0JZzFEvNNiMhCu4bf60nqcIuQpTYb00Ezm1ag=

@@ -93,7 +93,7 @@ require (
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/glamour v0.0.0-20261220143608-56b0da46bbd0
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
-	github.com/getlantern/lantern-box v0.0.281
+	github.com/getlantern/lantern-box v0.0.288
 	github.com/getlantern/pluriconfig v0.0.0-20251126214241-8cc8bc561535
 	github.com/getlantern/publicip v0.0.0-20261216215038-ffeaaedebe5e
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
@@ -421,5 +421,3 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	lukechampine.com/blake3 v1.3.0 // indirect
 )
-
-replace github.com/getlantern/lantern-box => ../lantern-box-probe-strategies
