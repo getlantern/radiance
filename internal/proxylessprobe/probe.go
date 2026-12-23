@@ -49,8 +49,8 @@ type Path interface {
 	// LookupIPv4 returns outline.ErrNoEncryptedResolver when it can't look
 	// anything up.
 	LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error)
-	// Network identifies the network the device is on, or is "" while that
-	// isn't known. It changes when the device moves to another one.
+	// Network identifies the network the device is on by its IPv4 address there,
+	// or is "" while that isn't known.
 	Network() string
 }
 

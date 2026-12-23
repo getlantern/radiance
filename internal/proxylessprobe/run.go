@@ -44,12 +44,12 @@ func (r *Runner) Run(ctx context.Context) {
 	if jitter == nil {
 		jitter = func() time.Duration { return rand.N(maxJitter) }
 	}
-	r.Store.setNetwork(func() string {
+	r.Store.setNetwork(func() (string, bool) {
 		path, ok := r.Path()
 		if !ok {
-			return ""
+			return "", false
 		}
-		return path.Network()
+		return path.Network(), true
 	})
 	loggedSelfCapture := false
 	retry := r.pathRetry

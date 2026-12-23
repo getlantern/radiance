@@ -289,9 +289,8 @@ func TestNetworkID(t *testing.T) {
 		}
 		return out
 	}
-	home := networkID(iface("en0", "192.168.1.5/24", "10.0.0.2/8", "2001:db8::1/64"))
-	assert.Equal(t, home, networkID(iface("en0", "10.0.0.2/8", "2001:db8::2/64", "192.168.1.5/24")), "address order and IPv6 privacy addresses don't matter")
-	assert.NotEqual(t, home, networkID(iface("en0", "192.168.7.5/24")), "another Wi-Fi network")
-	assert.NotEqual(t, home, networkID(iface("pdp_ip0", "192.168.1.5/24", "10.0.0.2/8")), "another interface")
+	assert.Equal(t, "192.168.1.5", networkID(iface("en0", "2001:db8::1/64", "169.254.7.7/16", "192.168.1.5/24")))
+	assert.Empty(t, networkID(iface("wlan0")), "an interface without addresses tells nothing")
+	assert.Empty(t, networkID(iface("wlan0", "2001:db8::1/64")))
 	assert.Empty(t, networkID(nil))
 }

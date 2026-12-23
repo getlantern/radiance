@@ -152,7 +152,10 @@ func TestQUICProbeSendsChromesInitial(t *testing.T) {
 	buf := make([]byte, 2048)
 	n, _, err := sink.ReadFrom(buf)
 	require.NoError(t, err)
-	assert.Equal(t, 1250, n, "Chrome's Initial size; quic-go's is 1280")
+	require.Equal(t, 1250, n, "Chrome's Initial size; quic-go's is 1280")
+	// After the first byte and the version come the destination connection ID's
+	// length and value, then the source's.
+	assert.Zero(t, buf[6+int(buf[5])], "Chrome's source connection ID is empty")
 }
 
 func TestQUICHandshakeGetsTheWholeTimeout(t *testing.T) {

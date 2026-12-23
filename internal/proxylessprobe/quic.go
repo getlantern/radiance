@@ -18,7 +18,9 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	if err != nil {
 		return download{outcome: openOutcome(err)}
 	}
-	tr := &quic.Transport{Conn: pc}
+	// Chrome's Initials have an empty source connection ID, which quic-go leaves
+	// to the owner of the Transport to match.
+	tr := &quic.Transport{Conn: pc, ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{}}
 	defer pc.Close()
 	defer tr.Close()
 	// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
