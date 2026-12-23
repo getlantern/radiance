@@ -15,15 +15,23 @@ const (
 	// MaxResults bounds the results one config request carries, the most
 	// the server accepts.
 	MaxResults = 16
-	// MaxAge is how long a probe may wait to run, and its result to be
-	// delivered. The server rejects a result whose token is over 24 hours old;
-	// the client doesn't know when a token was issued, only when it arrived.
+	// MaxAge is how long after its probe arrived a result may be delivered.
+	// The server rejects a result whose token is over 24 hours old; the client
+	// doesn't know when a token was issued, only when it arrived.
 	MaxAge = 23 * time.Hour
+	// MaxWait is how long a probe may wait to run. The server sealed the
+	// network the probe was issued on into its token, and the longer it waits
+	// the likelier the device has moved to another.
+	MaxWait = time.Hour
+	// maxTries bounds how often an interrupted probe starts over, since each
+	// start repeats its fetches.
+	maxTries = 3
 )
 
 type pendingProbe struct {
 	probe    C.ProxylessProbe
 	received time.Time
+	tries    int
 }
 
 type pendingResult struct {
@@ -94,17 +102,16 @@ func (s *Store) knownLocked(token string) bool {
 }
 
 func (s *Store) expireLocked(now time.Time) {
-	fresh := func(received time.Time) bool { return now.Sub(received) <= MaxAge }
 	pending := s.pending[:0]
 	for _, p := range s.pending {
-		if fresh(p.received) {
+		if now.Sub(p.received) <= MaxWait {
 			pending = append(pending, p)
 		}
 	}
 	s.pending = pending
 	results := s.results[:0]
 	for _, r := range s.results {
-		if fresh(r.received) {
+		if now.Sub(r.received) <= MaxAge {
 			results = append(results, r)
 		}
 	}
@@ -124,6 +131,7 @@ func (s *Store) take(now time.Time) (pendingProbe, bool) {
 	p := s.pending[0]
 	s.pending = s.pending[1:]
 	s.running = p.probe.Token
+	p.tries++
 	return p, true
 }
 
@@ -139,16 +147,27 @@ func (s *Store) finish(p pendingProbe, result *C.ProxylessProbeResult) {
 }
 
 // requeue puts the running probe back at the front of the queue, dropping
-// the oldest waiting probe when the queue is full.
+// the oldest waiting probe when the queue is full. A probe already taken
+// maxTries times is dropped instead.
 func (s *Store) requeue(p pendingProbe) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.clearRunningLocked(p)
+	if p.tries >= maxTries {
+		return
+	}
 	s.pending = append([]pendingProbe{p}, s.pending...)
 	if len(s.pending) > MaxPending {
 		s.pending = append(s.pending[:1], s.pending[2:]...)
 	}
 	s.signalLocked()
+}
+
+// dropPending drops every waiting probe.
+func (s *Store) dropPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = nil
 }
 
 // signalLocked wakes a runner waiting for a probe.

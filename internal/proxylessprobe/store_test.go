@@ -35,7 +35,7 @@ func TestStoreDedupesByToken(t *testing.T) {
 	require.True(t, ok)
 	s.Add([]C.ProxylessProbe{testProbe("a")}, now)
 	assert.Equal(t, []string{"b"}, pendingTokens(s), "a running probe isn't queued again")
-	s.finish(p, &C.ProxylessProbeResult{Token: "a", Outcome: C.ProxylessProbeOutcomeCompleted})
+	s.finish(p, &C.ProxylessProbeResult{Token: "a", ControlBefore: C.ProxylessProbeOutcomeCompleted})
 	s.Add([]C.ProxylessProbe{testProbe("a")}, now)
 	assert.Equal(t, []string{"b"}, pendingTokens(s), "nor is one whose result awaits delivery")
 }
@@ -58,8 +58,8 @@ func TestStoreExpiresProbesAndResults(t *testing.T) {
 	s := NewStore()
 	start := time.Now()
 	s.Add([]C.ProxylessProbe{testProbe("old")}, start)
-	s.Add([]C.ProxylessProbe{testProbe("new")}, start.Add(time.Hour))
-	_, ok := s.take(start.Add(MaxAge + time.Minute))
+	s.Add([]C.ProxylessProbe{testProbe("new")}, start.Add(MaxWait/2))
+	_, ok := s.take(start.Add(MaxWait + time.Minute))
 	require.True(t, ok)
 	assert.Empty(t, pendingTokens(s), "the old probe expired and the new one was taken")
 
@@ -67,7 +67,7 @@ func TestStoreExpiresProbesAndResults(t *testing.T) {
 	s.Add([]C.ProxylessProbe{testProbe("a")}, start)
 	p, ok := s.take(start)
 	require.True(t, ok)
-	s.finish(p, &C.ProxylessProbeResult{Token: "a", Outcome: C.ProxylessProbeOutcomeStalled})
+	s.finish(p, &C.ProxylessProbeResult{Token: "a", ControlBefore: C.ProxylessProbeOutcomeStalled})
 	assert.Len(t, s.Results(start.Add(MaxAge-time.Minute)), 1)
 	assert.Empty(t, s.Results(start.Add(MaxAge+time.Minute)), "a result ages from when its probe arrived")
 }
@@ -80,7 +80,7 @@ func TestStoreResultsDeliveredOnce(t *testing.T) {
 		s.Add([]C.ProxylessProbe{testProbe(token)}, now)
 		p, ok := s.take(now)
 		require.True(t, ok)
-		s.finish(p, &C.ProxylessProbeResult{Token: token, Outcome: C.ProxylessProbeOutcomeCompleted})
+		s.finish(p, &C.ProxylessProbeResult{Token: token, ControlBefore: C.ProxylessProbeOutcomeCompleted})
 	}
 	first := s.Results(now)
 	require.Len(t, first, MaxResults)

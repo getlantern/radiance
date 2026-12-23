@@ -2,52 +2,65 @@ package proxylessprobe
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
+	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	C "github.com/getlantern/common"
-	M "github.com/sagernet/sing/common/metadata"
+	"github.com/getlantern/lantern-box/protocol/outline"
 )
 
 const (
 	defaultTimeout = 15 * time.Second
 	maxTimeout     = 60 * time.Second
-	// warmUpTimeout bounds the first dial over a path, which runs the
-	// smart dialer's strategy search, several tests of up to 5s each.
-	warmUpTimeout = 60 * time.Second
-	// maxBytes is the server's bound on a probe's download.
+	defaultGap     = 20 * time.Second
+	maxGap         = 5 * time.Minute
+	lookupTimeout  = 10 * time.Second
+	// maxBytes is the server's bound on a fetch's download.
 	maxBytes = 4 << 20
+	// maxStrategies is the server's bound on a probe's strategies.
+	maxStrategies = 8
 	// max1xxResponses bounds the informational responses skipped before the
 	// final one, as quic-go's HTTP/3 client does.
 	max1xxResponses = 5
 )
 
-// Path is the proxyless path probes run through.
+// Path reaches the internet directly, outside the tunnel's proxies.
 type Path interface {
-	DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error)
-	ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error)
-	// Lookup resolves host the way the tunnel resolves names for UDP
-	// destinations. The TCP path resolves names itself.
-	Lookup(ctx context.Context, host string) ([]netip.Addr, error)
+	// DialStrategy and ListenPacketStrategy use strategy and nothing else.
+	// They return outline.ErrUnsupportedStrategy for one they can't run.
+	DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error)
+	ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error)
+	LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error)
+	// Network identifies the network the device is on. It changes when the
+	// device moves to another one, and is constant when that can't be told.
+	Network() string
 }
 
 // prober runs one probe. rootCAs nil means the system roots.
 type prober struct {
 	rootCAs *x509.CertPool
 	now     func() time.Time
-	// warmed is the identity of the last path warmUp succeeded over, or nil.
-	warmed any
+	// wait waits out the gap between two fetches, reporting false when ctx
+	// ends first. nil sleeps.
+	wait func(ctx context.Context, gap time.Duration) bool
+	// shuffle orders the strategies in place; nil is random.
+	shuffle func([]string)
 }
 
 // pathIdentity returns a comparable value that is equal for Paths over the
@@ -59,57 +72,145 @@ func pathIdentity(path Path) any {
 	return path
 }
 
-// run runs p through path and returns its result, or false when p can't be
-// run or ctx, rather than p's own timeout, ended it.
-func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe) (C.ProxylessProbeResult, bool) {
+// target is one asset to fetch, at one address.
+type target struct {
+	url     *url.URL
+	addr    netip.AddrPort
+	network string
+	want    int64
+	timeout time.Duration
+}
+
+// run runs p's control and strategies through path and returns the result. It
+// returns false when p can't be run, when ctx ended it, or when stop, checked
+// around every fetch, reports true.
+func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop func() bool) (C.ProxylessProbeResult, bool) {
 	result := C.ProxylessProbeResult{Token: p.Token}
-	u, err := url.Parse(p.URL)
-	if err != nil || u.Hostname() == "" {
+	site, siteOK := parseTarget(p.URL, p)
+	control, controlOK := parseTarget(p.ControlURL, p)
+	if !siteOK || !controlOK || len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
 		return result, false
 	}
-	if p.Network == C.ProxylessProbeNetworkTCP && pr.warmed != pathIdentity(path) {
-		warmStart := pr.now()
-		if err := pr.warmUp(ctx, path, u); err != nil {
-			if ctx.Err() != nil {
-				return result, false
-			}
-			result.Outcome = C.ProxylessProbeOutcomeDialFailed
-			result.DurationMs = int(pr.now().Sub(warmStart).Milliseconds())
-			return result, true
-		}
+	gap := time.Duration(p.GapMs) * time.Millisecond
+	if gap <= 0 {
+		gap = defaultGap
 	}
-	start := pr.now()
+	gap = min(gap, maxGap)
+	ended := func() bool { return ctx.Err() != nil || stop() }
+
+	fetchControl := func() string {
+		if !control.addr.IsValid() {
+			control.addr = lookup(ctx, path, control.url)
+		}
+		return pr.fetch(ctx, path, control, C.ProxylessProbeStrategyPlain).Outcome
+	}
+	result.ControlBefore = fetchControl()
+	if ended() || result.ControlBefore == "" {
+		return result, false
+	}
+	if result.ControlBefore != C.ProxylessProbeOutcomeCompleted {
+		return result, true
+	}
+	site.addr = lookup(ctx, path, site.url)
+	for _, strategy := range pr.order(p.Strategies) {
+		// A site that doesn't resolve sends nothing to space out.
+		if site.addr.IsValid() && !pr.sleep(ctx, gap) {
+			return result, false
+		}
+		attempt := pr.fetch(ctx, path, site, strategy)
+		if ended() || attempt.Outcome == "" {
+			return result, false
+		}
+		result.Attempts = append(result.Attempts, attempt)
+	}
+	result.ControlAfter = fetchControl()
+	return result, !ended()
+}
+
+// order returns strategies in a random order with the plain one last. A
+// censor may block an address for a while after it sees a fetch it wants to
+// block, which would fail the fetches that follow.
+func (pr *prober) order(strategies []string) []string {
+	out := slices.Clone(strategies)
+	if pr.shuffle != nil {
+		pr.shuffle(out)
+	} else {
+		rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	}
+	slices.SortStableFunc(out, func(a, b string) int { return cmp.Compare(isPlain(a), isPlain(b)) })
+	return out
+}
+
+func isPlain(strategy string) int {
+	if strategy == C.ProxylessProbeStrategyPlain {
+		return 1
+	}
+	return 0
+}
+
+// sleep waits for gap plus up to half of it, so fetches aren't evenly spaced.
+func (pr *prober) sleep(ctx context.Context, gap time.Duration) bool {
+	if pr.wait != nil {
+		return pr.wait(ctx, gap)
+	}
+	return sleep(ctx, gap+rand.N(gap/2+1))
+}
+
+func parseTarget(rawURL string, p C.ProxylessProbe) (target, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return target{}, false
+	}
 	timeout := time.Duration(p.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	timeout = min(timeout, maxTimeout)
 	want := int64(p.Bytes)
 	if want <= 0 || want > maxBytes {
 		want = maxBytes
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	return target{url: u, network: p.Network, want: want, timeout: min(timeout, maxTimeout)}, true
+}
 
+// lookup returns u's address, or an invalid one when it doesn't resolve.
+func lookup(ctx context.Context, path Path, u *url.URL) netip.AddrPort {
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+		return netip.AddrPortFrom(addr.Unmap(), port(u))
+	}
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	addrs, err := path.LookupIPv4(ctx, u.Hostname())
+	if err != nil || len(addrs) == 0 {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(addrs[0], port(u))
+}
+
+// fetch fetches t with strategy. The attempt has no outcome when t's network
+// can't be fetched over.
+func (pr *prober) fetch(ctx context.Context, path Path, t target, strategy string) C.ProxylessProbeAttempt {
+	attempt := C.ProxylessProbeAttempt{Strategy: strategy}
+	if !t.addr.IsValid() {
+		attempt.Outcome = C.ProxylessProbeOutcomeDNSFailed
+		return attempt
+	}
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	start := pr.now()
 	var dl download
-	switch p.Network {
+	switch t.network {
 	case C.ProxylessProbeNetworkTCP:
-		dl = pr.fetchTCP(probeCtx, path, u, want)
+		dl = pr.fetchTCP(ctx, path, t, strategy)
 	case C.ProxylessProbeNetworkQUIC:
-		dl = pr.fetchQUIC(probeCtx, path, u, want)
-	default:
-		return result, false
+		dl = pr.fetchQUIC(ctx, path, t, strategy)
 	}
-	if ctx.Err() != nil || dl.outcome == "" {
-		return result, false
-	}
-	result.Outcome = dl.outcome
-	result.Bytes = dl.bytes
+	attempt.Outcome = dl.outcome
+	attempt.Bytes = dl.bytes
 	if !dl.firstByte.IsZero() {
-		result.TTFBMs = int(dl.firstByte.Sub(start).Milliseconds())
+		attempt.TTFBMs = int(dl.firstByte.Sub(start).Milliseconds())
 	}
-	result.DurationMs = int(pr.now().Sub(start).Milliseconds())
-	return result, true
+	attempt.DurationMs = int(pr.now().Sub(start).Milliseconds())
+	return attempt
 }
 
 type download struct {
@@ -120,14 +221,33 @@ type download struct {
 	firstByte time.Time
 }
 
-// handshakeOutcome is the outcome of a probe whose connection failed before
-// or during its handshake: running out of time before the handshake ends is
-// a failure to reach the site at all.
-func handshakeOutcome(ctx context.Context, err error, timedOut func(error) bool) string {
-	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || (timedOut != nil && timedOut(err)) {
-		return C.ProxylessProbeOutcomeDialFailed
+// openOutcome is the outcome of failing to open a connection or socket.
+func openOutcome(err error) string {
+	if errors.Is(err, outline.ErrUnsupportedStrategy) {
+		return C.ProxylessProbeOutcomeUnsupported
+	}
+	return C.ProxylessProbeOutcomeConnectFailed
+}
+
+func tlsHandshakeOutcome(ctx context.Context, err error) string {
+	switch {
+	case ctx.Err() != nil, isTimeout(err):
+		return C.ProxylessProbeOutcomeHandshakeTimeout
+	case isReset(err):
+		return C.ProxylessProbeOutcomeHandshakeReset
 	}
 	return C.ProxylessProbeOutcomeHandshakeFailed
+}
+
+// isReset reports whether the other end, or something posing as it, closed
+// the connection.
+func isReset(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	const wsaeConnAborted, wsaeConnReset = 10053, 10054
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == wsaeConnAborted || errno == wsaeConnReset)
 }
 
 func (pr *prober) tlsConfig(host string, nextProto string) *tls.Config {
@@ -141,37 +261,23 @@ func port(u *url.URL) uint16 {
 	return 443
 }
 
-// warmUp dials u's host through path and, on success, records path as
-// warmed, so the path's strategy search runs outside a probe's timeout.
-func (pr *prober) warmUp(ctx context.Context, path Path, u *url.URL) error {
-	ctx, cancel := context.WithTimeout(ctx, warmUpTimeout)
-	defer cancel()
-	conn, err := path.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(u.Hostname(), port(u)))
+func (pr *prober) fetchTCP(ctx context.Context, path Path, t target, strategy string) download {
+	conn, err := path.DialStrategy(ctx, strategy, t.addr)
 	if err != nil {
-		return fmt.Errorf("warming up the path: %w", err)
-	}
-	pr.warmed = pathIdentity(path)
-	return conn.Close()
-}
-
-func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int64) download {
-	host := u.Hostname()
-	conn, err := path.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(host, port(u)))
-	if err != nil {
-		return download{outcome: C.ProxylessProbeOutcomeDialFailed}
+		return download{outcome: openOutcome(err)}
 	}
 	defer conn.Close()
 	// Ending ctx unblocks every read and write on the connection.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	tlsConn := tls.Client(conn, pr.tlsConfig(host, "http/1.1"))
+	tlsConn := tls.Client(conn, pr.tlsConfig(t.url.Hostname(), "http/1.1"))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return download{outcome: handshakeOutcome(ctx, err, isTimeout)}
+		return download{outcome: tlsHandshakeOutcome(ctx, err)}
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = tlsConn.SetDeadline(deadline)
 	}
-	req, err := newRequest(ctx, u)
+	req, err := newRequest(ctx, t.url)
 	if err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled}
 	}
@@ -183,7 +289,7 @@ func (pr *prober) fetchTCP(ctx context.Context, path Path, u *url.URL, want int6
 	if err != nil {
 		return download{outcome: C.ProxylessProbeOutcomeStalled, firstByte: first.time()}
 	}
-	dl := pr.read(resp, want)
+	dl := read(resp, t.want)
 	dl.firstByte = first.time()
 	// Closing the socket first stops the body's Close draining past want.
 	_ = conn.Close()
@@ -256,14 +362,13 @@ func newRequest(ctx context.Context, u *url.URL) (*http.Request, error) {
 	return req, nil
 }
 
-// read reads a 2xx resp's body up to want bytes. The probe completes at want
-// bytes or at an end matching resp's Content-Length; a non-2xx status, an
-// error, or any other end stalls it.
-func (pr *prober) read(resp *http.Response, want int64) download {
-	dl := download{outcome: C.ProxylessProbeOutcomeStalled}
+// read reads a 2xx resp's body up to want bytes. The fetch completes at want
+// bytes or at the body's end; a body cut short stalls it.
+func read(resp *http.Response, want int64) download {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return dl
+		return download{outcome: C.ProxylessProbeOutcomeBadStatus}
 	}
+	dl := download{outcome: C.ProxylessProbeOutcomeStalled}
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf[:min(int64(len(buf)), want-dl.bytes)])
@@ -273,7 +378,7 @@ func (pr *prober) read(resp *http.Response, want int64) download {
 			return dl
 		}
 		if errors.Is(err, io.EOF) {
-			if resp.ContentLength >= 0 && dl.bytes == resp.ContentLength {
+			if endsCleanly(resp, dl.bytes) {
 				dl.outcome = C.ProxylessProbeOutcomeCompleted
 			}
 			return dl
@@ -282,6 +387,16 @@ func (pr *prober) read(resp *http.Response, want int64) download {
 			return dl
 		}
 	}
+}
+
+// endsCleanly reports whether an EOF after n bytes is the end of resp's body.
+// A body with neither a length nor framing of its own ends when the
+// connection closes, which a censor can cause too.
+func endsCleanly(resp *http.Response, n int64) bool {
+	if resp.ContentLength >= 0 {
+		return n == resp.ContentLength
+	}
+	return resp.ProtoMajor >= 3 || slices.Contains(resp.TransferEncoding, "chunked")
 }
 
 func isTimeout(err error) bool {

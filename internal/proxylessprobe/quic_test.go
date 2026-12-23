@@ -16,7 +16,7 @@ import (
 	"time"
 
 	C "github.com/getlantern/common"
-	"github.com/quic-go/quic-go/http3"
+	"github.com/sagernet/quic-go/http3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -42,10 +42,9 @@ func TestQUICProbeCompleted(t *testing.T) {
 	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("x", 200_000)))
 	})
-	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+	pool := poolOf(t, certSrv.Certificate())
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 5000))
-	require.True(t, ok)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 5000)
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
 	assert.EqualValues(t, 100_000, result.Bytes)
 }
@@ -60,10 +59,9 @@ func TestQUICProbeStalled(t *testing.T) {
 	// Registered after the server, so it runs before the server closes and the
 	// handler returns.
 	t.Cleanup(func() { close(release) })
-	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+	pool := poolOf(t, certSrv.Certificate())
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 700))
-	require.True(t, ok)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100_000, 700)
 	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
 	assert.EqualValues(t, 1000, result.Bytes)
 }
@@ -71,10 +69,9 @@ func TestQUICProbeStalled(t *testing.T) {
 func TestQUICProbeHandshakeFailed(t *testing.T) {
 	port, _ := newH3Server(t, func(http.ResponseWriter, *http.Request) {})
 	// No root trusts the server's certificate.
-	pr := &prober{rootCAs: x509.NewCertPool(), now: time.Now}
+	pool := x509.NewCertPool()
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 5000))
-	require.True(t, ok)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 5000)
 	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeFailed, result.Outcome)
 }
 
@@ -83,11 +80,10 @@ func TestQUICProbeNoUDPPath(t *testing.T) {
 	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	t.Cleanup(func() { sink.Close() })
-	pr := &prober{now: time.Now}
+	var pool *x509.CertPool
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(sink.LocalAddr().(*net.UDPAddr).Port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 500))
-	require.True(t, ok)
-	assert.Equal(t, C.ProxylessProbeOutcomeDialFailed, result.Outcome)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(sink.LocalAddr().(*net.UDPAddr).Port)+"/a", C.ProxylessProbeNetworkQUIC, 10, 500)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, result.Outcome)
 }
 
 func TestQUICProbeTTFBIsTheFirstResponseByte(t *testing.T) {
@@ -99,16 +95,14 @@ func TestQUICProbeTTFBIsTheFirstResponseByte(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		_, _ = w.Write([]byte("hello"))
 	})
-	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+	pool := poolOf(t, certSrv.Certificate())
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 5000))
-	require.True(t, ok)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 5000)
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
 	assert.GreaterOrEqual(t, result.TTFBMs, 100)
 	assert.Less(t, result.TTFBMs, 400, "a delayed body doesn't move the first byte")
 
-	result, ok = pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 300))
-	require.True(t, ok)
+	result = fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 5, 300)
 	assert.Equal(t, C.ProxylessProbeOutcomeStalled, result.Outcome)
 	assert.GreaterOrEqual(t, result.TTFBMs, 100, "headers before a stalled body still time the first byte")
 }
@@ -123,10 +117,38 @@ func TestQUICProbeCountsTransferredBytes(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(gz.Len()))
 		_, _ = w.Write(gz.Bytes())
 	})
-	pr := &prober{rootCAs: poolOf(t, certSrv.Certificate()), now: time.Now}
+	pool := poolOf(t, certSrv.Certificate())
 
-	result, ok := pr.run(t.Context(), &directPath{}, probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 1<<20, 5000))
-	require.True(t, ok)
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 1<<20, 5000)
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome, "a whole gzip body smaller than bytes completes at its Content-Length")
 	assert.EqualValues(t, gz.Len(), result.Bytes, "counting the bytes transferred, not the decompressed ones")
+}
+
+func TestQUICProbeRunsItsStrategies(t *testing.T) {
+	port, certSrv := newH3Server(t, hello)
+	url := "https://127.0.0.1:" + strconv.Itoa(port) + "/a"
+	p := probeFor(url, url, "", "quicprelude:count=1")
+	p.Network = C.ProxylessProbeNetworkQUIC
+	path := &directPath{}
+	pr := newProber(poolOf(t, certSrv.Certificate()))
+	result, ok := pr.run(t.Context(), path, p, never)
+	require.True(t, ok)
+	assert.Equal(t, []string{"", "quicprelude:count=1", "", ""}, path.dials())
+	require.Len(t, result.Attempts, 2)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Attempts[0].Outcome)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Attempts[1].Outcome)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlAfter)
+}
+
+// TestQUICProbeSendsChromesInitial checks the probe's Initials aren't
+// quic-go's own, whose ClientHello scrambling is an evasion in itself.
+func TestQUICProbeSendsChromesInitial(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { sink.Close() })
+	fetchOnce(t, nil, &directPath{}, "https://"+sink.LocalAddr().String()+"/a", C.ProxylessProbeNetworkQUIC, 10, 200)
+	buf := make([]byte, 2048)
+	n, _, err := sink.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, 1250, n, "Chrome's Initial size; quic-go's is 1280")
 }
