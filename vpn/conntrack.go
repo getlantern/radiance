@@ -45,15 +45,20 @@ type record struct {
 	// starts from the leaf outbound and becomes usageProxyless if the hedge
 	// commits the connection to proxyless.
 	category atomic.Uint32
+	// Server changes do not reclassify open connections.
+	metered bool
 	// logID is the connection's sing-box log ID, and hedged whether the
 	// tracker indexed it by that ID for the proxyless hedge's report.
 	logID  sblog.ID
 	hedged bool
+	// An unanswered hedge may never have left the proxyless path.
+	needsReply atomic.Bool
 	// While undecided, a hedged connection's bytes wait in heldUp and
 	// heldDown, not in the usage store, until the hedge's report or
 	// usageHedgeWait settles which path they took (settleUsage).
 	undecided        atomic.Bool
 	heldUp, heldDown atomic.Int64
+	unmetered        atomic.Int64
 
 	// closed is the exactly-once gate for leave: Close may fire more than once (half-close,
 	// error/abort, ctx-cancel then explicit close), but the accounting must fold only once.
@@ -159,10 +164,8 @@ type connTracker struct {
 
 	sampler io.Closer
 
-	// usage, if set, counts each connection's bytes by path; isPrivate tells
-	// a user-added server's tag from a Lantern server's.
-	usage     *UsageStats
-	isPrivate func(tag string) bool
+	usage  *UsageStats
+	origin func(tag string) (lantern, known bool)
 	// hedged indexes live connections through the proxyless hedge by log ID,
 	// so the hedge's FirstCommitted reports find them.
 	hedged lsync.TypedMap[sblog.ID, *record]
@@ -172,9 +175,12 @@ func newConnTracker() *connTracker { return &connTracker{} }
 
 // startConnTracker returns a tracker for connections the box routes through
 // outbound, sampling throughput until Close.
-func startConnTracker(ctx context.Context, outbound A.OutboundManager) *connTracker {
+func startConnTracker(ctx context.Context, outbound A.OutboundManager, usage *usageSink) *connTracker {
 	m := newConnTracker()
 	m.outbound = outbound
+	if usage != nil {
+		m.usage, m.origin = usage.stats, usage.origin
+	}
 	m.tp = newThroughputTracker(m, 0)
 	m.sampler = runUntilClosed(ctx, m.tp.Run)
 	return m
@@ -249,7 +255,7 @@ func (m *connTracker) leave(r *record) {
 	if r.hedged {
 		m.hedged.CompareAndDelete(r.logID, r)
 	}
-	m.settleUsage(r)
+	m.settleUsage(r, false)
 
 	if o := m.currentObserver(); o != nil {
 		o.OnClose(ConnClose{
@@ -352,26 +358,31 @@ func (m *connTracker) newRecord(metadata A.InboundContext, matchedRule A.Rule, m
 		fromOutbound: metadata.Outbound,
 		ruleStr:      formatRule(matchedRule),
 	}
-	r.category.Store(uint32(m.classify(outbound, outboundType)))
+	category, metered := m.classify(outbound, outboundType)
+	r.category.Store(uint32(category))
+	r.metered = metered
 	return r
 }
 
-// classify returns the path a connection to the leaf outbound tag, of type
-// typ, counts under.
-func (m *connTracker) classify(tag, typ string) usageCategory {
+func (m *connTracker) classify(tag, typ string) (category usageCategory, metered bool) {
 	switch {
 	case typ == "" || typ == C.TypeBlock || typ == C.TypeDNS:
-		return usageNone
+		return usageNone, false
 	case typ == C.TypeDirect:
-		return usageDirect
+		return usageDirect, false
 	case tag == ProxylessTag:
-		return usageProxyless
+		return usageProxyless, false
 	case isHelperOutboundTag(tag):
-		return usagePersonal
-	case m.isPrivate != nil && m.isPrivate(tag):
-		return usagePrivate
+		return usagePersonal, false
 	}
-	return usageLantern
+	if m.origin == nil {
+		return usageLantern, false
+	}
+	lantern, known := m.origin(tag)
+	if known && !lantern {
+		return usagePrivate, false
+	}
+	return usageLantern, known && lantern
 }
 
 // indexHedged indexes r by its log ID if its chain runs through the proxyless
@@ -386,11 +397,22 @@ func (m *connTracker) indexHedged(ctx context.Context, r *record) {
 	if !ok {
 		return
 	}
+	// Index r even while the hedge is off: it can switch on before the dial.
 	if _, loaded := m.hedged.LoadOrStore(id, r); loaded {
 		return
 	}
 	r.logID, r.hedged = id, true
-	r.undecided.Store(true)
+	if !m.hedgeOff() {
+		r.needsReply.Store(true)
+		r.undecided.Store(true)
+	}
+}
+
+// hedgeOff reports whether the hedge sends every new connection to its fallback.
+func (m *connTracker) hedgeOff() bool {
+	out, _ := m.outbound.Outbound(ProxylessHedgeTag)
+	sw, ok := out.(lbA.Switchable)
+	return ok && !sw.Enabled()
 }
 
 // usageHedgeWait is how long a hedged connection's bytes wait for the hedge
@@ -414,33 +436,50 @@ func (m *connTracker) FirstCommitted(ctx context.Context, hedge, first string) {
 	}
 	if r, ok := m.hedged.Load(id); ok {
 		r.category.Store(uint32(usageProxyless))
-		m.settleUsage(r)
+		m.settleUsage(r, true)
 	}
 }
 
-// settleUsage ends r's wait, if it was waiting, and adds the bytes it held to
-// its category. The category is set before the wait ends, so a chunk counted
-// after sees the right one.
-func (m *connTracker) settleUsage(r *record) {
+// The category must be set before releasing held traffic.
+func (m *connTracker) settleUsage(r *record, live bool) {
 	if r.undecided.CompareAndSwap(true, false) {
-		m.releaseHeld(r)
+		m.releaseHeld(r, live)
 	}
 }
 
 // releaseHeld adds r's held bytes to its category. Swapping them out makes
 // each byte released once, whether the settler or a chunk that raced it
 // releases it.
-func (m *connTracker) releaseHeld(r *record) {
+func (m *connTracker) releaseHeld(r *record, live bool) {
 	if m.usage == nil {
 		return
 	}
-	c := usageCategory(r.category.Load())
 	if up := r.heldUp.Swap(0); up != 0 {
-		m.usage.count(c, true, up)
+		m.countSettled(r, true, up, live)
 	}
 	if down := r.heldDown.Swap(0); down != 0 {
-		m.usage.count(c, false, down)
+		m.countSettled(r, false, down, live)
 	}
+}
+
+func (m *connTracker) countSettled(r *record, up bool, n int64, live bool) {
+	c := usageCategory(r.category.Load())
+	m.usage.count(c, up, n)
+	if c != usageLantern || !r.metered {
+		return
+	}
+	if r.needsReply.Load() {
+		r.unmetered.Add(n)
+		if r.download.Load() == 0 {
+			return
+		}
+		r.needsReply.Store(false)
+		n = r.unmetered.Swap(0)
+		if n == 0 {
+			return
+		}
+	}
+	m.usage.meter(n, live)
 }
 
 // beforeHoldHook, set only by tests, runs between countUsage's check that r
@@ -455,7 +494,7 @@ func (m *connTracker) countUsage(r *record, up bool, n int64) {
 	}
 	if r.undecided.Load() {
 		if time.Since(r.createdAt) >= usageHedgeWait {
-			m.settleUsage(r)
+			m.settleUsage(r, true)
 		} else {
 			held := &r.heldDown
 			if up {
@@ -466,15 +505,18 @@ func (m *connTracker) countUsage(r *record, up bool, n int64) {
 			}
 			held.Add(n)
 			if r.undecided.Load() {
+				if r.metered {
+					m.usage.meter(0, true)
+				}
 				return
 			}
 			// Settled while this chunk was being held: release it here,
 			// since the settler may have released before it was added.
-			m.releaseHeld(r)
+			m.releaseHeld(r, true)
 			return
 		}
 	}
-	m.usage.count(usageCategory(r.category.Load()), up, n)
+	m.countSettled(r, up, n, true)
 }
 
 func (m *connTracker) resolveChain(matchOutbound A.Outbound) (outbound, outboundType string, chain []string) {

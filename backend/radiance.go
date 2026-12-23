@@ -35,6 +35,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/config"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal"
@@ -161,9 +162,10 @@ type LocalBackend struct {
 	stopConnMetrics context.CancelFunc
 	connMetricsMu   sync.Mutex
 
-	dataCapCh   chan *account.DataCapInfo // latest datacap update; nil when stream not running
-	stopDataCap context.CancelFunc
-	dataCapMu   sync.Mutex
+	dataCap *datacap.Estimator
+	// Account changes can precede listener registration.
+	dataCapAccount   dataCapAccount
+	dataCapAccountMu sync.Mutex
 
 	stopSelectionHistoryListener context.CancelFunc
 	selectionHistoryMu           sync.Mutex
@@ -323,12 +325,8 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 		vpnClient:         vpnClient,
 		splitTunnelMgr:    splitTunnelMgr,
 		peerClient:        peerClient,
-		shutdownFuncs: []func() error{
-			telemetry.Close, kindling.Close,
-		},
-		closeOnce: sync.Once{},
-		deviceID:  platformDeviceID,
-		dataCapCh: make(chan *account.DataCapInfo, 1),
+		closeOnce:         sync.Once{},
+		deviceID:          platformDeviceID,
 	}
 	r.helperUsage = &helper.Usage{}
 	r.helperPairingKeys = &helper.PairingKeys{}
@@ -351,9 +349,18 @@ func NewLocalBackend(ctx context.Context, opts Options) (*LocalBackend, error) {
 	backend = r
 	r.helperActivity = helper.NewActivityTracker(filepath.Join(dataDir, "helper-activity.json"), r.sharingCounters)
 	r.usageStats = vpn.NewUsageStats(filepath.Join(dataDir, "usage-stats.json"))
-	vpnClient.SetUsageStats(r.usageStats, r.isPrivateServer)
+	r.dataCap = datacap.New(readDataCap(accountClient.DataCapInfo))
+	r.dataCapAccount = currentDataCapAccount()
+	r.usageStats.SetLanternCounter(r.dataCap)
+	vpnClient.SetUsageStats(r.usageStats, r.srvManager.ServerOrigin)
 	r.sessionHistory = vpn.NewSessionHistory(slog.Default().With("service", "session_history"), r.sessionInfo())
-	r.shutdownFuncs = append(r.shutdownFuncs, func() error { r.sessionHistory.Close(); return nil })
+	r.shutdownFuncs = []func() error{
+		// A request after kindling.Close would restart kindling.
+		func() error { r.dataCap.Close(); return nil },
+		telemetry.Close,
+		kindling.Close,
+		func() error { r.sessionHistory.Close(); return nil },
+	}
 	r.userMessages = loadUserMessageService(opts.UserMessageCapabilities, dataDir)
 	r.clearSelectedIfMissing()
 	return r, nil
@@ -470,6 +477,7 @@ func (r *LocalBackend) Start() {
 	}
 	r.startAppEvents()
 	r.startVPNStatusListeners()
+	r.startDataCapListeners()
 	r.startReverse()
 	r.startAutoSelectedListener()
 	r.startSessionAutoSelectListener()
@@ -893,9 +901,6 @@ func (r *LocalBackend) startVPNStatusListeners() {
 		r.updateConnMetrics(evt.Status)
 	})
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
-		r.updateDataCapStream(evt.Status)
-	})
-	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
 		r.updateSelectionHistoryListener(evt.Status)
 	})
 	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
@@ -1183,6 +1188,8 @@ func (r *LocalBackend) PatchSettings(updates settings.Settings) error {
 	if _, ok := diff[settings.CountryCodeKey]; ok {
 		r.CountryCodeChanged()
 	}
+	// A settings write can pick up another process’s account change.
+	r.refreshDataCapIfChanged()
 	_, logUploadChanged := diff[settings.SendLogsToSigNozKey]
 	if _, consentChanged := diff[settings.TelemetryKey]; logUploadChanged || consentChanged {
 		if err := telemetry.UpdateLogUpload(); err != nil {
@@ -2914,12 +2921,6 @@ func (r *LocalBackend) HelperActivity() helper.Activity {
 	return r.helperActivity.Today()
 }
 
-// isPrivateServer reports whether tag is a server the user added.
-func (r *LocalBackend) isPrivateServer(tag string) bool {
-	srv, ok := r.srvManager.GetServerByTag(tag)
-	return ok && !srv.IsLantern
-}
-
 // UsageStats is the bytes the tunnel carried along each path, for the app's
 // usage stats screen. It returns vpn.ErrUsageBusy if other work on the stats
 // held them past its wait.
@@ -3057,47 +3058,64 @@ func (r *LocalBackend) ValidateEmailRecoveryCode(ctx context.Context, email, cod
 	return r.accountClient.ValidateEmailRecoveryCode(ctx, email, code)
 }
 
-func (r *LocalBackend) DataCapInfo(ctx context.Context) (*account.DataCapInfo, error) {
-	return r.accountClient.DataCapInfo(ctx)
+// DataCapInfo returns the cached usage or [datacap.ErrUnavailable] before the first reading.
+func (r *LocalBackend) DataCapInfo(context.Context) (*datacap.Info, error) {
+	return r.dataCap.Info()
 }
 
-// DataCapUpdates returns the channel that receives datacap updates from the
-// upstream SSE stream. The stream runs while the VPN is connected; the channel
-// is never closed so callers should select on it alongside a context or other
-// signal.
-func (r *LocalBackend) DataCapUpdates() <-chan *account.DataCapInfo {
-	return r.dataCapCh
-}
-
-func (r *LocalBackend) updateDataCapStream(status vpn.VPNStatus) {
-	r.dataCapMu.Lock()
-	defer r.dataCapMu.Unlock()
-	if status == vpn.Connected {
-		if r.stopDataCap != nil {
-			return // already running
+func readDataCap(read datacap.ReadFunc) datacap.ReadFunc {
+	return func(ctx context.Context) (*datacap.Info, error) {
+		if settings.IsPro() {
+			return &datacap.Info{}, nil
 		}
-		ctx, cancel := context.WithCancel(r.ctx)
-		r.stopDataCap = cancel
-		go func() {
-			_ = r.accountClient.DataCapStream(ctx, func(info *account.DataCapInfo) {
-				// Non-blocking send; drops stale updates if the reader is slow.
-				select {
-				case r.dataCapCh <- info:
-				default:
-					select {
-					case <-r.dataCapCh:
-					default:
-					}
-					r.dataCapCh <- info
-				}
-			})
-		}()
-		slog.Debug("Started datacap SSE stream")
-	} else if r.stopDataCap != nil {
-		r.stopDataCap()
-		r.stopDataCap = nil
-		slog.Debug("Stopped datacap SSE stream")
+		return read(ctx)
 	}
+}
+
+func (r *LocalBackend) startDataCapListeners() {
+	status := func() vpn.VPNStatus { return "" }
+	if r.vpnClient != nil {
+		status = r.vpnClient.Status
+	}
+	r.startDataCapListenersWith(status)
+}
+
+func (r *LocalBackend) startDataCapListenersWith(vpnStatus func() vpn.VPNStatus) {
+	events.SubscribeContext(r.ctx, func(account.UserChangeEvent) { r.refreshDataCapIfChanged() })
+	r.refreshDataCapIfChanged()
+	var statusMu sync.Mutex
+	events.SubscribeContext(r.ctx, func(evt vpn.StatusUpdateEvent) {
+		r.refreshDataCapIfChanged()
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		r.dataCap.SetConnected(evt.Status == vpn.Connected)
+	})
+	// Serialize the initial snapshot with callbacks to avoid overwriting a newer status.
+	statusMu.Lock()
+	r.dataCap.SetConnected(vpnStatus() == vpn.Connected)
+	statusMu.Unlock()
+	r.dataCap.Start()
+}
+
+func (r *LocalBackend) refreshDataCapIfChanged() {
+	r.dataCapAccountMu.Lock()
+	defer r.dataCapAccountMu.Unlock()
+	now := currentDataCapAccount()
+	// Signing out keeps the device estimate unless it ends Pro.
+	if now == r.dataCapAccount || (now.id == 0 && now.pro == r.dataCapAccount.pro) {
+		return
+	}
+	r.dataCapAccount = now
+	r.dataCap.Refresh()
+}
+
+type dataCapAccount struct {
+	id  int64
+	pro bool
+}
+
+func currentDataCapAccount() dataCapAccount {
+	return dataCapAccount{settings.GetInt64(settings.UserIDKey), settings.IsPro()}
 }
 
 func (r *LocalBackend) RemoveDevice(ctx context.Context, deviceID string) (*account.LinkResponse, error) {

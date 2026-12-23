@@ -427,6 +427,14 @@ func (m *Manager) marshalOptions(opts any) ([]byte, error) {
 	return json.MarshalContext(m.regContext(), opts)
 }
 
+// ServerOrigin reports whether tag belongs to Lantern and whether it is managed.
+func (m *Manager) ServerOrigin(tag string) (lantern, known bool) {
+	m.access.RLock()
+	defer m.access.RUnlock()
+	s, known := m.servers[tag]
+	return known && s.IsLantern, known
+}
+
 func (m *Manager) GetServerByTag(tag string) (*Server, bool) {
 	start := time.Now()
 	m.access.RLock()

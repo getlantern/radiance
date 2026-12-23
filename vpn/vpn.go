@@ -146,17 +146,15 @@ func (c *VPNClient) SetInviterTickets(src InviterTickets) {
 	c.inviterTickets = src
 }
 
-// SetUsageStats makes tunnels started from now on count their bytes by path
-// into stats. isPrivate reports whether an outbound tag is a server the user
-// added rather than one of Lantern's.
-func (c *VPNClient) SetUsageStats(stats *UsageStats, isPrivate func(tag string) bool) {
+// SetUsageStats enables per-path accounting for future tunnels, or disables it if stats is nil.
+func (c *VPNClient) SetUsageStats(stats *UsageStats, origin func(tag string) (lantern, known bool)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if stats == nil {
 		c.usage = nil
 		return
 	}
-	c.usage = &usageSink{stats: stats, isPrivate: isPrivate}
+	c.usage = &usageSink{stats: stats, origin: origin}
 }
 
 // newTunnel returns an unstarted tunnel for boxOptions. Caller holds c.mu.

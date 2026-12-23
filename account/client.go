@@ -101,11 +101,11 @@ func withoutURL(err error) error {
 	return err
 }
 
-func redactDeviceID(path string) string {
+func redactDeviceID(s string) string {
 	if id := settings.GetString(settings.DeviceIDKey); id != "" {
-		return strings.ReplaceAll(path, id, "[device-id]")
+		return strings.ReplaceAll(s, id, "[device-id]")
 	}
-	return path
+	return s
 }
 
 // sendRequest sends an HTTP request to the specified URL with the given method, query parameters,
@@ -186,7 +186,7 @@ func (a *Client) sendRequest(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		a.logger.Debug("error response", "path", redactDeviceID(req.URL.Path), "status", resp.StatusCode)
-		return nil, fmt.Errorf("unexpected status %v body %s", resp.StatusCode, sanitizeResponseBody(respBody))
+		return nil, fmt.Errorf("unexpected status %v body %s", resp.StatusCode, redactDeviceID(string(sanitizeResponseBody(respBody))))
 	}
 
 	if len(respBody) == 0 {

@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/backend"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/peer"
 	"github.com/getlantern/radiance/unbounded"
@@ -140,13 +140,33 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 	})
 }
 
-// DataCapStream streams data-cap updates while the VPN is connected. Blocks until ctx is cancelled.
-func (c *Client) DataCapStream(ctx context.Context, handler func(account.DataCapInfo)) error {
+// DataCapStream delivers available snapshots on subscription and updates until ctx is canceled.
+func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
+	return c.dataCapStream(ctx, handler, c.localDataCapEstimate)
+}
+
+func (c *Client) dataCapStream(ctx context.Context, handler func(datacap.Info), local func() (*datacap.Info, bool)) error {
+	// Serialize fallback reads with remote delivery during handoff.
+	var mu sync.Mutex
+	send := func(info datacap.Info) {
+		mu.Lock()
+		defer mu.Unlock()
+		handler(info)
+	}
+	sendLocal := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if info, ok := local(); ok {
+			handler(*info)
+		}
+	}
+	events.SubscribeContext(ctx, func(datacap.InfoEvent) { sendLocal() })
+	sendLocal()
 	if c.localOnly {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return c.dataCapStream(ctx, handler)
+	return c.remoteDataCapStream(ctx, send)
 }
 
 // PeerStatusEvents streams peer-share lifecycle status changes. Frames may
