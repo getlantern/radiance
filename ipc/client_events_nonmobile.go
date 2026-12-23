@@ -6,7 +6,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/getlantern/radiance/account"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/peer"
 	"github.com/getlantern/radiance/unbounded"
 	"github.com/getlantern/radiance/vpn"
@@ -79,9 +79,9 @@ func (c *Client) VPNStatusEvents(ctx context.Context, handler func(vpn.StatusUpd
 	})
 }
 
-// DataCapStream streams data-cap updates while the VPN is connected. Blocks until ctx is cancelled.
-func (c *Client) DataCapStream(ctx context.Context, handler func(account.DataCapInfo)) error {
-	return c.dataCapStream(ctx, handler)
+// DataCapStream delivers available snapshots on subscription and updates until ctx is canceled.
+func (c *Client) DataCapStream(ctx context.Context, handler func(datacap.Info)) error {
+	return c.remoteDataCapStream(ctx, handler)
 }
 
 // PeerStatusEvents streams peer-share lifecycle status changes. Frames arrive

@@ -113,6 +113,7 @@ type UsageStats struct {
 	loc  func() *time.Location
 
 	pending [usageCategories]struct{ up, down atomic.Int64 }
+	lantern ByteCounter
 	// pendingFrom is when the pending totals last went from empty to not,
 	// in Unix nanoseconds, or 0 while they're empty. A save compares it with
 	// a reset another store made, to keep bytes counted after the reset.
@@ -147,6 +148,32 @@ func NewUsageStats(path string) *UsageStats {
 	shareUsageFile(path, false)
 	shareUsageFile(path+".lock", false)
 	return &UsageStats{path: path, now: time.Now, loc: helper.LocalZone, since: readUsage(path).Since}
+}
+
+// ByteCounter receives concurrent updates on the data path and must not block on I/O.
+type ByteCounter interface {
+	// Sample runs on the throughput tick, even without traffic.
+	Sample()
+	// Add counts n bytes moving now. Zero reports traffic that may turn out
+	// to be metered.
+	Add(n int64)
+	// AddIdle is Add for bytes that moved earlier, reported without traffic now.
+	AddIdle(n int64)
+}
+
+// SetLanternCounter enables metering of managed Lantern traffic before the tunnel starts.
+func (s *UsageStats) SetLanternCounter(c ByteCounter) {
+	s.lantern = c
+}
+
+func (s *UsageStats) meter(n int64, live bool) {
+	switch {
+	case s.lantern == nil:
+	case live:
+		s.lantern.Add(n)
+	default:
+		s.lantern.AddIdle(n)
+	}
 }
 
 // count adds n bytes, sent if up, to c's pending total. It runs on the data
@@ -514,8 +541,8 @@ func (s *UsageStats) Stop() {
 
 // usageSink is what a tunnel's tracker needs to count bytes by path.
 type usageSink struct {
-	stats     *UsageStats
-	isPrivate func(tag string) bool
+	stats  *UsageStats
+	origin func(tag string) (lantern, known bool)
 }
 
 // hedgeReports forwards the hedges' reports to the tunnel's tracker once it

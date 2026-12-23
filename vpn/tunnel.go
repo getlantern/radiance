@@ -328,10 +328,7 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	if err != nil {
 		return fmt.Errorf("create clash mode manager: %w", err)
 	}
-	t.connTracker = startConnTracker(t.ctx, instance.Outbound())
-	if t.usage != nil {
-		t.connTracker.usage, t.connTracker.isPrivate = t.usage.stats, t.usage.isPrivate
-	}
+	t.connTracker = startConnTracker(t.ctx, instance.Outbound(), t.usage)
 	t.hedgeReports.tracker.Store(t.connTracker)
 	instance.Router().AppendTracker(t.connTracker)
 	t.closers = append(t.closers, t.connTracker)

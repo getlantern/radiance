@@ -19,6 +19,7 @@ import (
 	"github.com/getlantern/radiance/common/env"
 	"github.com/getlantern/radiance/common/settings"
 	"github.com/getlantern/radiance/config"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/internal/hostaccess"
@@ -1422,7 +1423,15 @@ func (s *localapi) accountOAuthDeviceLimitHandler(w http.ResponseWriter, r *http
 
 func (s *localapi) accountDataCapHandler(w http.ResponseWriter, r *http.Request) {
 	info, err := s.backend(r.Context()).DataCapInfo(r.Context())
-	if err != nil {
+	writeDataCapInfo(w, info, err)
+}
+
+func writeDataCapInfo(w http.ResponseWriter, info *datacap.Info, err error) {
+	switch {
+	case errors.Is(err, datacap.ErrUnavailable):
+		http.Error(w, datacap.ErrUnavailable.Error(), http.StatusServiceUnavailable)
+		return
+	case err != nil:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -1430,24 +1439,14 @@ func (s *localapi) accountDataCapHandler(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *localapi) accountDataCapStreamHandler(w http.ResponseWriter, r *http.Request) {
-	flusher := sseWriter(w)
-	if flusher == nil {
-		return
-	}
-	ch := s.backend(r.Context()).DataCapUpdates()
-	for {
-		select {
-		case info := <-ch:
-			data, err := json.Marshal(info)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			flusher.Flush()
-		case <-r.Context().Done():
-			return
-		}
-	}
+	streamDataCap(w, r, s.backend(r.Context()).DataCapInfo)
+}
+
+func streamDataCap(w http.ResponseWriter, r *http.Request, read datacap.ReadFunc) {
+	sseStateStream[datacap.InfoEvent](w, r, func() (*datacap.Info, bool) {
+		info, err := read(r.Context())
+		return info, err == nil
+	})
 }
 
 ///////////////////

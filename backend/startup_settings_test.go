@@ -7,9 +7,10 @@ import (
 	"testing"
 
 	"github.com/Xuanwo/go-locale"
-	"github.com/getlantern/radiance/common/settings"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/radiance/common/settings"
 )
 
 func TestStartupSettingsPreserveSavedPreferences(t *testing.T) {
@@ -108,8 +109,10 @@ func TestTelemetryChoiceSettlesConsent(t *testing.T) {
 	for _, consent := range []bool{false, true} {
 		t.Run(map[bool]string{false: "disabled", true: "enabled"}[consent], func(t *testing.T) {
 			dir := t.TempDir()
+			t.Setenv("HOME", t.TempDir())
 			r := proxylessBackend(t, dir, cachedConfig())
 			t.Cleanup(r.stopTelemetry)
+			require.NoError(t, settings.Set(settings.DataPathKey, dir))
 			require.NoError(t, settings.Set(settings.TelemetryKey, consent))
 			require.False(t, settings.GetBool(settings.TelemetryConsentSettledKey))
 
@@ -128,7 +131,10 @@ func TestTelemetryChoiceSettlesConsent(t *testing.T) {
 func TestApplyStartupSettingsResetsTelemetryOnce(t *testing.T) {
 	settings.Reset()
 	t.Cleanup(settings.Reset)
-	require.NoError(t, settings.InitSettings(t.TempDir()))
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	require.NoError(t, settings.InitSettings(dir))
+	require.NoError(t, settings.Set(settings.DataPathKey, dir))
 	require.NoError(t, settings.Set(settings.TelemetryKey, true))
 
 	applyStartupSettings(Options{PreserveTelemetryConsent: true})

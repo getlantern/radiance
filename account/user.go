@@ -18,6 +18,7 @@ import (
 	"github.com/getlantern/radiance/common/atomicfile"
 	"github.com/getlantern/radiance/common/fileperm"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/traces"
 )
@@ -108,36 +109,20 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse) (*UserDat
 	return a.setDataLocked(login, true), nil
 }
 
-type DataCapInfo struct {
-	// Whether data cap is enabled for this device/user
-	Enabled bool `json:"enabled"`
-	// Data cap usage details (only populated if enabled is true)
-	Usage *DataCapUsageDetails `json:"usage,omitempty"`
-	// Exhausted is set locally when the SSE stream emits cap_exhausted. It is not
-	// part of the server JSON payload.
-	Exhausted bool `json:"exhausted,omitempty"`
-}
-
-type DataCapUsageDetails struct {
-	BytesAllotted      string `json:"bytesAllotted"`
-	BytesUsed          string `json:"bytesUsed"`
-	AllotmentStartTime string `json:"allotmentStartTime"`
-	AllotmentEndTime   string `json:"allotmentEndTime"`
-}
-
-func (a *Client) DataCapInfo(ctx context.Context) (*DataCapInfo, error) {
+// DataCapInfo fetches the server’s current usage for this device.
+func (a *Client) DataCapInfo(ctx context.Context) (*datacap.Info, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "data_cap_info")
 	defer span.End()
 
 	getURL := "/datacap/" + settings.GetString(settings.DeviceIDKey)
-	headers := map[string]string{
-		"Content-Type": "application/json",
-	}
+	// Without a usage record, the server picks the cap by the client's location.
+	headers := common.LocationHeaders()
+	headers["Content-Type"] = "application/json"
 	resp, err := a.sendRequest(ctx, "GET", getURL, nil, headers, nil)
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("getting datacap info: %w", err))
 	}
-	var usage *DataCapInfo
+	var usage *datacap.Info
 	if err := json.Unmarshal(resp, &usage); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling datacap info response: %w", err))
 	}

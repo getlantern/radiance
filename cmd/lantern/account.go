@@ -3,15 +3,19 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 
 	"github.com/getlantern/radiance/account"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/ipc"
 )
 
@@ -277,10 +281,18 @@ func accountSetEmail(ctx context.Context, c *ipc.Client) error {
 
 func accountDataUsage(ctx context.Context, c *ipc.Client) error {
 	info, err := c.DataCapInfo(ctx)
+	return printDataUsage(os.Stdout, info, err)
+}
+
+func printDataUsage(w io.Writer, info *datacap.Info, err error) error {
+	if errors.Is(err, datacap.ErrUnavailable) {
+		fmt.Fprintln(w, "Data usage is unavailable.")
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Enabled: %t\n", info.Enabled)
+	fmt.Fprintf(w, "Enabled: %t\n", info.Enabled)
 	if !info.Enabled {
 		return nil
 	}
@@ -290,13 +302,19 @@ func accountDataUsage(ctx context.Context, c *ipc.Client) error {
 	bytesAllowed, _ := strconv.Atoi(info.Usage.BytesAllotted)
 	BytesUsed, _ := strconv.Atoi(info.Usage.BytesUsed)
 	resetTime := info.Usage.AllotmentEndTime
+	if end, err := time.Parse(time.RFC3339, resetTime); err == nil && !time.Now().Before(end) {
+		fmt.Fprintf(w, "The last allotment ended at %s.\n", resetTime)
+		return nil
+	}
 
-	fmt.Printf(
+	fmt.Fprintf(w,
 		"Data used: %.2f MB / %.2f MB (%.2f%%)\n",
 		float64(BytesUsed)/1e6, float64(bytesAllowed)/1e6,
 		100*float64(BytesUsed)/float64(bytesAllowed),
 	)
-	fmt.Printf("Resets at: %s\n", resetTime)
+	if resetTime != "" {
+		fmt.Fprintf(w, "Resets at: %s\n", resetTime)
+	}
 	return nil
 }
 

@@ -166,6 +166,9 @@ func (s *throughputTracker) sample(now time.Time) {
 		return
 	}
 	s.lastTickAt = now
+	if usage := s.manager.usage; usage != nil && usage.lantern != nil {
+		usage.lantern.Sample()
+	}
 
 	clear(s.deltas)
 	clear(s.nextSeen)
@@ -180,7 +183,7 @@ func (s *throughputTracker) sample(now time.Time) {
 		// would hold its bytes until it closed; this walk already visits it
 		// every tick, so it settles here at no extra wakeup.
 		if rec.undecided.Load() && now.Sub(rec.createdAt) >= usageHedgeWait {
-			s.manager.settleUsage(rec)
+			s.manager.settleUsage(rec, false)
 		}
 	}
 

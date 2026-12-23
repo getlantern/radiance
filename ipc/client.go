@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/helper"
 	"github.com/getlantern/radiance/issue"
 	rlog "github.com/getlantern/radiance/log"
@@ -706,11 +706,17 @@ func (c *Client) OAuthDeviceLimitCallback(context.Context, string) error {
 	return account.ErrDeviceLimitClient
 }
 
-// DataCapInfo returns the current data cap information as a JSON string.
-func (c *Client) DataCapInfo(ctx context.Context) (*account.DataCapInfo, error) {
-	var resp account.DataCapInfo
-	err := c.doJSON(ctx, http.MethodGet, accountDataCapEndpoint, nil, &resp)
-	return &resp, err
+// DataCapInfo returns cached usage or [datacap.ErrUnavailable] until the first reading.
+func (c *Client) DataCapInfo(ctx context.Context) (*datacap.Info, error) {
+	var resp datacap.Info
+	if err := c.doJSON(ctx, http.MethodGet, accountDataCapEndpoint, nil, &resp); err != nil {
+		var e *Error
+		if errors.As(err, &e) && e.Status == http.StatusServiceUnavailable && e.Message == datacap.ErrUnavailable.Error() {
+			return nil, fmt.Errorf("%w: %w", datacap.ErrUnavailable, err)
+		}
+		return nil, err
+	}
+	return &resp, nil
 }
 
 ///////////////////
@@ -823,6 +829,15 @@ func (c *Client) ReportIssue(ctx context.Context, issueType issue.IssueType, des
 // streams //
 /////////////
 
+func (c *Client) remoteDataCapStream(ctx context.Context, handler func(datacap.Info)) error {
+	return c.sseRetryLoop(ctx, accountDataCapStreamEndpoint, func(data []byte) {
+		var info datacap.Info
+		if err := json.Unmarshal(data, &info); err == nil {
+			handler(info)
+		}
+	})
+}
+
 // sseStableAfter is how long an accepted stream must stay open before its end resets the retry
 // backoff. Resetting on every accepted stream would let a server that accepts and then
 // immediately closes drive a tight loop.
@@ -848,57 +863,6 @@ func (c *Client) sseRetryLoop(ctx context.Context, endpoint string, handler func
 		bo.Wait(ctx)
 	}
 	return ctx.Err()
-}
-
-// dataCapStream runs the data-cap SSE stream only while the VPN is connected. Blocks until ctx
-// is cancelled.
-func (c *Client) dataCapStream(ctx context.Context, handler func(account.DataCapInfo)) error {
-	var (
-		mu       sync.Mutex
-		cancelFn context.CancelFunc
-	)
-
-	decode := func(data []byte) {
-		var info account.DataCapInfo
-		if err := json.Unmarshal(data, &info); err == nil {
-			handler(info)
-		}
-	}
-
-	start := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if cancelFn != nil {
-			return
-		}
-		subCtx, cancel := context.WithCancel(ctx)
-		cancelFn = cancel
-		go c.sseRetryLoop(subCtx, accountDataCapStreamEndpoint, decode)
-	}
-
-	stop := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if cancelFn != nil {
-			cancelFn()
-			cancelFn = nil
-		}
-	}
-	defer stop()
-
-	// check if VPN is already connected before starting the stream, otherwise we might miss the
-	// "connected" event that triggers the stream start
-	if status, err := c.VPNStatus(ctx); err == nil && status == vpn.Connected {
-		start()
-	}
-
-	return c.VPNStatusEvents(ctx, func(evt vpn.StatusUpdateEvent) {
-		if evt.Status == vpn.Connected {
-			start()
-		} else {
-			stop()
-		}
-	})
 }
 
 /////////////

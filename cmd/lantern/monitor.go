@@ -16,9 +16,9 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/getlantern/radiance/account"
 	"github.com/getlantern/radiance/common"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/ipc"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
@@ -53,7 +53,7 @@ type monitorSnapshot struct {
 	Status           statusSnapshot         `json:"status"`
 	Mode             string                 `json:"mode"`
 	Throughput       vpn.ThroughputSnapshot `json:"throughput"`
-	DataCap          *account.DataCapInfo   `json:"data_cap,omitempty"`
+	DataCap          *datacap.Info          `json:"data_cap,omitempty"`
 	DataCapStreaming bool                   `json:"data_cap_streaming"`
 	DataCapAgeMs     int64                  `json:"data_cap_age_ms,omitempty"`
 	Settings         map[string]any         `json:"settings"`
@@ -111,7 +111,7 @@ func runMonitor(ctx context.Context, c *ipc.Client, cmd *MonitorCmd) error {
 	}
 
 	state := newMonitorState(cmd.Logs)
-	go state.streamDataCap(ctx, c)
+	go c.DataCapStream(ctx, state.setDataCap)
 	go state.tailLogs(ctx, c)
 
 	st := newReconnect(cmd.ReconnectTimeout)
@@ -346,6 +346,11 @@ func renderMonitor(w io.Writer, snap *monitorSnapshot, width int) {
 func renderDataCap(w io.Writer, snap *monitorSnapshot) {
 	dc := snap.DataCap
 	if dc != nil && dc.Enabled && dc.Usage != nil {
+		end, endErr := time.Parse(time.RFC3339, dc.Usage.AllotmentEndTime)
+		if endErr == nil && !time.Now().Before(end) {
+			fmt.Fprintf(w, "Data cap: last allotment ended %s%s%s", end.Local().Format("2006-01-02 15:04"), eol, eol)
+			return
+		}
 		used, _ := strconv.ParseInt(dc.Usage.BytesUsed, 10, 64)
 		allotted, _ := strconv.ParseInt(dc.Usage.BytesAllotted, 10, 64)
 		line := fmt.Sprintf("Data cap: %s / %s used", formatBytes(used), formatBytes(allotted))
@@ -356,8 +361,8 @@ func renderDataCap(w io.Writer, snap *monitorSnapshot) {
 			}
 		}
 		fmt.Fprintf(w, "%s%s", line, eol)
-		if t, err := time.Parse(time.RFC3339, dc.Usage.AllotmentEndTime); err == nil {
-			fmt.Fprintf(w, "  resets %s%s", t.Local().Format("2006-01-02 15:04"), eol)
+		if endErr == nil {
+			fmt.Fprintf(w, "  resets %s%s", end.Local().Format("2006-01-02 15:04"), eol)
 		}
 	} else {
 		fmt.Fprintf(w, "Data cap: no samples yet%s", eol)
@@ -653,7 +658,7 @@ func isGroupTag(tag string) bool {
 
 type monitorState struct {
 	mu          sync.Mutex
-	dataCap     atomic.Pointer[account.DataCapInfo]
+	dataCap     atomic.Pointer[datacap.Info]
 	dataCapAt   atomic.Int64 // unix nanoseconds of last update; 0 if never
 	logCapacity int
 	logs        []logEvent
@@ -665,7 +670,7 @@ func newMonitorState(logCapacity int) *monitorState {
 	return &monitorState{logCapacity: logCapacity}
 }
 
-func (s *monitorState) setDataCap(info account.DataCapInfo) {
+func (s *monitorState) setDataCap(info datacap.Info) {
 	cp := info
 	s.dataCap.Store(&cp)
 	s.dataCapAt.Store(time.Now().UnixNano())
@@ -696,20 +701,6 @@ func (s *monitorState) fillSnapshot(snap *monitorSnapshot, logLimit int) {
 		out = out[:logLimit]
 	}
 	snap.RecentLogs = out
-}
-
-func (s *monitorState) streamDataCap(ctx context.Context, c *ipc.Client) {
-	for ctx.Err() == nil {
-		_ = c.DataCapStream(ctx, s.setDataCap)
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
-	}
 }
 
 func (s *monitorState) tailLogs(ctx context.Context, c *ipc.Client) {
