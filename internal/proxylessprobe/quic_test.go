@@ -124,6 +124,19 @@ func TestQUICProbeCountsTransferredBytes(t *testing.T) {
 	assert.EqualValues(t, gz.Len(), result.Bytes, "counting the bytes transferred, not the decompressed ones")
 }
 
+func TestQUICProbeCompletesAnUnsizedBody(t *testing.T) {
+	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+		// Flushing before the handler returns leaves the length undeclared.
+		_, _ = w.Write([]byte("hello"))
+		w.(http.Flusher).Flush()
+	})
+	pool := poolOf(t, certSrv.Certificate())
+
+	result := fetchOnce(t, pool, &directPath{}, "https://127.0.0.1:"+strconv.Itoa(port)+"/a", C.ProxylessProbeNetworkQUIC, 100, 5000)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Outcome)
+	assert.EqualValues(t, 5, result.Bytes)
+}
+
 func TestQUICProbeRunsItsStrategies(t *testing.T) {
 	port, certSrv := newH3Server(t, hello)
 	url := "https://127.0.0.1:" + strconv.Itoa(port) + "/a"

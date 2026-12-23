@@ -91,9 +91,13 @@ func (r *Runner) Run(ctx context.Context) {
 		var interrupted, moved bool
 		result, ok := r.prober.run(ctx, path, p.probe, func() bool {
 			now := path.Network()
-			// Probes that arrived while the network was unknown learn it here.
+			// Probes that arrived while the network was unknown learn it here, the
+			// running one included.
 			r.Store.runnableOn(now)
-			moved = moved || (network != "" && now != "" && now != network)
+			moved = moved || (p.network != "" && now != "" && now != p.network)
+			if p.network == "" {
+				p.network = now
+			}
 			interrupted = interrupted || now != network || r.pathChanged(path)
 			return interrupted
 		})

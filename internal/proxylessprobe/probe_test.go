@@ -652,6 +652,31 @@ func TestRunnerDropsAProbeInterruptedAfterAStrategy(t *testing.T) {
 	assert.Empty(t, store.Results(time.Now()))
 }
 
+func TestRunnerBindsARunningProbeToTheFirstKnownNetwork(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	for next, results := range map[string]int{"wifi": 1, "cell": 0} {
+		t.Run(next, func(t *testing.T) {
+			store := NewStore()
+			first := &directPath{}
+			first.network.Store("")
+			first.onDial = func(string, netip.AddrPort) error {
+				first.network.Store("wifi")
+				return nil
+			}
+			stop := startRunner(t, store, pool, func() (Path, bool) { return first, len(first.dials()) == 0 })
+			store.Add([]C.ProxylessProbe{probeFor(srv.URL, srv.URL, "")}, time.Now())
+			require.Eventually(t, func() bool { return len(first.dials()) == 1 && len(pendingTokens(store)) == 1 }, 5*time.Second, 5*time.Millisecond)
+			stop()
+
+			second := &directPath{}
+			second.network.Store(next)
+			startRunner(t, store, pool, func() (Path, bool) { return second, true })
+			require.Eventually(t, func() bool { return idle(store) }, 5*time.Second, 5*time.Millisecond)
+			assert.Len(t, store.Results(time.Now()), results, "a probe that started on wifi runs again only there")
+		})
+	}
+}
+
 func TestRunnersDoNotOverlap(t *testing.T) {
 	store := NewStore()
 	release := make(chan struct{})

@@ -102,13 +102,6 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	gap = min(gap, maxGap)
 	ended := func() bool { return ctx.Err() != nil || stop() }
 
-	fetch := func(t target, strategy string) (C.ProxylessProbeAttempt, bool) {
-		if ended() {
-			return C.ProxylessProbeAttempt{}, false
-		}
-		attempt := pr.fetch(ctx, path, t, strategy)
-		return attempt, attempt.Outcome != "" && !ended()
-	}
 	fetchControl := func() (string, bool) {
 		if !control.addr.IsValid() {
 			var err error
@@ -116,8 +109,11 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 				return "", false
 			}
 		}
-		attempt, ok := fetch(control, C.ProxylessProbeStrategyPlain)
-		return attempt.Outcome, ok
+		if ended() {
+			return "", false
+		}
+		attempt := pr.fetch(ctx, path, control, C.ProxylessProbeStrategyPlain)
+		return attempt.Outcome, attempt.Outcome != "" && !ended()
 	}
 	var ok bool
 	if result.ControlBefore, ok = fetchControl(); !ok {
@@ -135,9 +131,9 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 		if site.addr.IsValid() && !pr.sleep(ctx, gap) || ended() {
 			return result, false
 		}
-		attempt, ok := fetch(site, strategy)
+		attempt := pr.fetch(ctx, path, site, strategy)
 		result.Attempts = append(result.Attempts, attempt)
-		if !ok {
+		if attempt.Outcome == "" || ended() {
 			return result, false
 		}
 	}
