@@ -44,6 +44,13 @@ func (r *Runner) Run(ctx context.Context) {
 	if jitter == nil {
 		jitter = func() time.Duration { return rand.N(maxJitter) }
 	}
+	r.Store.setNetwork(func() string {
+		path, ok := r.Path()
+		if !ok {
+			return ""
+		}
+		return path.Network()
+	})
 	loggedSelfCapture := false
 	retry := r.pathRetry
 	if retry <= 0 {
@@ -86,7 +93,7 @@ func (r *Runner) Run(ctx context.Context) {
 		var interrupted, moved bool
 		result, ok := r.prober.run(ctx, path, p.probe, func() bool {
 			now := path.Network()
-			// Probes that arrived during this one learn their network here.
+			// Probes that arrived while the network was unknown learn it here.
 			r.Store.runnableOn(now)
 			moved = moved || (network != "" && now != "" && now != network)
 			interrupted = interrupted || now != network || r.pathChanged(path)

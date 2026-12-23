@@ -33,8 +33,9 @@ type directPath struct {
 	// onDial, if set, runs before each dial and can fail it.
 	onDial func(strategy string, destination netip.AddrPort) error
 	// hosts resolves names; a name not in it fails.
-	hosts   map[string]netip.Addr
-	network atomic.Value
+	hosts     map[string]netip.Addr
+	lookupErr error
+	network   atomic.Value
 
 	mu      sync.Mutex
 	dialed  []string
@@ -75,6 +76,9 @@ func (d *directPath) ListenPacketStrategy(_ context.Context, strategy string, de
 }
 
 func (d *directPath) LookupIPv4(_ context.Context, host string) ([]netip.Addr, error) {
+	if d.lookupErr != nil {
+		return nil, d.lookupErr
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.lookups = append(d.lookups, host)
@@ -122,7 +126,7 @@ func fetchOnce(t *testing.T, pool *x509.CertPool, path Path, url, network string
 	t.Helper()
 	tgt, ok := parseTarget(url, C.ProxylessProbe{Network: network, Bytes: bytes, TimeoutMs: timeoutMs})
 	require.True(t, ok)
-	tgt.addr = lookup(t.Context(), path, tgt.url)
+	tgt.addr, _ = lookup(t.Context(), path, tgt.url)
 	pr := newProber(pool)
 	return pr.fetch(t.Context(), path, tgt, "")
 }
@@ -206,6 +210,16 @@ func TestProbeDNSFailure(t *testing.T) {
 	result, ok = pr.run(t.Context(), path, probeFor(srv.URL, "https://blocked.example/a", ""), never)
 	require.True(t, ok)
 	assert.Equal(t, C.ProxylessProbeResult{Token: "tok", ControlBefore: C.ProxylessProbeOutcomeDNSFailed}, result)
+}
+
+func TestProbeWithoutAResolverIsDropped(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	pr := newProber(pool)
+	path := &directPath{lookupErr: outline.ErrNoEncryptedResolver}
+	_, ok := pr.run(t.Context(), path, probeFor(srv.URL, "https://control.example/a", ""), never)
+	assert.False(t, ok, "it says nothing about the control")
+	_, ok = pr.run(t.Context(), path, probeFor("https://site.example/a", srv.URL, ""), never)
+	assert.False(t, ok, "nor about the site")
 }
 
 func TestProbeUnsupportedStrategy(t *testing.T) {
@@ -535,6 +549,29 @@ func TestRunnerDropsProbesOnANetworkChange(t *testing.T) {
 		third.Token = "tok3"
 		store.Add([]C.ProxylessProbe{third}, time.Now())
 		require.Eventually(t, func() bool { return len(store.Results(time.Now())) == 1 }, 5*time.Second, 5*time.Millisecond, "a probe issued on the new network runs")
+	})
+	t.Run("while one waits out a gap", func(t *testing.T) {
+		store := NewStore()
+		path := &directPath{}
+		path.network.Store("wifi")
+		pr := newProber(pool)
+		pr.wait = func(context.Context, time.Duration) bool {
+			second := probeFor(srv.URL, srv.URL, "")
+			second.Token = "tok2"
+			store.Add([]C.ProxylessProbe{second}, time.Now())
+			path.network.Store("cell")
+			return true
+		}
+		store.Add([]C.ProxylessProbe{probeFor(srv.URL, srv.URL, "")}, time.Now())
+		r := &Runner{Store: store, Path: func() (Path, bool) { return path, true }, jitter: func() time.Duration { return 0 }, prober: pr}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		require.Eventually(t, func() bool { return len(path.dials()) == 1 && idle(store) }, 5*time.Second, 5*time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		assert.Len(t, path.dials(), 1, "a probe that arrived on the old network never runs on the new one")
+		assert.Empty(t, store.Results(time.Now()))
 	})
 	t.Run("while idle", func(t *testing.T) {
 		store := NewStore()

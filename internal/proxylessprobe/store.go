@@ -32,7 +32,8 @@ type pendingProbe struct {
 	probe    C.ProxylessProbe
 	received time.Time
 	tries    int
-	// network is the first one seen after the probe arrived, "" until one is.
+	// network is the one the probe arrived on, or if that wasn't known, the
+	// first one seen after.
 	network string
 }
 
@@ -50,6 +51,9 @@ type Store struct {
 	running string
 	results []pendingResult
 	wake    chan struct{}
+	// network returns the network the device is on, "" while unknown. nil until
+	// a Runner sets it.
+	network func() string
 }
 
 // NewStore returns an empty Store.
@@ -67,6 +71,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 	if len(probes) == 0 {
 		return
 	}
+	network := s.currentNetwork()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
@@ -75,7 +80,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 		if p.Token == "" || s.knownLocked(p.Token) {
 			continue
 		}
-		s.pending = append(s.pending, pendingProbe{probe: p, received: now})
+		s.pending = append(s.pending, pendingProbe{probe: p, received: now, network: network})
 		added = true
 	}
 	if over := len(s.pending) - MaxPending; over > 0 {
@@ -84,6 +89,22 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 	if added {
 		s.signalLocked()
 	}
+}
+
+func (s *Store) setNetwork(network func() string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.network = network
+}
+
+func (s *Store) currentNetwork() string {
+	s.mu.Lock()
+	network := s.network
+	s.mu.Unlock()
+	if network == nil {
+		return ""
+	}
+	return network()
 }
 
 func (s *Store) knownLocked(token string) bool {
@@ -166,10 +187,10 @@ func (s *Store) requeue(p pendingProbe) {
 }
 
 // runnableOn tells the store the device is on network, "" when that isn't
-// known, and reports whether a probe is waiting that may run there. The server
+// known, and reports whether the oldest waiting probe may run there. The server
 // attributes a probe to the network it was issued on, so probes that arrived on
-// another network are dropped. While network is unknown, only probes that
-// arrived on an unknown one may run.
+// another network are dropped. While network is unknown none are dropped, and a
+// probe may run only if its own network is unknown too.
 func (s *Store) runnableOn(network string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

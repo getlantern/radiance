@@ -26,7 +26,7 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	// users send.
 	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), &quic.Config{
 		ChromeParrot: true,
-		// The default gives up after 5 seconds, whatever t.timeout allows.
+		// The default gives up after 5 seconds of silence, whatever t.timeout allows.
 		HandshakeIdleTimeout: t.timeout,
 	})
 	if err != nil {

@@ -46,9 +46,11 @@ type Path interface {
 	// They return outline.ErrUnsupportedStrategy for one they can't run.
 	DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error)
 	ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error)
+	// LookupIPv4 returns outline.ErrNoEncryptedResolver when it can't look
+	// anything up.
 	LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error)
-	// Network identifies the network the device is on. It changes when the
-	// device moves to another one, and is constant when that can't be told.
+	// Network identifies the network the device is on, or is "" while that
+	// isn't known. It changes when the device moves to another one.
 	Network() string
 }
 
@@ -107,7 +109,10 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	}
 	fetchControl := func() (string, bool) {
 		if !control.addr.IsValid() {
-			control.addr = lookup(ctx, path, control.url)
+			var err error
+			if control.addr, err = lookup(ctx, path, control.url); errors.Is(err, outline.ErrNoEncryptedResolver) {
+				return "", false
+			}
 		}
 		attempt, ok := fetch(control, C.ProxylessProbeStrategyPlain)
 		return attempt.Outcome, ok
@@ -119,7 +124,10 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	if result.ControlBefore != C.ProxylessProbeOutcomeCompleted {
 		return result, true
 	}
-	site.addr = lookup(ctx, path, site.url)
+	var err error
+	if site.addr, err = lookup(ctx, path, site.url); errors.Is(err, outline.ErrNoEncryptedResolver) {
+		return result, false
+	}
 	for _, strategy := range pr.order(p.Strategies) {
 		// A site that doesn't resolve sends nothing to space out.
 		if site.addr.IsValid() && !pr.sleep(ctx, gap) {
@@ -183,18 +191,21 @@ func parseTarget(rawURL string, p C.ProxylessProbe) (target, bool) {
 	return target{url: u, network: p.Network, want: want, timeout: min(timeout, maxTimeout)}, true
 }
 
-// lookup returns u's address, or an invalid one when it doesn't resolve.
-func lookup(ctx context.Context, path Path, u *url.URL) netip.AddrPort {
+// lookup returns u's address, which is valid only if the error is nil.
+func lookup(ctx context.Context, path Path, u *url.URL) (netip.AddrPort, error) {
 	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
-		return netip.AddrPortFrom(addr.Unmap(), port(u))
+		return netip.AddrPortFrom(addr.Unmap(), port(u)), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	addrs, err := path.LookupIPv4(ctx, u.Hostname())
-	if err != nil || len(addrs) == 0 {
-		return netip.AddrPort{}
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("looking up %q: %w", u.Hostname(), err)
 	}
-	return netip.AddrPortFrom(addrs[0], port(u))
+	if len(addrs) == 0 {
+		return netip.AddrPort{}, fmt.Errorf("%q has no IPv4 address", u.Hostname())
+	}
+	return netip.AddrPortFrom(addrs[0], port(u)), nil
 }
 
 // fetch fetches t with strategy. The attempt has no outcome when t's network
