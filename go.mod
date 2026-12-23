@@ -89,7 +89,7 @@ require (
 	github.com/alexflint/go-arg v1.6.1
 	github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
-	github.com/getlantern/common v1.2.1-0.20261223133631-19c8d73462d5
+	github.com/getlantern/common v1.2.1-0.20261223145932-780fb903497e
 	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/getlantern/glamour v0.0.0-20261220143608-56b0da46bbd0
 	github.com/getlantern/kindling v0.0.0-20261207231303-881a12cf5a9c
