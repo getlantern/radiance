@@ -23,8 +23,8 @@ const (
 	// network the probe was issued on into its token, and the longer it waits
 	// the likelier the device has moved to another.
 	MaxWait = time.Hour
-	// maxTries bounds how often an interrupted probe starts over, since each
-	// start repeats its fetches.
+	// maxTries is how many times a probe may start, the first included, since
+	// each start repeats its fetches.
 	maxTries = 3
 )
 
@@ -32,6 +32,8 @@ type pendingProbe struct {
 	probe    C.ProxylessProbe
 	received time.Time
 	tries    int
+	// network is the first one seen after the probe arrived, "" until one is.
+	network string
 }
 
 type pendingResult struct {
@@ -120,12 +122,12 @@ func (s *Store) expireLocked(now time.Time) {
 
 // take removes and returns the oldest fresh probe, marking it running until
 // finish or requeue is called with it. It returns false while another probe
-// is running.
-func (s *Store) take(now time.Time) (pendingProbe, bool) {
+// is running, and when runnableOn(network) would.
+func (s *Store) take(now time.Time, network string) (pendingProbe, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
-	if s.running != "" || len(s.pending) == 0 {
+	if s.running != "" || !s.runnableOnLocked(network) {
 		return pendingProbe{}, false
 	}
 	p := s.pending[0]
@@ -163,11 +165,32 @@ func (s *Store) requeue(p pendingProbe) {
 	s.signalLocked()
 }
 
-// dropPending drops every waiting probe.
-func (s *Store) dropPending() {
+// runnableOn tells the store the device is on network, "" when that isn't
+// known, and reports whether a probe is waiting that may run there. The server
+// attributes a probe to the network it was issued on, so probes that arrived on
+// another network are dropped. While network is unknown, only probes that
+// arrived on an unknown one may run.
+func (s *Store) runnableOn(network string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pending = nil
+	return s.runnableOnLocked(network)
+}
+
+func (s *Store) runnableOnLocked(network string) bool {
+	if network == "" {
+		return len(s.pending) > 0 && s.pending[0].network == ""
+	}
+	kept := s.pending[:0]
+	for _, p := range s.pending {
+		if p.network == "" {
+			p.network = network
+		}
+		if p.network == network {
+			kept = append(kept, p)
+		}
+	}
+	s.pending = kept
+	return len(kept) > 0
 }
 
 // signalLocked wakes a runner waiting for a probe.

@@ -146,9 +146,21 @@ func TestQUICProbeSendsChromesInitial(t *testing.T) {
 	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	t.Cleanup(func() { sink.Close() })
-	fetchOnce(t, nil, &directPath{}, "https://"+sink.LocalAddr().String()+"/a", C.ProxylessProbeNetworkQUIC, 10, 200)
+	result := fetchOnce(t, nil, &directPath{}, "https://"+sink.LocalAddr().String()+"/a", C.ProxylessProbeNetworkQUIC, 10, 200)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, result.Outcome)
+	require.NoError(t, sink.SetReadDeadline(time.Now().Add(time.Second)))
 	buf := make([]byte, 2048)
 	n, _, err := sink.ReadFrom(buf)
 	require.NoError(t, err)
 	assert.Equal(t, 1250, n, "Chrome's Initial size; quic-go's is 1280")
+}
+
+func TestQUICHandshakeGetsTheWholeTimeout(t *testing.T) {
+	t.Parallel()
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { sink.Close() })
+	result := fetchOnce(t, nil, &directPath{}, "https://"+sink.LocalAddr().String()+"/a", C.ProxylessProbeNetworkQUIC, 10, 6000)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, result.Outcome)
+	assert.GreaterOrEqual(t, result.DurationMs, 5900, "quic-go's default is 5 seconds")
 }

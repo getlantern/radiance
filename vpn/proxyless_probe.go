@@ -135,7 +135,7 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	if c.tunnel == nil || !c.tunnel.manageProbe || c.Status() != Connected {
 		return nil, false
 	}
-	// Cast sees through the wrapper clientcontext puts around every outbound.
+	// Cast sees through the wrapper clientcontext may put around an outbound.
 	out, ok := common.Cast[*outline.Outbound](c.tunnel.liveOutbound(ProxylessProbeTag))
 	if !ok {
 		return nil, false

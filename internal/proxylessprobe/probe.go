@@ -83,7 +83,7 @@ type target struct {
 
 // run runs p's control and strategies through path and returns the result. It
 // returns false when p can't be run, when ctx ended it, or when stop, checked
-// around every fetch, reports true.
+// before and after every fetch, reports true.
 func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop func() bool) (C.ProxylessProbeResult, bool) {
 	result := C.ProxylessProbeResult{Token: p.Token}
 	site, siteOK := parseTarget(p.URL, p)
@@ -98,14 +98,22 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	gap = min(gap, maxGap)
 	ended := func() bool { return ctx.Err() != nil || stop() }
 
-	fetchControl := func() string {
+	fetch := func(t target, strategy string) (C.ProxylessProbeAttempt, bool) {
+		if ended() {
+			return C.ProxylessProbeAttempt{}, false
+		}
+		attempt := pr.fetch(ctx, path, t, strategy)
+		return attempt, attempt.Outcome != "" && !ended()
+	}
+	fetchControl := func() (string, bool) {
 		if !control.addr.IsValid() {
 			control.addr = lookup(ctx, path, control.url)
 		}
-		return pr.fetch(ctx, path, control, C.ProxylessProbeStrategyPlain).Outcome
+		attempt, ok := fetch(control, C.ProxylessProbeStrategyPlain)
+		return attempt.Outcome, ok
 	}
-	result.ControlBefore = fetchControl()
-	if ended() || result.ControlBefore == "" {
+	var ok bool
+	if result.ControlBefore, ok = fetchControl(); !ok {
 		return result, false
 	}
 	if result.ControlBefore != C.ProxylessProbeOutcomeCompleted {
@@ -117,14 +125,17 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 		if site.addr.IsValid() && !pr.sleep(ctx, gap) {
 			return result, false
 		}
-		attempt := pr.fetch(ctx, path, site, strategy)
-		if ended() || attempt.Outcome == "" {
+		attempt, ok := fetch(site, strategy)
+		if !ok {
 			return result, false
 		}
 		result.Attempts = append(result.Attempts, attempt)
 	}
-	result.ControlAfter = fetchControl()
-	return result, !ended()
+	if !pr.sleep(ctx, gap) {
+		return result, false
+	}
+	result.ControlAfter, ok = fetchControl()
+	return result, ok
 }
 
 // order returns strategies in a random order with the plain one last. A
@@ -221,7 +232,6 @@ type download struct {
 	firstByte time.Time
 }
 
-// openOutcome is the outcome of failing to open a connection or socket.
 func openOutcome(err error) string {
 	if errors.Is(err, outline.ErrUnsupportedStrategy) {
 		return C.ProxylessProbeOutcomeUnsupported

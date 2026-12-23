@@ -24,7 +24,11 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
 	// success with it wouldn't be the strategy's. Chrome's handshake is what
 	// users send.
-	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), &quic.Config{ChromeParrot: true})
+	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), &quic.Config{
+		ChromeParrot: true,
+		// The default gives up after 5 seconds, whatever t.timeout allows.
+		HandshakeIdleTimeout: t.timeout,
+	})
 	if err != nil {
 		return download{outcome: quicHandshakeOutcome(ctx, err)}
 	}

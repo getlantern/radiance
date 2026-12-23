@@ -27,17 +27,15 @@ type Runner struct {
 	// jitter returns the wait before each probe; random up to maxJitter
 	// when nil.
 	jitter func() time.Duration
-	// network is the last known network the device was on, "" before any.
-	network string
 	// pathRetry overrides defaultPathRetry when set.
 	pathRetry time.Duration
 	prober    prober
 }
 
 // Run runs probes until ctx ends. A probe ended by ctx goes back on the front
-// of the queue. When the device changes network, the probe running and those
-// waiting are dropped: the server attributes them to the network they were
-// issued on.
+// of the queue, unless it has already started maxTries times. When the device
+// changes network, the probes that arrived on the old one are dropped, the
+// running one included.
 func (r *Runner) Run(ctx context.Context) {
 	if r.prober.now == nil {
 		r.prober.now = time.Now
@@ -61,36 +59,43 @@ func (r *Runner) Run(ctx context.Context) {
 			continue
 		}
 		path, ok := r.Path()
-		if !ok {
-			if !sleep(ctx, retry) {
+		if !ok || !r.Store.runnableOn(path.Network()) {
+			if r.hasPending() && !sleep(ctx, retry) {
 				return
 			}
-			continue
-		}
-		if r.movedNetwork(path) {
 			continue
 		}
 		if !sleep(ctx, jitter()) {
 			return
 		}
 		path, ok = r.Path()
-		if !ok || r.movedNetwork(path) {
+		if !ok {
 			continue
 		}
-		p, ok := r.Store.take(r.prober.now())
+		network := path.Network()
+		if !r.Store.runnableOn(network) {
+			continue
+		}
+		p, ok := r.Store.take(r.prober.now(), network)
 		if !ok {
 			if !sleep(ctx, takeRetry) {
 				return
 			}
 			continue
 		}
+		var interrupted, moved bool
 		result, ok := r.prober.run(ctx, path, p.probe, func() bool {
-			return r.pathChanged(path) || path.Network() != r.network
+			now := path.Network()
+			// Probes that arrived during this one learn their network here.
+			r.Store.runnableOn(now)
+			moved = moved || (network != "" && now != "" && now != network)
+			interrupted = interrupted || now != network || r.pathChanged(path)
+			return interrupted
 		})
 		switch {
-		case r.movedNetwork(path):
+		case moved:
 			r.Store.finish(p, nil)
-		case ctx.Err() != nil, r.pathChanged(path):
+		case !ok && (ctx.Err() != nil || interrupted):
 			r.Store.requeue(p)
 		case !ok:
 			r.Store.finish(p, nil)
@@ -107,18 +112,6 @@ func (r *Runner) Run(ctx context.Context) {
 			r.Store.finish(p, &result)
 		}
 	}
-}
-
-// movedNetwork reports whether the device is on another network than when it
-// was last called, and if so drops the waiting probes.
-func (r *Runner) movedNetwork(path Path) bool {
-	now := path.Network()
-	moved := r.network != "" && now != r.network
-	r.network = now
-	if moved {
-		r.Store.dropPending()
-	}
-	return moved
 }
 
 func allCompleted(result C.ProxylessProbeResult) bool {

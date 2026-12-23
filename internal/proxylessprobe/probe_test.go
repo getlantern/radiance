@@ -157,7 +157,7 @@ func TestProbeRunsEveryStrategyBetweenControls(t *testing.T) {
 		TTFBMs: result.Attempts[0].TTFBMs, DurationMs: result.Attempts[0].DurationMs}, result.Attempts[0])
 	assert.Equal(t, "", result.Attempts[2].Strategy)
 	assert.Equal(t, C.ProxylessProbeOutcomeConnectFailed, result.Attempts[2].Outcome)
-	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps)
+	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps, "one between every two fetches")
 	assert.Equal(t, []string{"example.com"}, path.lookups, "every strategy reaches the address of one lookup")
 }
 
@@ -190,7 +190,8 @@ func TestProbeReportsAConnectionLostMidway(t *testing.T) {
 func TestProbeDNSFailure(t *testing.T) {
 	srv, pool := newTLSServer(t, hello)
 	pr := newProber(pool)
-	pr.wait = func(context.Context, time.Duration) bool { t.Error("waited with nothing to space out"); return true }
+	waits := 0
+	pr.wait = func(context.Context, time.Duration) bool { waits++; return true }
 	path := &directPath{}
 	result, ok := pr.run(t.Context(), path, probeFor("https://blocked.example/a", srv.URL, "", "tlsfrag:1"), never)
 	require.True(t, ok)
@@ -200,6 +201,7 @@ func TestProbeDNSFailure(t *testing.T) {
 	}
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlAfter)
 	assert.Len(t, path.dials(), 2, "only the controls dialed")
+	assert.Equal(t, 1, waits, "between the controls")
 
 	result, ok = pr.run(t.Context(), path, probeFor(srv.URL, "https://blocked.example/a", ""), never)
 	require.True(t, ok)
@@ -252,6 +254,19 @@ func TestProbeStopsWhenTold(t *testing.T) {
 	assert.Len(t, path.dials(), 2, "the strategies left don't run")
 }
 
+func TestProbeStopsWhenToldDuringAGap(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	for gaps := 1; gaps <= 2; gaps++ {
+		path := &directPath{}
+		pr := newProber(pool)
+		waits := 0
+		pr.wait = func(context.Context, time.Duration) bool { waits++; return true }
+		_, ok := pr.run(t.Context(), path, probeFor(srv.URL, srv.URL, ""), func() bool { return waits >= gaps })
+		assert.False(t, ok)
+		assert.Len(t, path.dials(), gaps, "nothing is sent after the gap")
+	}
+}
+
 func TestOrderPutsPlainLast(t *testing.T) {
 	pr := &prober{}
 	in := []string{"", "a", "b", "c", "d"}
@@ -284,8 +299,6 @@ func TestGapBounds(t *testing.T) {
 	})
 }
 
-// TestTCPOutcomes checks that each way a censor interferes has an outcome of
-// its own.
 func TestTCPOutcomes(t *testing.T) {
 	srv, pool := newTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/missing" {
@@ -523,16 +536,63 @@ func TestRunnerDropsProbesOnANetworkChange(t *testing.T) {
 		store.Add([]C.ProxylessProbe{third}, time.Now())
 		require.Eventually(t, func() bool { return len(store.Results(time.Now())) == 1 }, 5*time.Second, 5*time.Millisecond, "a probe issued on the new network runs")
 	})
-	t.Run("before a second runner", func(t *testing.T) {
-		r := &Runner{Store: NewStore()}
+	t.Run("while idle", func(t *testing.T) {
+		store := NewStore()
 		path := &directPath{}
-		assert.False(t, r.movedNetwork(path))
 		path.network.Store("wifi")
-		assert.False(t, r.movedNetwork(path), "learning the network isn't moving")
-		path.network.Store("cell")
-		assert.True(t, r.movedNetwork(path))
-		assert.False(t, r.movedNetwork(path))
+		startRunner(t, store, pool, func() (Path, bool) { return path, true })
+		for i, network := range []string{"wifi", "cell"} {
+			path.network.Store(network)
+			p := probeFor(srv.URL, srv.URL, "")
+			p.Token = network
+			store.Add([]C.ProxylessProbe{p}, time.Now())
+			require.Eventually(t, func() bool { return len(store.Results(time.Now())) == i+1 }, 5*time.Second, 5*time.Millisecond, "a probe that arrived on %s runs there", network)
+		}
 	})
+	t.Run("between runners", func(t *testing.T) {
+		store := NewStore()
+		wifi := &directPath{}
+		wifi.network.Store("wifi")
+		var gone atomic.Bool
+		wifi.onDial = func(string, netip.AddrPort) error { gone.Store(true); return errors.New("down") }
+		stop := startRunner(t, store, pool, func() (Path, bool) { return wifi, !gone.Load() })
+		store.Add([]C.ProxylessProbe{probeFor(srv.URL, srv.URL, "")}, time.Now())
+		require.Eventually(t, func() bool { return gone.Load() && len(pendingTokens(store)) == 1 }, 5*time.Second, 5*time.Millisecond)
+		stop()
+
+		cell := &directPath{}
+		cell.network.Store("cell")
+		startRunner(t, store, pool, func() (Path, bool) { return cell, true })
+		require.Eventually(t, func() bool { return idle(store) }, 5*time.Second, 5*time.Millisecond)
+		assert.Empty(t, cell.dials())
+		assert.Empty(t, store.Results(time.Now()))
+	})
+}
+
+func TestRunnerRequeuesAProbeOverABlip(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	for name, blip := range map[string]func(path *directPath, busy *atomic.Bool){
+		"path busy for one check": func(_ *directPath, busy *atomic.Bool) { busy.Store(true) },
+		"network briefly unknown": func(path *directPath, _ *atomic.Bool) { path.network.Store("") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := NewStore()
+			path := &directPath{}
+			path.network.Store("wifi")
+			var busy atomic.Bool
+			path.onDial = func(string, netip.AddrPort) error {
+				if len(path.dials()) == 1 {
+					blip(path, &busy)
+					time.AfterFunc(100*time.Millisecond, func() { path.network.Store("wifi") })
+				}
+				return nil
+			}
+			startRunner(t, store, pool, func() (Path, bool) { return path, !busy.Swap(false) })
+			store.Add([]C.ProxylessProbe{probeFor(srv.URL, srv.URL, "")}, time.Now())
+			require.Eventually(t, func() bool { return len(store.Results(time.Now())) == 1 }, 5*time.Second, 5*time.Millisecond)
+			assert.Len(t, path.dials(), 4, "one cut short, then a whole probe")
+		})
+	}
 }
 
 func TestRunnersDoNotOverlap(t *testing.T) {
