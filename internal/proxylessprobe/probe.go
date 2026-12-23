@@ -46,11 +46,12 @@ type Path interface {
 	// They return outline.ErrUnsupportedStrategy for one they can't run.
 	DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error)
 	ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error)
-	// LookupIPv4 returns outline.ErrNoEncryptedResolver when it can't look
-	// anything up.
-	LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error)
-	// Network identifies the network the device is on by its IPv4 address there,
-	// or is "" while that isn't known.
+	// LookupIPv4 doesn't trust a censor's resolver with a host that may be
+	// blocked. It returns outline.ErrNoEncryptedResolver when it has no resolver
+	// to ask.
+	LookupIPv4(ctx context.Context, host string, mayBeBlocked bool) ([]netip.Addr, error)
+	// Network identifies the network the device is on, or is "" while that
+	// isn't known. It changes when the device moves to another one.
 	Network() string
 }
 
@@ -110,7 +111,7 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	fetchControl := func() (string, bool) {
 		if !control.addr.IsValid() {
 			var err error
-			if control.addr, err = lookup(ctx, path, control.url); errors.Is(err, outline.ErrNoEncryptedResolver) {
+			if control.addr, err = lookup(ctx, path, control.url, false); errors.Is(err, outline.ErrNoEncryptedResolver) {
 				return "", false
 			}
 		}
@@ -125,7 +126,7 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 		return result, true
 	}
 	var err error
-	if site.addr, err = lookup(ctx, path, site.url); errors.Is(err, outline.ErrNoEncryptedResolver) {
+	if site.addr, err = lookup(ctx, path, site.url, true); errors.Is(err, outline.ErrNoEncryptedResolver) {
 		return result, false
 	}
 	for _, strategy := range pr.order(p.Strategies) {
@@ -192,13 +193,13 @@ func parseTarget(rawURL string, p C.ProxylessProbe) (target, bool) {
 }
 
 // lookup returns u's address, which is valid only if the error is nil.
-func lookup(ctx context.Context, path Path, u *url.URL) (netip.AddrPort, error) {
+func lookup(ctx context.Context, path Path, u *url.URL, mayBeBlocked bool) (netip.AddrPort, error) {
 	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
 		return netip.AddrPortFrom(addr.Unmap(), port(u)), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
-	addrs, err := path.LookupIPv4(ctx, u.Hostname())
+	addrs, err := path.LookupIPv4(ctx, u.Hostname(), mayBeBlocked)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("looking up %q: %w", u.Hostname(), err)
 	}

@@ -3,7 +3,6 @@
 package proxylessprobe
 
 import (
-	"net"
 	"sync"
 	"time"
 
@@ -52,12 +51,9 @@ type Store struct {
 	running string
 	results []pendingResult
 	wake    chan struct{}
-	// network returns the network the device is on, "" while unknown, or false
-	// while there is no tunnel to tell. nil until a Runner sets it.
-	network func() (string, bool)
-	// localNetwork is network's stand-in when there is no tunnel. nil leaves
-	// the network unknown.
-	localNetwork func() string
+	// network returns the network the device is on, "" while unknown. nil until
+	// a Runner sets it.
+	network func() string
 }
 
 // NewStore returns an empty Store.
@@ -66,11 +62,7 @@ func NewStore() *Store {
 }
 
 // Default is the process's store, shared by the config fetcher and the prober.
-var Default = func() *Store {
-	s := NewStore()
-	s.localNetwork = sourceAddress
-	return s
-}()
+var Default = NewStore()
 
 // Add queues probes received at now. A probe whose token is already queued,
 // running or awaiting delivery is ignored, and the oldest probes are dropped
@@ -99,7 +91,7 @@ func (s *Store) Add(probes []C.ProxylessProbe, now time.Time) {
 	}
 }
 
-func (s *Store) setNetwork(network func() (string, bool)) {
+func (s *Store) setNetwork(network func() string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.network = network
@@ -109,31 +101,10 @@ func (s *Store) currentNetwork() string {
 	s.mu.Lock()
 	network := s.network
 	s.mu.Unlock()
-	if network != nil {
-		if id, ok := network(); ok {
-			return id
-		}
-	}
-	if s.localNetwork == nil {
+	if network == nil {
 		return ""
 	}
-	return s.localNetwork()
-}
-
-// sourceAddress returns the IPv4 address the device sends from, which is what
-// Path.Network returns on the same network, or "" when it has none. Connecting
-// a UDP socket picks the address without sending anything.
-func sourceAddress() string {
-	conn, err := net.Dial("udp4", "192.0.2.1:9")
-	if err != nil {
-		return ""
-	}
-	defer conn.Close()
-	addr, ok := conn.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		return ""
-	}
-	return addr.AddrPort().Addr().Unmap().String()
+	return network()
 }
 
 func (s *Store) knownLocked(token string) bool {

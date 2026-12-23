@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"slices"
+	"strings"
 
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
@@ -94,8 +95,10 @@ func (p *ProxylessProbePath) Identity() any {
 	return p.Outbound
 }
 
-// Network returns the default interface's IPv4 address, or "" when it has none.
-// Two networks that give the device the same address can't be told apart.
+// Network returns the default interface's name and IPv4 addresses, or "" when
+// it is unknown or has no address at all. IPv6 addresses are left out, since
+// privacy extensions replace them while the device stays put. Two networks that
+// give the device the same interface and address can't be told apart.
 func (p *ProxylessProbePath) Network() string {
 	if p.network == nil {
 		return ""
@@ -108,15 +111,17 @@ func (p *ProxylessProbePath) Network() string {
 }
 
 func networkID(iface *control.Interface) string {
-	if iface == nil {
+	if iface == nil || len(iface.Addresses) == 0 {
 		return ""
 	}
+	id := []string{iface.Name}
 	for _, prefix := range iface.Addresses {
-		if addr := prefix.Addr().Unmap(); addr.Is4() && !addr.IsLinkLocalUnicast() {
-			return addr.String()
+		if prefix.Addr().Unmap().Is4() {
+			id = append(id, prefix.String())
 		}
 	}
-	return ""
+	slices.Sort(id[1:])
+	return strings.Join(id, " ")
 }
 
 // ProxylessProbePath returns the connected tunnel's probe outbound, or false

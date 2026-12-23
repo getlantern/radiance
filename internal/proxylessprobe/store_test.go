@@ -2,7 +2,6 @@ package proxylessprobe
 
 import (
 	"fmt"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -169,27 +168,4 @@ func TestStoreProbesBelongToTheNetworkTheyArrivedOn(t *testing.T) {
 	_, ok = s.take(now, "wifi")
 	assert.False(t, ok)
 	assert.Empty(t, pendingTokens(s))
-}
-
-func TestStoreTagsProbesWithNoTunnel(t *testing.T) {
-	s, now := NewStore(), time.Now()
-	s.localNetwork = func() string { return "192.168.1.5" }
-	s.Add([]C.ProxylessProbe{{Token: "a"}}, now)
-	s.setNetwork(func() (string, bool) { return "", false })
-	s.Add([]C.ProxylessProbe{{Token: "b"}}, now)
-	s.setNetwork(func() (string, bool) { return "10.1.1.1", true })
-	s.Add([]C.ProxylessProbe{{Token: "c"}}, now)
-	assert.True(t, s.runnableOn("10.1.1.1"))
-	assert.Equal(t, []string{"c"}, pendingTokens(s), "probes that arrived before the tunnel came up elsewhere are dropped")
-}
-
-func TestSourceAddress(t *testing.T) {
-	got := sourceAddress()
-	if got == "" {
-		t.Skip("no IPv4 route")
-	}
-	addr, err := netip.ParseAddr(got)
-	require.NoError(t, err)
-	assert.True(t, addr.Is4())
-	assert.False(t, addr.IsUnspecified())
 }

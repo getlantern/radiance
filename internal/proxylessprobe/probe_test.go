@@ -75,13 +75,13 @@ func (d *directPath) ListenPacketStrategy(_ context.Context, strategy string, de
 	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 }
 
-func (d *directPath) LookupIPv4(_ context.Context, host string) ([]netip.Addr, error) {
+func (d *directPath) LookupIPv4(_ context.Context, host string, mayBeBlocked bool) ([]netip.Addr, error) {
 	if d.lookupErr != nil {
 		return nil, d.lookupErr
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.lookups = append(d.lookups, host)
+	d.lookups = append(d.lookups, fmt.Sprint(host, " ", mayBeBlocked))
 	if addr, ok := d.hosts[host]; ok {
 		return []netip.Addr{addr}, nil
 	}
@@ -126,7 +126,7 @@ func fetchOnce(t *testing.T, pool *x509.CertPool, path Path, url, network string
 	t.Helper()
 	tgt, ok := parseTarget(url, C.ProxylessProbe{Network: network, Bytes: bytes, TimeoutMs: timeoutMs})
 	require.True(t, ok)
-	tgt.addr, _ = lookup(t.Context(), path, tgt.url)
+	tgt.addr, _ = lookup(t.Context(), path, tgt.url, true)
 	pr := newProber(pool)
 	return pr.fetch(t.Context(), path, tgt, "")
 }
@@ -162,7 +162,7 @@ func TestProbeRunsEveryStrategyBetweenControls(t *testing.T) {
 	assert.Equal(t, "", result.Attempts[2].Strategy)
 	assert.Equal(t, C.ProxylessProbeOutcomeConnectFailed, result.Attempts[2].Outcome)
 	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps, "one between every two fetches")
-	assert.Equal(t, []string{"example.com"}, path.lookups, "every strategy reaches the address of one lookup")
+	assert.Equal(t, []string{"example.com true"}, path.lookups, "every strategy reaches the address of one lookup")
 }
 
 func TestProbeStopsAtAFailedControl(t *testing.T) {
@@ -210,6 +210,7 @@ func TestProbeDNSFailure(t *testing.T) {
 	result, ok = pr.run(t.Context(), path, probeFor(srv.URL, "https://blocked.example/a", ""), never)
 	require.True(t, ok)
 	assert.Equal(t, C.ProxylessProbeResult{Token: "tok", ControlBefore: C.ProxylessProbeOutcomeDNSFailed}, result)
+	assert.Equal(t, []string{"blocked.example true", "blocked.example false"}, path.lookups, "any resolver will do for the control")
 }
 
 func TestProbeWithoutAResolverIsDropped(t *testing.T) {
