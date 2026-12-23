@@ -86,7 +86,8 @@ type target struct {
 
 // run runs p's control and strategies through path and returns the result. It
 // returns false when p can't be run, when ctx ended it, or when stop, checked
-// before and after every fetch, reports true.
+// before and after every fetch, reports true. Even then, the result has an
+// attempt for every strategy that started.
 func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop func() bool) (C.ProxylessProbeResult, bool) {
 	result := C.ProxylessProbeResult{Token: p.Token}
 	site, siteOK := parseTarget(p.URL, p)
@@ -131,14 +132,14 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	}
 	for _, strategy := range pr.order(p.Strategies) {
 		// A site that doesn't resolve sends nothing to space out.
-		if site.addr.IsValid() && !pr.sleep(ctx, gap) {
+		if site.addr.IsValid() && !pr.sleep(ctx, gap) || ended() {
 			return result, false
 		}
 		attempt, ok := fetch(site, strategy)
+		result.Attempts = append(result.Attempts, attempt)
 		if !ok {
 			return result, false
 		}
-		result.Attempts = append(result.Attempts, attempt)
 	}
 	if !pr.sleep(ctx, gap) {
 		return result, false

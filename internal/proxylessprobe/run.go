@@ -4,10 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math/rand/v2"
-	"slices"
 	"time"
-
-	C "github.com/getlantern/common"
 )
 
 const (
@@ -32,10 +29,11 @@ type Runner struct {
 	prober    prober
 }
 
-// Run runs probes until ctx ends. A probe ended by ctx goes back on the front
-// of the queue, unless it has already started maxTries times. When the device
-// changes network, the probes that arrived on the old one are dropped, the
-// running one included.
+// Run runs probes until ctx ends. A probe interrupted before it tried a
+// strategy goes back on the front of the queue, unless it has already started
+// maxTries times; one interrupted later is dropped. When the device changes
+// network, the probes that arrived on the old one are dropped, the running one
+// included.
 func (r *Runner) Run(ctx context.Context) {
 	if r.prober.now == nil {
 		r.prober.now = time.Now
@@ -102,16 +100,21 @@ func (r *Runner) Run(ctx context.Context) {
 		switch {
 		case moved:
 			r.Store.finish(p, nil)
+		// A censor may still be blocking the site because of the fetches already
+		// made, which would fail the strategies of a second run.
+		case !ok && len(result.Attempts) > 0:
+			r.Store.finish(p, nil)
 		case !ok && (ctx.Err() != nil || interrupted):
 			r.Store.requeue(p)
 		case !ok:
+			slog.Debug("Dropping a proxyless probe this device can't run", "network", p.probe.Network, "strategies", len(p.probe.Strategies))
 			r.Store.finish(p, nil)
-		// A failure after self-capture may be the host's, not the network's, and
-		// self-capture lasts the session, so the probe is dropped, not retried.
-		case selfCaptured(path) && !allCompleted(result):
+		// A failure after self-capture may be the host's, not the network's.
+		// Dropping only the failures would make every strategy look better.
+		case selfCaptured(path):
 			if !loggedSelfCapture {
 				loggedSelfCapture = true
-				slog.Debug("Discarding failed proxyless probes while the TUN captures the tunnel's own sockets")
+				slog.Debug("Discarding proxyless probes while the TUN captures the tunnel's own sockets")
 			}
 			r.Store.finish(p, nil)
 		default:
@@ -119,11 +122,6 @@ func (r *Runner) Run(ctx context.Context) {
 			r.Store.finish(p, &result)
 		}
 	}
-}
-
-func allCompleted(result C.ProxylessProbeResult) bool {
-	return result.ControlBefore == C.ProxylessProbeOutcomeCompleted && result.ControlAfter == C.ProxylessProbeOutcomeCompleted &&
-		!slices.ContainsFunc(result.Attempts, func(a C.ProxylessProbeAttempt) bool { return a.Outcome != C.ProxylessProbeOutcomeCompleted })
 }
 
 // pathChanged reports whether the runner no longer has a path, or has one

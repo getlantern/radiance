@@ -276,8 +276,9 @@ func TestProbeStopsWhenToldDuringAGap(t *testing.T) {
 		pr := newProber(pool)
 		waits := 0
 		pr.wait = func(context.Context, time.Duration) bool { waits++; return true }
-		_, ok := pr.run(t.Context(), path, probeFor(srv.URL, srv.URL, ""), func() bool { return waits >= gaps })
+		result, ok := pr.run(t.Context(), path, probeFor(srv.URL, srv.URL, ""), func() bool { return waits >= gaps })
 		assert.False(t, ok)
+		assert.Len(t, result.Attempts, gaps-1, "only strategies that started are listed")
 		assert.Len(t, path.dials(), gaps, "nothing is sent after the gap")
 	}
 }
@@ -633,6 +634,24 @@ func TestRunnerRequeuesAProbeOverABlip(t *testing.T) {
 	}
 }
 
+func TestRunnerDropsAProbeInterruptedAfterAStrategy(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	store := NewStore()
+	path := &directPath{}
+	var gone atomic.Bool
+	path.onDial = func(string, netip.AddrPort) error {
+		if len(path.dials()) == 2 {
+			gone.Store(true)
+		}
+		return nil
+	}
+	startRunner(t, store, pool, func() (Path, bool) { return path, !gone.Swap(false) })
+	store.Add([]C.ProxylessProbe{probeFor(srv.URL, srv.URL, "a", "")}, time.Now())
+	require.Eventually(t, func() bool { return idle(store) }, 5*time.Second, 5*time.Millisecond)
+	assert.Len(t, path.dials(), 2, "it doesn't start over")
+	assert.Empty(t, store.Results(time.Now()))
+}
+
 func TestRunnersDoNotOverlap(t *testing.T) {
 	store := NewStore()
 	release := make(chan struct{})
@@ -662,7 +681,7 @@ type capturedPath struct {
 
 func (c *capturedPath) SelfCaptured() bool { return c.captured.Load() }
 
-func TestRunnerDiscardsFailuresOnASelfCapturedPath(t *testing.T) {
+func TestRunnerDiscardsProbesOnASelfCapturedPath(t *testing.T) {
 	srv, pool := newTLSServer(t, hello)
 	for name, tc := range map[string]struct {
 		captured bool
@@ -670,7 +689,7 @@ func TestRunnerDiscardsFailuresOnASelfCapturedPath(t *testing.T) {
 		results  int
 	}{
 		"failed while captured":    {true, true, 0},
-		"completed while captured": {true, false, 1},
+		"completed while captured": {true, false, 0},
 		"failed on a clean path":   {false, true, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
