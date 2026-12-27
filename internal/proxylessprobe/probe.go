@@ -93,7 +93,8 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	site, siteOK := parseTarget(p.URL, p)
 	control, controlOK := parseTarget(p.ControlURL, p)
 	control.network = cmp.Or(p.ControlNetwork, p.Network)
-	if !siteOK || !controlOK || len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
+	if !siteOK || !controlOK || !knownNetwork(site.network) || !knownNetwork(control.network) ||
+		len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
 		return result, false
 	}
 	gap := time.Duration(p.GapMs) * time.Millisecond
@@ -146,6 +147,10 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	}
 	result.ControlAfter, ok = fetchControl()
 	return result, ok
+}
+
+func knownNetwork(network string) bool {
+	return network == C.ProxylessProbeNetworkTCP || network == C.ProxylessProbeNetworkQUIC
 }
 
 // order returns strategies in a random order with the plain one last. A

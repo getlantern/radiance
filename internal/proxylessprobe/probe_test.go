@@ -244,11 +244,13 @@ func TestProbeUnsupportedStrategy(t *testing.T) {
 func TestProbeRejectsWhatItCannotRun(t *testing.T) {
 	good := probeFor("https://127.0.0.1:1/a", "https://127.0.0.1:1/b", "")
 	for name, change := range map[string]func(*C.ProxylessProbe){
-		"no strategies":       func(p *C.ProxylessProbe) { p.Strategies = nil },
-		"too many strategies": func(p *C.ProxylessProbe) { p.Strategies = make([]string, maxStrategies+1) },
-		"no control":          func(p *C.ProxylessProbe) { p.ControlURL = "" },
-		"plain http":          func(p *C.ProxylessProbe) { p.URL = "http://127.0.0.1:1/a" },
-		"unknown network":     func(p *C.ProxylessProbe) { p.Network = "sctp" },
+		"no strategies":                   func(p *C.ProxylessProbe) { p.Strategies = nil },
+		"too many strategies":             func(p *C.ProxylessProbe) { p.Strategies = make([]string, maxStrategies+1) },
+		"no control":                      func(p *C.ProxylessProbe) { p.ControlURL = "" },
+		"plain http":                      func(p *C.ProxylessProbe) { p.URL = "http://127.0.0.1:1/a" },
+		"unknown network":                 func(p *C.ProxylessProbe) { p.Network = "sctp" },
+		"unknown network, TCP control":    func(p *C.ProxylessProbe) { p.Network, p.ControlNetwork = "sctp", tcp },
+		"unknown control network, no DNS": func(p *C.ProxylessProbe) { p.ControlNetwork, p.ControlURL = "sctp", "https://control.example/b" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := good
@@ -258,6 +260,7 @@ func TestProbeRejectsWhatItCannotRun(t *testing.T) {
 			_, ok := pr.run(t.Context(), path, p, never)
 			assert.False(t, ok)
 			assert.Empty(t, path.dials())
+			assert.Empty(t, path.lookups)
 		})
 	}
 }
