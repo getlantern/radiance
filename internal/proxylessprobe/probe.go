@@ -92,6 +92,7 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	result := C.ProxylessProbeResult{Token: p.Token}
 	site, siteOK := parseTarget(p.URL, p)
 	control, controlOK := parseTarget(p.ControlURL, p)
+	control.network = cmp.Or(p.ControlNetwork, p.Network)
 	if !siteOK || !controlOK || len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
 		return result, false
 	}
@@ -125,6 +126,9 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	var err error
 	if site.addr, err = lookup(ctx, path, site.url, true); errors.Is(err, outline.ErrNoEncryptedResolver) {
 		return result, false
+	}
+	if site.addr.IsValid() {
+		result.SiteIP = site.addr.Addr().String()
 	}
 	for _, strategy := range pr.order(p.Strategies) {
 		// A site that doesn't resolve sends nothing to space out.

@@ -163,6 +163,7 @@ func TestProbeRunsEveryStrategyBetweenControls(t *testing.T) {
 	assert.Equal(t, C.ProxylessProbeOutcomeConnectFailed, result.Attempts[2].Outcome)
 	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps, "one between every two fetches")
 	assert.Equal(t, []string{"example.com true"}, path.lookups, "every strategy reaches the address of one lookup")
+	assert.Equal(t, "127.0.0.1", result.SiteIP)
 }
 
 func TestProbeStopsAtAFailedControl(t *testing.T) {
@@ -204,6 +205,7 @@ func TestProbeDNSFailure(t *testing.T) {
 		assert.Equal(t, C.ProxylessProbeOutcomeDNSFailed, a.Outcome)
 	}
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlAfter)
+	assert.Empty(t, result.SiteIP)
 	assert.Len(t, path.dials(), 2, "only the controls dialed")
 	assert.Equal(t, 1, waits, "between the controls")
 
