@@ -92,7 +92,9 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	result := C.ProxylessProbeResult{Token: p.Token}
 	site, siteOK := parseTarget(p.URL, p)
 	control, controlOK := parseTarget(p.ControlURL, p)
-	if !siteOK || !controlOK || len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
+	control.network = cmp.Or(p.ControlNetwork, p.Network)
+	if !siteOK || !controlOK || !knownNetwork(site.network) || !knownNetwork(control.network) ||
+		len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
 		return result, false
 	}
 	gap := time.Duration(p.GapMs) * time.Millisecond
@@ -126,6 +128,9 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	if site.addr, err = lookup(ctx, path, site.url, true); errors.Is(err, outline.ErrNoEncryptedResolver) {
 		return result, false
 	}
+	if site.addr.IsValid() {
+		result.SiteIP = site.addr.Addr().String()
+	}
 	for _, strategy := range pr.order(p.Strategies) {
 		// A site that doesn't resolve sends nothing to space out.
 		if site.addr.IsValid() && !pr.sleep(ctx, gap) || ended() {
@@ -142,6 +147,10 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 	}
 	result.ControlAfter, ok = fetchControl()
 	return result, ok
+}
+
+func knownNetwork(network string) bool {
+	return network == C.ProxylessProbeNetworkTCP || network == C.ProxylessProbeNetworkQUIC
 }
 
 // order returns strategies in a random order with the plain one last. A

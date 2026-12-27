@@ -163,6 +163,7 @@ func TestProbeRunsEveryStrategyBetweenControls(t *testing.T) {
 	assert.Equal(t, C.ProxylessProbeOutcomeConnectFailed, result.Attempts[2].Outcome)
 	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps, "one between every two fetches")
 	assert.Equal(t, []string{"example.com true"}, path.lookups, "every strategy reaches the address of one lookup")
+	assert.Equal(t, "127.0.0.1", result.SiteIP)
 }
 
 func TestProbeStopsAtAFailedControl(t *testing.T) {
@@ -204,6 +205,7 @@ func TestProbeDNSFailure(t *testing.T) {
 		assert.Equal(t, C.ProxylessProbeOutcomeDNSFailed, a.Outcome)
 	}
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlAfter)
+	assert.Empty(t, result.SiteIP)
 	assert.Len(t, path.dials(), 2, "only the controls dialed")
 	assert.Equal(t, 1, waits, "between the controls")
 
@@ -242,11 +244,13 @@ func TestProbeUnsupportedStrategy(t *testing.T) {
 func TestProbeRejectsWhatItCannotRun(t *testing.T) {
 	good := probeFor("https://127.0.0.1:1/a", "https://127.0.0.1:1/b", "")
 	for name, change := range map[string]func(*C.ProxylessProbe){
-		"no strategies":       func(p *C.ProxylessProbe) { p.Strategies = nil },
-		"too many strategies": func(p *C.ProxylessProbe) { p.Strategies = make([]string, maxStrategies+1) },
-		"no control":          func(p *C.ProxylessProbe) { p.ControlURL = "" },
-		"plain http":          func(p *C.ProxylessProbe) { p.URL = "http://127.0.0.1:1/a" },
-		"unknown network":     func(p *C.ProxylessProbe) { p.Network = "sctp" },
+		"no strategies":                   func(p *C.ProxylessProbe) { p.Strategies = nil },
+		"too many strategies":             func(p *C.ProxylessProbe) { p.Strategies = make([]string, maxStrategies+1) },
+		"no control":                      func(p *C.ProxylessProbe) { p.ControlURL = "" },
+		"plain http":                      func(p *C.ProxylessProbe) { p.URL = "http://127.0.0.1:1/a" },
+		"unknown network":                 func(p *C.ProxylessProbe) { p.Network = "sctp" },
+		"unknown network, TCP control":    func(p *C.ProxylessProbe) { p.Network, p.ControlNetwork = "sctp", tcp },
+		"unknown control network, no DNS": func(p *C.ProxylessProbe) { p.ControlNetwork, p.ControlURL = "sctp", "https://control.example/b" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := good
@@ -256,6 +260,7 @@ func TestProbeRejectsWhatItCannotRun(t *testing.T) {
 			_, ok := pr.run(t.Context(), path, p, never)
 			assert.False(t, ok)
 			assert.Empty(t, path.dials())
+			assert.Empty(t, path.lookups)
 		})
 	}
 }

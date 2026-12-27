@@ -49,6 +49,37 @@ func TestQUICProbeCompleted(t *testing.T) {
 	assert.EqualValues(t, 100_000, result.Bytes)
 }
 
+// Where plain QUIC is blocked, a control over TCP lets the strategies run.
+func TestQUICProbeWithTCPControl(t *testing.T) {
+	port, certSrv := newH3Server(t, hello)
+	tcpSrv, _ := newTLSServer(t, hello)
+	pool := poolOf(t, certSrv.Certificate())
+	pool.AddCert(tcpSrv.Certificate())
+	p := probeFor("https://127.0.0.1:"+strconv.Itoa(port)+"/a", tcpSrv.URL+"/control", "quicprelude:count=1", "")
+	p.Network = C.ProxylessProbeNetworkQUIC
+	pr := newProber(pool)
+
+	p.ControlNetwork = C.ProxylessProbeNetworkTCP
+	result, ok := pr.run(t.Context(), &directPath{}, p, never)
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlBefore)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.ControlAfter)
+	require.Len(t, result.Attempts, 2)
+	for _, a := range result.Attempts {
+		assert.Equal(t, C.ProxylessProbeOutcomeCompleted, a.Outcome, a.Strategy)
+	}
+
+	p.ControlNetwork = "udp"
+	_, ok = pr.run(t.Context(), &directPath{}, p, never)
+	assert.False(t, ok, "a control network it doesn't know")
+
+	p.ControlNetwork, p.TimeoutMs = "", 300
+	result, ok = pr.run(t.Context(), &directPath{}, p, never)
+	require.True(t, ok)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, result.ControlBefore, "the control's server has no HTTP/3")
+	assert.Empty(t, result.Attempts)
+}
+
 func TestQUICProbeStalled(t *testing.T) {
 	release := make(chan struct{})
 	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
