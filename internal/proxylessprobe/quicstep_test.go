@@ -214,6 +214,24 @@ func TestQUICStepClosedWhileSettling(t *testing.T) {
 	assert.Zero(t, direct.stats().sent)
 }
 
+func TestAwaitMoveNoticesAConnectionThatEndedAsItSettled(t *testing.T) {
+	confirmed := make(chan struct{})
+	close(confirmed)
+	settle := func() <-chan time.Time {
+		settled := make(chan time.Time, 1)
+		settled <- time.Time{}
+		return settled
+	}
+	assert.Empty(t, awaitMove(t.Context(), t.Context(), confirmed, settle))
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	// A select picks at random among what is ready.
+	for range 100 {
+		require.Equal(t, C.ProxylessProbeOutcomeHandshakeFailed, awaitMove(t.Context(), ended, confirmed, settle))
+		require.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, awaitMove(ended, t.Context(), confirmed, settle))
+	}
+}
+
 // blockedConn blocks its writes until it is closed, as a socket whose buffer
 // stays full does.
 type blockedConn struct {

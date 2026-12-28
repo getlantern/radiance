@@ -59,7 +59,7 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	}
 	defer conn.CloseWithError(0, "")
 	if step != nil {
-		if outcome := awaitMove(ctx, conn, confirmed.done); outcome != "" {
+		if outcome := awaitMove(ctx, conn.Context(), confirmed.done, afterSettle); outcome != "" {
 			return download{outcome: outcome}
 		}
 		step.move()

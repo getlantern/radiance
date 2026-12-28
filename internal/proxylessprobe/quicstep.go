@@ -11,7 +11,6 @@ import (
 	"time"
 
 	C "github.com/getlantern/common"
-	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/qlog"
 	"github.com/sagernet/quic-go/qlogwriter"
 	"github.com/sagernet/sing/common/pipe"
@@ -69,19 +68,25 @@ func (c *confirmation) RecordEvent(event qlogwriter.Event) {
 
 func (c *confirmation) Close() error { return nil }
 
-// awaitMove waits until conn can leave the proxy, quicStepSettle after its
-// handshake is confirmed. It returns the attempt's outcome if conn or ctx ends
-// first, or "".
-func awaitMove(ctx context.Context, conn *quic.Conn, confirmed <-chan struct{}) string {
+func afterSettle() <-chan time.Time { return time.After(quicStepSettle) }
+
+// awaitMove waits until a connection can leave the proxy, once the channel
+// settle returns when its handshake is confirmed is ready. It returns the
+// attempt's outcome if ctx, or the connection's own conn, has ended by then,
+// or "".
+func awaitMove(ctx, conn context.Context, confirmed <-chan struct{}, settle func() <-chan time.Time) string {
 	var settled <-chan time.Time
 	for {
 		select {
 		case <-confirmed:
-			confirmed, settled = nil, time.After(quicStepSettle)
+			confirmed, settled = nil, settle()
 		case <-settled:
-			return ""
-		case <-conn.Context().Done():
-			return quicHandshakeOutcome(ctx, context.Cause(conn.Context()))
+			if ctx.Err() == nil && conn.Err() == nil {
+				return ""
+			}
+			settled = nil
+		case <-conn.Done():
+			return quicHandshakeOutcome(ctx, context.Cause(conn))
 		case <-ctx.Done():
 			return C.ProxylessProbeOutcomeHandshakeTimeout
 		}
