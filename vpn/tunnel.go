@@ -85,9 +85,11 @@ type tunnel struct {
 	injector *clientcontext.Injector
 
 	initialLanternTags []string
-	// lanternTags holds the tags of the selectable Lantern servers' outbounds,
-	// the ones the injector sends client info to.
+	// lanternTags holds the tags of the selectable Lantern servers' outbounds
+	// and endpoints.
 	lanternTags sync.Map
+	// probeDialing is ProxylessProbePath.dialing.
+	probeDialing atomic.Bool
 	// proxylessServerOff is set when the tunnel was built while the server's
 	// proxyless flag was off; its hedge then stays off (see
 	// ProxylessOptions.ServerEnabled).
@@ -1157,6 +1159,11 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 			)
 			errs = append(errs, err)
 		} else {
+			if isLantern[endpoint.Tag] {
+				t.lanternTags.Store(endpoint.Tag, struct{}{})
+			} else {
+				t.lanternTags.Delete(endpoint.Tag)
+			}
 			t.optsMap.Store(endpoint.Tag, marshalOptions(ctx, endpoint))
 			added++
 		}

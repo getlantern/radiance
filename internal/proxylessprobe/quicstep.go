@@ -32,10 +32,20 @@ type stepConn struct {
 	proxied, direct net.PacketConn
 	moved           atomic.Bool
 	packets         chan stepPacket
-	deadline        pipe.Deadline
-	closeOnce       sync.Once
-	closed          chan struct{}
+	// toProxy feeds the goroutine that writes to proxied. A proxy shares its
+	// connection with the user's traffic, so a write to it can wait on theirs,
+	// even past its own socket's close, and quic-go waits for its writes.
+	toProxy     chan stepWrite
+	proxiedOnce sync.Once
+	deadline    pipe.Deadline
+	closeOnce   sync.Once
+	closed      chan struct{}
 }
+
+// quicStepSettle is how long a connection stays on the proxy once its handshake
+// is confirmed. Instagram's servers stall some connections that move sooner:
+// 17 of 144 after 0 or 100 ms, and none of 72 after 500 ms.
+const quicStepSettle = 500 * time.Millisecond
 
 // confirmation is the quic.Config.Tracer output that reports when the QUIC
 // handshake is confirmed: the site has the client's last handshake packet, and
@@ -63,6 +73,11 @@ type stepPacket struct {
 	from net.Addr
 }
 
+type stepWrite struct {
+	data []byte
+	to   net.Addr
+}
+
 // newStepConn takes ownership of both sockets. from is the address its reads
 // report, whichever socket a packet came in on.
 func newStepConn(proxied, direct net.PacketConn, from net.Addr) *stepConn {
@@ -70,12 +85,33 @@ func newStepConn(proxied, direct net.PacketConn, from net.Addr) *stepConn {
 		proxied:  proxied,
 		direct:   direct,
 		packets:  make(chan stepPacket, 64),
+		toProxy:  make(chan stepWrite, 64),
 		deadline: pipe.MakeDeadline(),
 		closed:   make(chan struct{}),
 	}
 	go c.receive(proxied, from)
 	go c.receive(direct, from)
+	go c.writeProxied()
 	return c
+}
+
+func (c *stepConn) writeProxied() {
+	for {
+		select {
+		case w := <-c.toProxy:
+			// A failed write is a lost packet, which QUIC recovers from. If they
+			// all fail, the handshake times out.
+			_, _ = c.proxied.WriteTo(w.data, w.to)
+		case <-c.closed:
+			return
+		}
+	}
+}
+
+// closeProxied doesn't wait for the close, which a proxy can hold up as it
+// can a write.
+func (c *stepConn) closeProxied() {
+	c.proxiedOnce.Do(func() { go c.proxied.Close() })
 }
 
 func (c *stepConn) receive(conn net.PacketConn, from net.Addr) {
@@ -97,7 +133,7 @@ func (c *stepConn) receive(conn net.PacketConn, from net.Addr) {
 // The tunnel would take the silence of one left open as the proxy failing.
 func (c *stepConn) move() {
 	c.moved.Store(true)
-	_ = c.proxied.Close()
+	c.closeProxied()
 }
 
 func (c *stepConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -121,13 +157,11 @@ func (c *stepConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *stepConn) WriteTo(p []byte, to net.Addr) (int, error) {
 	switch {
 	case !c.moved.Load():
-		n, err := c.proxied.WriteTo(p, to)
-		if err != nil && c.moved.Load() {
-			// The move closed the socket under this write. An error would end the
-			// connection, and QUIC recovers from a lost packet.
-			return len(p), nil
+		select {
+		case c.toProxy <- stepWrite{data: append([]byte(nil), p...), to: to}:
+		default: // Dropped, as a full socket buffer would.
 		}
-		return n, err
+		return len(p), nil
 	case len(p) == 0 || p[0]&longHeader != 0:
 		return len(p), nil
 	}
@@ -137,7 +171,7 @@ func (c *stepConn) WriteTo(p []byte, to net.Addr) (int, error) {
 func (c *stepConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closed)
-		_ = c.proxied.Close()
+		c.closeProxied()
 		_ = c.direct.Close()
 	})
 	return nil

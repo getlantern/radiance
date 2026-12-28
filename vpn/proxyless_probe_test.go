@@ -25,6 +25,7 @@ import (
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
 	M "github.com/sagernet/sing/common/metadata"
+	"sync/atomic"
 	"time"
 )
 
@@ -345,7 +346,12 @@ func (p *udpProxy) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func pathThrough(proxy adapter.Outbound) *ProxylessProbePath {
-	return &ProxylessProbePath{proxy: func() adapter.Outbound { return proxy }}
+	return &ProxylessProbePath{proxy: func() adapter.Outbound { return proxy }, dialing: new(atomic.Bool)}
+}
+
+// pathAfter is path through another proxy.
+func pathAfter(path *ProxylessProbePath, proxy adapter.Outbound) *ProxylessProbePath {
+	return &ProxylessProbePath{proxy: func() adapter.Outbound { return proxy }, dialing: path.dialing}
 }
 
 func TestProxylessProbePathListenPacketProxied(t *testing.T) {
@@ -370,8 +376,12 @@ func TestProxylessProbePathCanceledProxiedDial(t *testing.T) {
 	proxy := &udpProxy{release: make(chan struct{}), opened: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	_, err := pathThrough(proxy).ListenPacketProxied(ctx, netip.MustParseAddrPort("192.0.2.1:443"))
+	path, destination := pathThrough(proxy), netip.MustParseAddrPort("192.0.2.1:443")
+	_, err := path.ListenPacketProxied(ctx, destination)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = path.ListenPacketProxied(t.Context(), destination)
+	assert.ErrorContains(t, err, "earlier dial", "dials that never end don't pile up")
+	assert.NotErrorIs(t, err, outline.ErrUnsupportedStrategy)
 	close(proxy.release)
 	<-proxy.opened
 	assert.NoError(t, proxy.dialCtx.Err(), "canceling the dial could close a tunnel the user is on")
@@ -379,6 +389,10 @@ func TestProxylessProbePathCanceledProxiedDial(t *testing.T) {
 		_, err := proxy.conn.WriteTo([]byte("x"), proxy.conn.LocalAddr())
 		return errors.Is(err, net.ErrClosed)
 	}, 2*time.Second, 10*time.Millisecond, "a socket opened too late is closed")
+
+	conn, err := pathAfter(path, &udpProxy{}).ListenPacketProxied(t.Context(), destination)
+	require.NoError(t, err, "an ended dial allows the next")
+	require.NoError(t, conn.Close())
 }
 
 // fakeGroup is an auto group that would fail a test by carrying anything.
@@ -442,4 +456,8 @@ func TestWorkingUDPProxy(t *testing.T) {
 	assert.Equal(t, "fast", pick())
 	group.now = "slow"
 	assert.Equal(t, "slow", pick(), "the user's own selection")
+
+	tun.outboundMu.Lock()
+	assert.Empty(t, pick(), "the outbounds are being updated")
+	tun.outboundMu.Unlock()
 }

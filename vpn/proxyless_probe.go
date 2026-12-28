@@ -2,11 +2,13 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 	lbC "github.com/getlantern/lantern-box/constant"
@@ -87,7 +89,10 @@ func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.O
 type ProxylessProbePath struct {
 	*outline.Outbound
 	// proxy returns the proxy for ListenPacketProxied, or nil.
-	proxy        func() adapter.Outbound
+	proxy func() adapter.Outbound
+	// dialing is set while ListenPacketProxied has a dial in progress, for the
+	// tunnel's life.
+	dialing      *atomic.Bool
 	network      adapter.NetworkManager
 	selfCaptured func() bool
 }
@@ -119,10 +124,15 @@ func (p *ProxylessProbePath) ListenPacketProxied(ctx context.Context, destinatio
 	}
 	done := make(chan result, 1)
 	// The dial outlives ctx: canceling one can close a tunnel the proxy shares
-	// with the user's connections. The proxy's own timeouts still bound it.
+	// with the user's connections. Not every proxy bounds its dials, so a dial
+	// that never ends allows no more of them.
+	if !p.dialing.CompareAndSwap(false, true) {
+		return nil, errors.New("opening a proxied socket: an earlier dial hasn't ended")
+	}
 	dialCtx := lbA.ContextWithProbe(context.WithoutCancel(ctx))
 	go func() {
 		conn, err := proxy.ListenPacket(dialCtx, metadata.SocksaddrFromNetIP(destination))
+		p.dialing.Store(false)
 		done <- result{conn, err}
 	}()
 	select {
@@ -144,8 +154,13 @@ func (p *ProxylessProbePath) ListenPacketProxied(ctx context.Context, destinatio
 // workingUDPProxy returns the Lantern proxy to run a probe's handshake
 // through: the auto group's selection, or else its fastest member, among those
 // that carry UDP and passed their last health check. It returns nil when there
-// is none. It changes nothing in the group.
+// is none, or while the outbounds are being updated, when a tag's history can
+// be another server's. It changes nothing in the group.
 func (t *tunnel) workingUDPProxy() adapter.Outbound {
+	if !t.outboundMu.TryLock() {
+		return nil
+	}
+	defer t.outboundMu.Unlock()
 	group, ok := t.liveOutbound(AutoSelectTag).(adapter.OutboundGroup)
 	if !ok || t.selectionHistory == nil {
 		return nil
@@ -228,6 +243,7 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	return &ProxylessProbePath{
 		Outbound:     out,
 		proxy:        c.tunnel.workingUDPProxy,
+		dialing:      &c.tunnel.probeDialing,
 		network:      service.FromContext[adapter.NetworkManager](c.tunnel.ctx),
 		selfCaptured: c.tunnel.selfCaptured,
 	}, true

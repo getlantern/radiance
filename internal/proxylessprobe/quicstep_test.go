@@ -112,13 +112,14 @@ func fetchStepWithAuth(t *testing.T, proxied net.PacketConn, dropDirect bool, ti
 func TestQUICStepMovesAfterTheHandshake(t *testing.T) {
 	proxied := listenTap(t, false)
 	attempt, directConn := fetchStep(t, proxied, false, 10_000)
+	assert.GreaterOrEqual(t, attempt.TTFBMs, int(quicStepSettle.Milliseconds()), "it waits before the move")
 	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, attempt.Outcome)
 	assert.EqualValues(t, 100_000, attempt.Bytes)
 
 	proxy, direct := proxied.stats(), directConn.stats()
 	assert.NotZero(t, proxy.long, "the handshake goes through the proxy")
 	assert.Less(t, proxy.received, 50_000, "the download doesn't")
-	assert.True(t, proxy.closed)
+	assert.Eventually(t, func() bool { return proxied.stats().closed }, 2*time.Second, 5*time.Millisecond)
 	assert.Zero(t, direct.long, "no handshake packet goes out directly")
 	assert.GreaterOrEqual(t, direct.received, 100_000)
 	assert.True(t, direct.closed)
@@ -178,45 +179,53 @@ func TestQUICStepRejectedBeforeTheMove(t *testing.T) {
 	assert.Zero(t, direct.stats().sent)
 }
 
-// stuckConn blocks its writes until it is closed.
+// stuckConn blocks its writes and its close until it is released, as a proxy
+// whose shared connection is congested can.
 type stuckConn struct {
 	*tapConn
-	once   sync.Once
-	closed chan struct{}
+	released chan struct{}
 }
 
 func (c *stuckConn) WriteTo([]byte, net.Addr) (int, error) {
-	<-c.closed
+	<-c.released
 	return 0, net.ErrClosed
 }
 
 func (c *stuckConn) Close() error {
-	c.once.Do(func() { close(c.closed) })
+	<-c.released
 	return c.tapConn.Close()
 }
 
 func TestQUICStepStopsAtItsTimeoutDespiteAStuckProxy(t *testing.T) {
-	proxied := &stuckConn{tapConn: listenTap(t, false), closed: make(chan struct{})}
+	proxied := &stuckConn{tapConn: listenTap(t, false), released: make(chan struct{})}
 	// Ends the test if the fetch waits for the proxy instead.
-	guard := time.AfterFunc(5*time.Second, func() { _ = proxied.Close() })
-	defer guard.Stop()
+	release := sync.OnceFunc(func() { close(proxied.released) })
+	defer release()
+	defer time.AfterFunc(5*time.Second, release).Stop()
 	attempt, _ := fetchStep(t, proxied, false, 500)
 	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, attempt.Outcome)
 	assert.Less(t, attempt.DurationMs, 3000)
 }
 
-func TestStepConnMoveDoesNotFailAWriteInProgress(t *testing.T) {
-	proxied := &stuckConn{tapConn: listenTap(t, false), closed: make(chan struct{})}
+func TestStepConnNeverWaitsForAStuckProxy(t *testing.T) {
+	proxied := &stuckConn{tapConn: listenTap(t, false), released: make(chan struct{})}
+	defer close(proxied.released)
 	c := newStepConn(proxied, listenTap(t, false), proxied.LocalAddr())
-	defer c.Close()
-	wrote := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		_, err := c.WriteTo([]byte{0x40}, proxied.LocalAddr())
-		wrote <- err
+		defer close(done)
+		for range 1000 {
+			_, err := c.WriteTo([]byte{0x40}, proxied.LocalAddr())
+			assert.NoError(t, err)
+		}
+		c.move()
+		assert.NoError(t, c.Close())
 	}()
-	time.Sleep(50 * time.Millisecond)
-	c.move()
-	assert.NoError(t, <-wrote)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("it waited for the proxy")
+	}
 }
 
 func TestQUICStepWithoutAProxy(t *testing.T) {
@@ -239,8 +248,9 @@ func TestStepConnDropsHandshakePacketsOnceMoved(t *testing.T) {
 		_, err := c.WriteTo([]byte{first}, peer.LocalAddr())
 		require.NoError(t, err)
 	}
+	require.Eventually(t, func() bool { return proxied.stats().sent == 2 }, 2*time.Second, 5*time.Millisecond)
 	c.move()
-	assert.True(t, proxied.stats().closed, "left open, its silence would count against the proxy")
+	assert.Eventually(t, func() bool { return proxied.stats().closed }, 2*time.Second, 5*time.Millisecond, "left open, its silence would count against the proxy")
 	assert.False(t, direct.stats().closed)
 	for _, first := range []byte{0xc0, 0x40} {
 		n, err := c.WriteTo([]byte{first}, peer.LocalAddr())
