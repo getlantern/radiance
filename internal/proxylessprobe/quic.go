@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http/httptrace"
+	"time"
 
 	C "github.com/getlantern/common"
 	"github.com/sagernet/quic-go"
@@ -14,7 +15,31 @@ import (
 )
 
 func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy string) download {
-	pc, err := path.ListenPacketStrategy(ctx, strategy, t.addr)
+	var (
+		pc     net.PacketConn
+		step   *stepConn
+		err    error
+		config = &quic.Config{
+			// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
+			// success with it wouldn't be the strategy's. Chrome's handshake is what
+			// users send.
+			ChromeParrot: true,
+			// The default gives up after 5 seconds of silence, whatever t.timeout allows.
+			HandshakeIdleTimeout: t.timeout,
+		}
+	)
+	if strategy == C.ProxylessProbeStrategyQUICStep {
+		if step, err = listenStep(ctx, path, t); err == nil {
+			pc = step
+		}
+		// The proxy may carry smaller packets than the direct path, and no censor
+		// sees the handshake, so it needn't look like Chrome's.
+		config.ChromeParrot = false
+		config.InitialPacketSize = 1200
+		config.DisablePathMTUDiscovery = true
+	} else {
+		pc, err = path.ListenPacketStrategy(ctx, strategy, t.addr)
+	}
 	if err != nil {
 		return download{outcome: openOutcome(err)}
 	}
@@ -23,18 +48,18 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	tr := &quic.Transport{Conn: pc, ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{}}
 	defer pc.Close()
 	defer tr.Close()
-	// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
-	// success with it wouldn't be the strategy's. Chrome's handshake is what
-	// users send.
-	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), &quic.Config{
-		ChromeParrot: true,
-		// The default gives up after 5 seconds of silence, whatever t.timeout allows.
-		HandshakeIdleTimeout: t.timeout,
-	})
+	dialed := time.Now()
+	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), config)
 	if err != nil {
 		return download{outcome: quicHandshakeOutcome(ctx, err)}
 	}
 	defer conn.CloseWithError(0, "")
+	if step != nil {
+		if !sleep(ctx, max(quicStepMinSettle, time.Since(dialed))) {
+			return download{outcome: C.ProxylessProbeOutcomeHandshakeTimeout}
+		}
+		step.move()
+	}
 	first := &firstByte{now: pr.now}
 	req, err := newRequest(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: first.mark}), t.url)
 	if err != nil {

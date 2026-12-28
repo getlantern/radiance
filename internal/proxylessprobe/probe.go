@@ -40,12 +40,17 @@ const (
 	max1xxResponses = 5
 )
 
-// Path reaches the internet directly, outside the tunnel's proxies.
+// Path reaches the internet directly, outside the tunnel's proxies, except
+// where a method says otherwise.
 type Path interface {
 	// DialStrategy and ListenPacketStrategy use strategy and nothing else.
 	// They return outline.ErrUnsupportedStrategy for one they can't run.
 	DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error)
 	ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error)
+	// ListenPacketProxied returns a socket whose packets reach destination
+	// through one of the tunnel's proxies. It returns
+	// outline.ErrUnsupportedStrategy when no proxy carries UDP.
+	ListenPacketProxied(ctx context.Context, destination netip.AddrPort) (net.PacketConn, error)
 	// LookupIPv4 doesn't trust a censor's resolver with a host that may be
 	// blocked. It returns outline.ErrNoEncryptedResolver when it has no resolver
 	// to ask.
@@ -91,9 +96,10 @@ type target struct {
 func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop func() bool) (C.ProxylessProbeResult, bool) {
 	result := C.ProxylessProbeResult{Token: p.Token}
 	site, siteOK := parseTarget(p.URL, p)
+	addressURL, addressOK := addressHostURL(p.AddressHost, site.url)
 	control, controlOK := parseTarget(p.ControlURL, p)
 	control.network = cmp.Or(p.ControlNetwork, p.Network)
-	if !siteOK || !controlOK || !knownNetwork(site.network) || !knownNetwork(control.network) ||
+	if !siteOK || !addressOK || !controlOK || !knownNetwork(site.network) || !knownNetwork(control.network) ||
 		len(p.Strategies) == 0 || len(p.Strategies) > maxStrategies {
 		return result, false
 	}
@@ -125,7 +131,7 @@ func (pr *prober) run(ctx context.Context, path Path, p C.ProxylessProbe, stop f
 		return result, true
 	}
 	var err error
-	if site.addr, err = lookup(ctx, path, site.url, true); errors.Is(err, outline.ErrNoEncryptedResolver) {
+	if site.addr, err = lookup(ctx, path, cmp.Or(addressURL, site.url), true); errors.Is(err, outline.ErrNoEncryptedResolver) {
 		return result, false
 	}
 	if site.addr.IsValid() {
@@ -196,6 +202,25 @@ func parseTarget(rawURL string, p C.ProxylessProbe) (target, bool) {
 		want = maxBytes
 	}
 	return target{url: u, network: p.Network, want: want, timeout: min(timeout, maxTimeout)}, true
+}
+
+// addressHostURL returns site with host in place of its own, for lookup, or
+// nil when host is empty. It reports false when host isn't a bare host.
+func addressHostURL(host string, site *url.URL) (*url.URL, bool) {
+	if host == "" {
+		return nil, true
+	}
+	if site == nil {
+		return nil, false
+	}
+	u, err := url.Parse(site.Scheme + "://" + host)
+	if err != nil || u.Host != host || u.Hostname() != host {
+		return nil, false
+	}
+	if p := site.Port(); p != "" {
+		u.Host = net.JoinHostPort(host, p)
+	}
+	return u, true
 }
 
 // lookup returns u's address, which is valid only if the error is nil.

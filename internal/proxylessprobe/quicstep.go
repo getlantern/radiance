@@ -1,0 +1,147 @@
+//go:build !ios
+
+package proxylessprobe
+
+import (
+	"context"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	C "github.com/getlantern/common"
+	"github.com/sagernet/sing/common/pipe"
+)
+
+// quicStepMinSettle is the least time a connection stays on the proxy after
+// its handshake, so the site has the client's last handshake packet, and has
+// confirmed it, before packets arrive from the device's own address. A slow
+// proxy gets as long as the handshake took.
+const quicStepMinSettle = 500 * time.Millisecond
+
+// longHeader is the first byte's bit that marks a QUIC packet with a long
+// header, as every handshake packet has.
+const longHeader = 0x80
+
+// stepConn is the socket of one QUIC connection that starts on a proxied
+// socket and, once moved, goes on over a direct one. Moving the socket rather
+// than asking the QUIC library to migrate also works with sites that disable
+// migration.
+//
+// Packets with a long header never go out on the direct socket. One resent
+// after the move is dropped: a censor that saw it could block the connection
+// for it.
+type stepConn struct {
+	proxied, direct net.PacketConn
+	moved           atomic.Bool
+	packets         chan stepPacket
+	deadline        pipe.Deadline
+	closeOnce       sync.Once
+	closed          chan struct{}
+}
+
+type stepPacket struct {
+	data []byte
+	from net.Addr
+}
+
+// newStepConn takes ownership of both sockets. from is the address its reads
+// report, whichever socket a packet came in on.
+func newStepConn(proxied, direct net.PacketConn, from net.Addr) *stepConn {
+	c := &stepConn{
+		proxied:  proxied,
+		direct:   direct,
+		packets:  make(chan stepPacket, 64),
+		deadline: pipe.MakeDeadline(),
+		closed:   make(chan struct{}),
+	}
+	go c.receive(proxied, from)
+	go c.receive(direct, from)
+	return c
+}
+
+func (c *stepConn) receive(conn net.PacketConn, from net.Addr) {
+	buf := make([]byte, 64<<10)
+	for {
+		n, _, err := conn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		select {
+		case c.packets <- stepPacket{data: append([]byte(nil), buf[:n]...), from: from}:
+		case <-c.closed:
+			return
+		}
+	}
+}
+
+// move sends the packets that follow directly, and closes the proxied socket.
+// The tunnel would take the silence of one left open as the proxy failing.
+func (c *stepConn) move() {
+	c.moved.Store(true)
+	_ = c.proxied.Close()
+}
+
+func (c *stepConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	case <-c.deadline.Wait():
+		return 0, nil, os.ErrDeadlineExceeded
+	default:
+	}
+	select {
+	case packet := <-c.packets:
+		return copy(p, packet.data), packet.from, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	case <-c.deadline.Wait():
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *stepConn) WriteTo(p []byte, to net.Addr) (int, error) {
+	switch {
+	case !c.moved.Load():
+		return c.proxied.WriteTo(p, to)
+	case len(p) == 0 || p[0]&longHeader != 0:
+		return len(p), nil
+	}
+	return c.direct.WriteTo(p, to)
+}
+
+func (c *stepConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		_ = c.proxied.Close()
+		_ = c.direct.Close()
+	})
+	return nil
+}
+
+func (c *stepConn) LocalAddr() net.Addr { return c.direct.LocalAddr() }
+
+func (c *stepConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+
+func (c *stepConn) SetReadDeadline(t time.Time) error {
+	c.deadline.Set(t)
+	return nil
+}
+
+func (c *stepConn) SetWriteDeadline(time.Time) error { return nil }
+
+// listenStep opens the two sockets of a quicstep fetch of t. Neither sends
+// anything yet.
+func listenStep(ctx context.Context, path Path, t target) (*stepConn, error) {
+	proxied, err := path.ListenPacketProxied(ctx, t.addr)
+	if err != nil {
+		return nil, err
+	}
+	direct, err := path.ListenPacketStrategy(ctx, C.ProxylessProbeStrategyPlain, t.addr)
+	if err != nil {
+		_ = proxied.Close()
+		return nil, err
+	}
+	return newStepConn(proxied, direct, net.UDPAddrFromAddrPort(t.addr)), nil
+}

@@ -1,6 +1,9 @@
 package vpn
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -20,6 +23,7 @@ import (
 
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func ruleSetOutbound() O.Outbound {
@@ -296,4 +300,41 @@ func TestNetworkID(t *testing.T) {
 	assert.Equal(t, "rmnet0", networkID(iface("rmnet0", "2001:db8::1/64")), "an IPv6-only network is still known")
 	assert.Empty(t, networkID(iface("wlan0")), "an interface without addresses tells nothing")
 	assert.Empty(t, networkID(nil))
+}
+
+// udpProxy is a proxy group on the networks it lists.
+type udpProxy struct {
+	adapter.Outbound
+	networks []string
+	dialed   M.Socksaddr
+	err      error
+}
+
+func (p *udpProxy) Network() []string { return p.networks }
+
+func (p *udpProxy) ListenPacket(_ context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	p.dialed = destination
+	if p.err != nil {
+		return nil, p.err
+	}
+	return net.ListenPacket("udp", "127.0.0.1:0")
+}
+
+func TestProxylessProbePathListenPacketProxied(t *testing.T) {
+	destination := netip.MustParseAddrPort("192.0.2.1:443")
+	for name, proxy := range map[string]adapter.Outbound{"no group": nil, "TCP only": &udpProxy{networks: []string{"tcp"}}} {
+		_, err := (&ProxylessProbePath{proxy: proxy}).ListenPacketProxied(t.Context(), destination)
+		assert.ErrorIs(t, err, outline.ErrUnsupportedStrategy, name)
+	}
+
+	proxy := &udpProxy{networks: []string{"tcp", "udp"}}
+	conn, err := (&ProxylessProbePath{proxy: proxy}).ListenPacketProxied(t.Context(), destination)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	assert.Equal(t, destination, proxy.dialed.AddrPort())
+
+	proxy.err = errors.New("proxy down")
+	_, err = (&ProxylessProbePath{proxy: proxy}).ListenPacketProxied(t.Context(), destination)
+	assert.ErrorIs(t, err, proxy.err)
+	assert.NotErrorIs(t, err, outline.ErrUnsupportedStrategy)
 }

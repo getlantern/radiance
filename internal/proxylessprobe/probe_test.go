@@ -36,6 +36,10 @@ type directPath struct {
 	hosts     map[string]netip.Addr
 	lookupErr error
 	network   atomic.Value
+	// proxied opens the socket of ListenPacketProxied; nil has no proxy.
+	proxied func() (net.PacketConn, error)
+	// wrapDirect, if set, wraps the sockets of ListenPacketStrategy.
+	wrapDirect func(net.PacketConn) net.PacketConn
 
 	mu      sync.Mutex
 	dialed  []string
@@ -72,7 +76,18 @@ func (d *directPath) ListenPacketStrategy(_ context.Context, strategy string, de
 	if err := d.open(strategy, destination); err != nil {
 		return nil, err
 	}
-	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil || d.wrapDirect == nil {
+		return conn, err
+	}
+	return d.wrapDirect(conn), nil
+}
+
+func (d *directPath) ListenPacketProxied(context.Context, netip.AddrPort) (net.PacketConn, error) {
+	if d.proxied == nil {
+		return nil, outline.ErrUnsupportedStrategy
+	}
+	return d.proxied()
 }
 
 func (d *directPath) LookupIPv4(_ context.Context, host string, mayBeBlocked bool) ([]netip.Addr, error) {
@@ -164,6 +179,30 @@ func TestProbeRunsEveryStrategyBetweenControls(t *testing.T) {
 	assert.Equal(t, []time.Duration{1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond, 1234 * time.Millisecond}, gaps, "one between every two fetches")
 	assert.Equal(t, []string{"example.com true"}, path.lookups, "every strategy reaches the address of one lookup")
 	assert.Equal(t, "127.0.0.1", result.SiteIP)
+}
+
+func TestProbeConnectsToTheAddressHost(t *testing.T) {
+	srv, pool := newTLSServer(t, hello)
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	path := &directPath{hosts: map[string]netip.Addr{"other.example": netip.MustParseAddr("127.0.0.1")}}
+	pr := newProber(pool)
+	// The server's certificate is for example.com, which doesn't resolve.
+	p := probeFor("https://example.com:"+port+"/a", srv.URL+"/control", "")
+	p.AddressHost = "other.example"
+
+	result, ok := pr.run(t.Context(), path, p, never)
+	require.True(t, ok)
+	require.Len(t, result.Attempts, 1)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, result.Attempts[0].Outcome)
+	assert.Equal(t, "127.0.0.1", result.SiteIP)
+	assert.Equal(t, []string{"other.example true"}, path.lookups, "only the address host is looked up, and it may be blocked")
+
+	for _, host := range []string{"other.example:1", "other.example/a", "u@other.example"} {
+		p.AddressHost = host
+		_, ok = pr.run(t.Context(), path, p, never)
+		assert.False(t, ok, host)
+	}
 }
 
 func TestProbeStopsAtAFailedControl(t *testing.T) {

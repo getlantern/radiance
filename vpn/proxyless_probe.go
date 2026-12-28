@@ -1,6 +1,10 @@
 package vpn
 
 import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -11,6 +15,8 @@ import (
 	O "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -79,6 +85,8 @@ func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.O
 // ProxylessProbePath is the running tunnel's probe outbound.
 type ProxylessProbePath struct {
 	*outline.Outbound
+	// proxy is the tunnel's auto group, or nil when it has none.
+	proxy        adapter.Outbound
 	network      adapter.NetworkManager
 	selfCaptured func() bool
 }
@@ -93,6 +101,20 @@ func (p *ProxylessProbePath) SelfCaptured() bool {
 // update, which replaces it, changes the identity.
 func (p *ProxylessProbePath) Identity() any {
 	return p.Outbound
+}
+
+// ListenPacketProxied returns a socket to destination through the proxy the
+// auto group picks, or outline.ErrUnsupportedStrategy when none carries UDP.
+// The group holds only proxies, so it never goes direct.
+func (p *ProxylessProbePath) ListenPacketProxied(ctx context.Context, destination netip.AddrPort) (net.PacketConn, error) {
+	if p.proxy == nil || !slices.Contains(p.proxy.Network(), N.NetworkUDP) {
+		return nil, fmt.Errorf("%w: no proxy carries UDP", outline.ErrUnsupportedStrategy)
+	}
+	conn, err := p.proxy.ListenPacket(ctx, metadata.SocksaddrFromNetIP(destination))
+	if err != nil {
+		return nil, fmt.Errorf("opening a proxied socket: %w", err)
+	}
+	return conn, nil
 }
 
 // Network returns the default interface's name and IPv4 addresses, or "" when
@@ -142,6 +164,7 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	}
 	return &ProxylessProbePath{
 		Outbound:     out,
+		proxy:        c.tunnel.liveOutbound(AutoSelectTag),
 		network:      service.FromContext[adapter.NetworkManager](c.tunnel.ctx),
 		selfCaptured: c.tunnel.selfCaptured,
 	}, true
