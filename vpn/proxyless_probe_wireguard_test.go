@@ -15,8 +15,8 @@ import (
 	"github.com/getlantern/radiance/servers"
 )
 
-// An endpoint takes no client info, so only the tunnel's own list says it is
-// Lantern's.
+// TestLanternEndpointTags covers endpoints separately because they take no
+// client info, so only the tunnel's own list says one is Lantern's.
 func TestLanternEndpointTags(t *testing.T) {
 	tun := startPolicyTestTunnel(t)
 	const tag, key = "wg", "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
