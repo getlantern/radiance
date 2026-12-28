@@ -3,12 +3,14 @@
 package proxylessprobe
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,11 +81,16 @@ func listenTap(t *testing.T, drop bool) *tapConn {
 
 // fetchStep fetches 100,000 bytes with the quicstep strategy, over proxied and
 // a direct socket that loses what is sent on it if dropDirect.
-func fetchStep(t *testing.T, proxied *tapConn, dropDirect bool, timeoutMs int) (C.ProxylessProbeAttempt, *tapConn) {
+func fetchStep(t *testing.T, proxied net.PacketConn, dropDirect bool, timeoutMs int) (C.ProxylessProbeAttempt, *tapConn) {
 	t.Helper()
-	port, certSrv := newH3Server(t, func(w http.ResponseWriter, _ *http.Request) {
+	return fetchStepWithAuth(t, proxied, dropDirect, timeoutMs, tls.NoClientCert)
+}
+
+func fetchStepWithAuth(t *testing.T, proxied net.PacketConn, dropDirect bool, timeoutMs int, auth tls.ClientAuthType) (C.ProxylessProbeAttempt, *tapConn) {
+	t.Helper()
+	port, certSrv := newH3ServerWithAuth(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("x", 200_000)))
-	})
+	}, auth)
 	var direct *tapConn
 	path := &directPath{
 		proxied: func() (net.PacketConn, error) { return proxied, nil },
@@ -131,6 +138,87 @@ func TestQUICStepProxyDoesNotAnswer(t *testing.T) {
 	assert.Zero(t, direct.stats().sent, "nothing goes out directly without a handshake")
 }
 
+// lossyConn loses what is sent on it for a while after the first reply, as the
+// client's last handshake packet is.
+type lossyConn struct {
+	*tapConn
+	loss    time.Duration
+	replied atomic.Int64
+}
+
+func (c *lossyConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, from, err := c.tapConn.ReadFrom(p)
+	c.replied.CompareAndSwap(0, time.Now().UnixNano())
+	return n, from, err
+}
+
+func (c *lossyConn) WriteTo(p []byte, to net.Addr) (int, error) {
+	if at := c.replied.Load(); at != 0 && time.Since(time.Unix(0, at)) < c.loss {
+		return len(p), nil
+	}
+	return c.tapConn.WriteTo(p, to)
+}
+
+func TestQUICStepWaitsForTheHandshakeToBeConfirmed(t *testing.T) {
+	proxied := &lossyConn{tapConn: listenTap(t, false), loss: 800 * time.Millisecond}
+	attempt, _ := fetchStep(t, proxied, false, 10_000)
+	assert.Equal(t, C.ProxylessProbeOutcomeCompleted, attempt.Outcome)
+
+	proxied = &lossyConn{tapConn: listenTap(t, false), loss: time.Hour}
+	attempt, direct := fetchStep(t, proxied, false, 1500)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, attempt.Outcome)
+	assert.Zero(t, direct.stats().sent)
+}
+
+func TestQUICStepRejectedBeforeTheMove(t *testing.T) {
+	// The client's side of the handshake is done before the server sees that it
+	// sent no certificate.
+	attempt, direct := fetchStepWithAuth(t, listenTap(t, false), false, 5000, tls.RequireAnyClientCert)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeReset, attempt.Outcome)
+	assert.Zero(t, direct.stats().sent)
+}
+
+// stuckConn blocks its writes until it is closed.
+type stuckConn struct {
+	*tapConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *stuckConn) WriteTo([]byte, net.Addr) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *stuckConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.tapConn.Close()
+}
+
+func TestQUICStepStopsAtItsTimeoutDespiteAStuckProxy(t *testing.T) {
+	proxied := &stuckConn{tapConn: listenTap(t, false), closed: make(chan struct{})}
+	// Ends the test if the fetch waits for the proxy instead.
+	guard := time.AfterFunc(5*time.Second, func() { _ = proxied.Close() })
+	defer guard.Stop()
+	attempt, _ := fetchStep(t, proxied, false, 500)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeTimeout, attempt.Outcome)
+	assert.Less(t, attempt.DurationMs, 3000)
+}
+
+func TestStepConnMoveDoesNotFailAWriteInProgress(t *testing.T) {
+	proxied := &stuckConn{tapConn: listenTap(t, false), closed: make(chan struct{})}
+	c := newStepConn(proxied, listenTap(t, false), proxied.LocalAddr())
+	defer c.Close()
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := c.WriteTo([]byte{0x40}, proxied.LocalAddr())
+		wrote <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	c.move()
+	assert.NoError(t, <-wrote)
+}
+
 func TestQUICStepWithoutAProxy(t *testing.T) {
 	path := &directPath{}
 	tgt, ok := parseTarget("https://127.0.0.1:1/a", C.ProxylessProbe{Network: C.ProxylessProbeNetworkQUIC, Bytes: 1})
@@ -152,6 +240,8 @@ func TestStepConnDropsHandshakePacketsOnceMoved(t *testing.T) {
 		require.NoError(t, err)
 	}
 	c.move()
+	assert.True(t, proxied.stats().closed, "left open, its silence would count against the proxy")
+	assert.False(t, direct.stats().closed)
 	for _, first := range []byte{0xc0, 0x40} {
 		n, err := c.WriteTo([]byte{first}, peer.LocalAddr())
 		require.NoError(t, err)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	lbA "github.com/getlantern/lantern-box/adapter"
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
 	"github.com/getlantern/lantern-box/protocol/outline"
@@ -85,8 +86,8 @@ func ConfigProxylessProbeOutbound(options O.Options, perSiteSites []string) (O.O
 // ProxylessProbePath is the running tunnel's probe outbound.
 type ProxylessProbePath struct {
 	*outline.Outbound
-	// proxy is the tunnel's auto group, or nil when it has none.
-	proxy        adapter.Outbound
+	// proxy returns the proxy for ListenPacketProxied, or nil.
+	proxy        func() adapter.Outbound
 	network      adapter.NetworkManager
 	selfCaptured func() bool
 }
@@ -103,18 +104,80 @@ func (p *ProxylessProbePath) Identity() any {
 	return p.Outbound
 }
 
-// ListenPacketProxied returns a socket to destination through the proxy the
-// auto group picks, or outline.ErrUnsupportedStrategy when none carries UDP.
-// The group holds only proxies, so it never goes direct.
+// ListenPacketProxied returns a socket to destination through one of the
+// user's working Lantern proxies, or outline.ErrUnsupportedStrategy when none
+// carries UDP. It dials the proxy itself rather than the auto group, which would
+// count the probe's outcome as user traffic and could change the selection.
 func (p *ProxylessProbePath) ListenPacketProxied(ctx context.Context, destination netip.AddrPort) (net.PacketConn, error) {
-	if p.proxy == nil || !slices.Contains(p.proxy.Network(), N.NetworkUDP) {
-		return nil, fmt.Errorf("%w: no proxy carries UDP", outline.ErrUnsupportedStrategy)
+	proxy := p.proxy()
+	if proxy == nil {
+		return nil, fmt.Errorf("%w: no working proxy carries UDP", outline.ErrUnsupportedStrategy)
 	}
-	conn, err := p.proxy.ListenPacket(ctx, metadata.SocksaddrFromNetIP(destination))
-	if err != nil {
-		return nil, fmt.Errorf("opening a proxied socket: %w", err)
+	type result struct {
+		conn net.PacketConn
+		err  error
 	}
-	return conn, nil
+	done := make(chan result, 1)
+	// The dial outlives ctx: canceling one can close a tunnel the proxy shares
+	// with the user's connections. The proxy's own timeouts still bound it.
+	dialCtx := lbA.ContextWithProbe(context.WithoutCancel(ctx))
+	go func() {
+		conn, err := proxy.ListenPacket(dialCtx, metadata.SocksaddrFromNetIP(destination))
+		done <- result{conn, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, fmt.Errorf("opening a proxied socket: %w", r.err)
+		}
+		return r.conn, nil
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.err == nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, fmt.Errorf("opening a proxied socket: %w", ctx.Err())
+	}
+}
+
+// workingUDPProxy returns the Lantern proxy to run a probe's handshake
+// through: the auto group's selection, or else its fastest member, among those
+// that carry UDP and passed their last health check. It returns nil when there
+// is none. It changes nothing in the group.
+func (t *tunnel) workingUDPProxy() adapter.Outbound {
+	group, ok := t.liveOutbound(AutoSelectTag).(adapter.OutboundGroup)
+	if !ok || t.selectionHistory == nil {
+		return nil
+	}
+	var (
+		best      adapter.Outbound
+		bestDelay uint32
+		selected  = group.Now()
+	)
+	for _, tag := range group.All() {
+		// The group can also hold a user's own servers, even a direct one, and
+		// friends' personal proxies.
+		if _, lantern := t.lanternTags.Load(tag); !lantern || isHelperOutboundTag(tag) {
+			continue
+		}
+		h := t.selectionHistory.Load(tag)
+		if h == nil || h.LastSuccessDelayMs == 0 || h.ConsecutiveFailures > 0 || h.HardDemoted {
+			continue
+		}
+		out := t.liveOutbound(tag)
+		// Unbounded is a volunteer's connection, not a proxy of Lantern's.
+		if out == nil || out.Type() == lbC.TypeUnbounded || !slices.Contains(out.Network(), N.NetworkUDP) {
+			continue
+		}
+		if tag == selected {
+			return out
+		}
+		if best == nil || h.LastSuccessDelayMs < bestDelay {
+			best, bestDelay = out, h.LastSuccessDelayMs
+		}
+	}
+	return best
 }
 
 // Network returns the default interface's name and IPv4 addresses, or "" when
@@ -164,7 +227,7 @@ func (c *VPNClient) ProxylessProbePath() (*ProxylessProbePath, bool) {
 	}
 	return &ProxylessProbePath{
 		Outbound:     out,
-		proxy:        c.tunnel.liveOutbound(AutoSelectTag),
+		proxy:        c.tunnel.workingUDPProxy,
 		network:      service.FromContext[adapter.NetworkManager](c.tunnel.ctx),
 		selfCaptured: c.tunnel.selfCaptured,
 	}, true

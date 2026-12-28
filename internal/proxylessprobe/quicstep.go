@@ -11,14 +11,10 @@ import (
 	"time"
 
 	C "github.com/getlantern/common"
+	"github.com/sagernet/quic-go/qlog"
+	"github.com/sagernet/quic-go/qlogwriter"
 	"github.com/sagernet/sing/common/pipe"
 )
-
-// quicStepMinSettle is the least time a connection stays on the proxy after
-// its handshake, so the site has the client's last handshake packet, and has
-// confirmed it, before packets arrive from the device's own address. A slow
-// proxy gets as long as the handshake took.
-const quicStepMinSettle = 500 * time.Millisecond
 
 // longHeader is the first byte's bit that marks a QUIC packet with a long
 // header, as every handshake packet has.
@@ -40,6 +36,27 @@ type stepConn struct {
 	closeOnce       sync.Once
 	closed          chan struct{}
 }
+
+// confirmation is the quic.Config.Tracer output that reports when the QUIC
+// handshake is confirmed: the site has the client's last handshake packet, and
+// neither side needs another. Until then a connection mustn't move. quic-go has
+// no other way to learn it, but it drops its handshake keys at that point.
+type confirmation struct {
+	once sync.Once
+	done chan struct{}
+}
+
+func (c *confirmation) AddProducer() qlogwriter.Recorder { return c }
+
+func (c *confirmation) SupportsSchemas(string) bool { return false }
+
+func (c *confirmation) RecordEvent(event qlogwriter.Event) {
+	if e, ok := event.(qlog.KeyDiscarded); ok && e.KeyType == qlog.KeyTypeClientHandshake {
+		c.once.Do(func() { close(c.done) })
+	}
+}
+
+func (c *confirmation) Close() error { return nil }
 
 type stepPacket struct {
 	data []byte
@@ -104,7 +121,13 @@ func (c *stepConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *stepConn) WriteTo(p []byte, to net.Addr) (int, error) {
 	switch {
 	case !c.moved.Load():
-		return c.proxied.WriteTo(p, to)
+		n, err := c.proxied.WriteTo(p, to)
+		if err != nil && c.moved.Load() {
+			// The move closed the socket under this write. An error would end the
+			// connection, and QUIC recovers from a lost packet.
+			return len(p), nil
+		}
+		return n, err
 	case len(p) == 0 || p[0]&longHeader != 0:
 		return len(p), nil
 	}

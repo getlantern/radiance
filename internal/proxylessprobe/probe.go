@@ -48,8 +48,8 @@ type Path interface {
 	DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error)
 	ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error)
 	// ListenPacketProxied returns a socket whose packets reach destination
-	// through one of the tunnel's proxies. It returns
-	// outline.ErrUnsupportedStrategy when no proxy carries UDP.
+	// through one of the tunnel's working proxies. It returns
+	// outline.ErrUnsupportedStrategy when none carries UDP.
 	ListenPacketProxied(ctx context.Context, destination netip.AddrPort) (net.PacketConn, error)
 	// LookupIPv4 doesn't trust a censor's resolver with a host that may be
 	// blocked. It returns outline.ErrNoEncryptedResolver when it has no resolver

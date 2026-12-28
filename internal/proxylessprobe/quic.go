@@ -7,19 +7,20 @@ import (
 	"errors"
 	"net"
 	"net/http/httptrace"
-	"time"
 
 	C "github.com/getlantern/common"
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/quic-go/qlogwriter"
 )
 
 func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy string) download {
 	var (
-		pc     net.PacketConn
-		step   *stepConn
-		err    error
-		config = &quic.Config{
+		pc        net.PacketConn
+		step      *stepConn
+		confirmed = &confirmation{done: make(chan struct{})}
+		err       error
+		config    = &quic.Config{
 			// quic-go's own ClientHello scrambling is an evasion no browser uses, so a
 			// success with it wouldn't be the strategy's. Chrome's handshake is what
 			// users send.
@@ -31,7 +32,11 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	if strategy == C.ProxylessProbeStrategyQUICStep {
 		if step, err = listenStep(ctx, path, t); err == nil {
 			pc = step
+			// quic-go waits for a write in progress before it returns, and a
+			// proxy's can outlast ctx.
+			defer context.AfterFunc(ctx, func() { _ = step.Close() })()
 		}
+		config.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return confirmed }
 		// The proxy may carry smaller packets than the direct path, and no censor
 		// sees the handshake, so it needn't look like Chrome's.
 		config.ChromeParrot = false
@@ -48,14 +53,17 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	tr := &quic.Transport{Conn: pc, ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{}}
 	defer pc.Close()
 	defer tr.Close()
-	dialed := time.Now()
 	conn, err := tr.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), pr.tlsConfig(t.url.Hostname(), http3.NextProtoH3), config)
 	if err != nil {
 		return download{outcome: quicHandshakeOutcome(ctx, err)}
 	}
 	defer conn.CloseWithError(0, "")
 	if step != nil {
-		if !sleep(ctx, max(quicStepMinSettle, time.Since(dialed))) {
+		select {
+		case <-confirmed.done:
+		case <-conn.Context().Done():
+			return download{outcome: quicHandshakeOutcome(ctx, context.Cause(conn.Context()))}
+		case <-ctx.Done():
 			return download{outcome: C.ProxylessProbeOutcomeHandshakeTimeout}
 		}
 		step.move()
