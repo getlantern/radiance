@@ -85,6 +85,11 @@ type tunnel struct {
 	injector *clientcontext.Injector
 
 	initialLanternTags []string
+	// lanternTags holds the tags of the selectable Lantern servers' outbounds
+	// and endpoints.
+	lanternTags sync.Map
+	// probeDialing is ProxylessProbePath.dialing.
+	probeDialing atomic.Bool
 	// proxylessServerOff is set when the tunnel was built while the server's
 	// proxyless flag was off; its hedge then stays off (see
 	// ProxylessOptions.ServerEnabled).
@@ -301,6 +306,9 @@ func (t *tunnel) init(ctx context.Context, options O.Options, platformIfce libbo
 	// Non-selectable outbounds are infrastructure, never user traffic, so they
 	// never send client info.
 	tags := filterNonSelectableTags(t.initialLanternTags, t.initialNonSelectable)
+	for _, tag := range tags {
+		t.lanternTags.Store(tag, struct{}{})
+	}
 	t.injector = newClientInfoInjector(tags)
 	if err := t.injector.Install(t.ctx); err != nil {
 		return fmt.Errorf("install client info injector: %w", err)
@@ -394,9 +402,11 @@ func (t *tunnel) updateInjectionLocked(tag string, lantern, loaded bool) {
 	_, nonSelectable := t.nonSelectableTags[tag]
 	switch {
 	case !lantern || nonSelectable || isHelperOutboundTag(tag):
+		t.lanternTags.Delete(tag)
 		t.injector.RemoveOutboundTags(tag)
 	case loaded:
 		// Failed loads leave the tag unchanged.
+		t.lanternTags.Store(tag, struct{}{})
 		t.injector.AddOutboundTags(tag)
 	}
 }
@@ -1149,6 +1159,11 @@ func (t *tunnel) loadOutboundsLocked(list servers.ServerList, applyOverrides boo
 			)
 			errs = append(errs, err)
 		} else {
+			if isLantern[endpoint.Tag] {
+				t.lanternTags.Store(endpoint.Tag, struct{}{})
+			} else {
+				t.lanternTags.Delete(endpoint.Tag)
+			}
 			t.optsMap.Store(endpoint.Tag, marshalOptions(ctx, endpoint))
 			added++
 		}
@@ -1330,6 +1345,9 @@ func (t *tunnel) removeOutboundsLocked(tags []string) error {
 			t.draining[tag] = struct{}{}
 			removed = append(removed, tag)
 		}
+	}
+	for _, tag := range removed {
+		t.lanternTags.Delete(tag)
 	}
 	if t.injector != nil {
 		t.injector.RemoveOutboundTags(removed...)

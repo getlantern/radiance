@@ -25,13 +25,18 @@ import (
 // certificate, and returns its port and a pool trusting it.
 func newH3Server(t *testing.T, handler http.HandlerFunc) (int, *httptest.Server) {
 	t.Helper()
+	return newH3ServerWithAuth(t, handler, tls.NoClientCert)
+}
+
+func newH3ServerWithAuth(t *testing.T, handler http.HandlerFunc, auth tls.ClientAuthType) (int, *httptest.Server) {
+	t.Helper()
 	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(certSrv.Close)
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	srv := &http3.Server{
 		Handler:   handler,
-		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: certSrv.TLS.Certificates}),
+		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: certSrv.TLS.Certificates, ClientAuth: auth}),
 	}
 	go func() { _ = srv.Serve(conn) }()
 	t.Cleanup(func() { _ = srv.Close(); _ = conn.Close() })

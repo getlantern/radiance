@@ -401,6 +401,8 @@ func TestTunnelClientInfo(t *testing.T) {
 
 	requireInfo := func(t *testing.T, tag string, want bool) {
 		t.Helper()
+		_, lantern := tun.lanternTags.Load(tag)
+		assert.Equal(t, want, lantern && !isHelperOutboundTag(tag), "lanternTags follows the injector")
 		out, ok := service.FromContext[adapter.OutboundManager](tun.ctx).Outbound(tag)
 		require.True(t, ok)
 		conn, err := out.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddr(recorder.dest))
@@ -476,6 +478,8 @@ func TestTunnelClientInfo(t *testing.T) {
 	// the only way to observe that is to reuse it for a server that isn't one.
 	t.Run("removed", func(t *testing.T) {
 		require.NoError(t, tun.removeOutbounds([]string{"added"}))
+		_, lantern := tun.lanternTags.Load("added")
+		assert.False(t, lantern)
 		// The group manager removes the outbound on its next poll; reusing the
 		// tag before then races that removal.
 		require.Eventually(t, func() bool {

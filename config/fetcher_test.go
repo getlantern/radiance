@@ -36,7 +36,7 @@ func TestFetchConfig(t *testing.T) {
 
 	baseCapabilities := []string{C.CapabilityNonSelectableOutbounds, C.CapabilityUnboundedTuning, C.CapabilityOutlineSmartDialer, C.CapabilityUnboundedDirectExitObfs, C.CapabilityECHOuterServerName, glamour.Capability}
 	if !common.IsIOS() {
-		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1", C.CapabilityProxylessProbeGroups, C.CapabilityProxylessProbeControlNetwork)
+		baseCapabilities = append(baseCapabilities, C.CapabilityOutboundEvaluation, "outbound_evaluation_private_v1", C.CapabilityProxylessProbeGroups, C.CapabilityProxylessProbeControlNetwork, C.CapabilityProxylessProbeAddressHost, C.CapabilityProxylessProbeQUICStep)
 	}
 	tests := []struct {
 		name               string
