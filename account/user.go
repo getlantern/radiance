@@ -37,6 +37,7 @@ func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
 	return a.newUser(ctx, nil)
 }
 
+// newUser saves the anonymous account only if expected is nil or still matches the stored credentials.
 func (a *Client) newUser(ctx context.Context, expected *userIdentity) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
@@ -53,15 +54,19 @@ func (a *Client) newUser(ctx context.Context, expected *userIdentity) (*UserData
 	return a.storeData(ctx, userResp, expected)
 }
 
+// A userIdentity changes on token rotation even if the user ID stays the same.
+// Its zero value means no credentials are stored.
 type userIdentity struct {
 	id    int64
 	token string
 }
 
+// currentIdentity requires the client's read or write lock.
 func currentIdentity() userIdentity {
 	return userIdentity{settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)}
 }
 
+// identity returns a consistent snapshot of the stored credentials.
 func (a *Client) identity() userIdentity {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -75,7 +80,7 @@ func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	return a.fetchUserData(ctx, a.identity())
 }
 
-// fetchUserData fetches the user's account data and stores it.
+// fetchUserData accepts a replacement token only while the request's credentials are still current.
 func (a *Client) fetchUserData(ctx context.Context, expected userIdentity) (*UserData, error) {
 	headers := make(map[string]string)
 	if expected.id != 0 && expected.token != "" {
@@ -102,8 +107,11 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
+// errAccountChanged means a stale response was discarded because the stored credentials changed.
 var errAccountChanged = errors.New("account changed during request")
 
+// storeData checks expected and updates the account under one lock.
+// Passing nil skips the identity check.
 func (a *Client) storeData(ctx context.Context, resp UserDataResponse, expected *userIdentity) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.ErrorId == notAuthorizedErrorID {
 		a.logger.Error("user data", "error", ErrNotAuthorized)
@@ -943,6 +951,7 @@ func (a *Client) ClearUser() {
 	}
 }
 
+// signOutIf leaves newer credentials intact and returns ErrAccountNotRejected if the identity changed.
 func (a *Client) signOutIf(expected userIdentity) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -962,6 +971,7 @@ func (a *Client) signOutLocked() error {
 	)
 }
 
+// clearUserLocked requires the client's write lock and leaves the salt and OAuth login flag intact.
 func (a *Client) clearUserLocked() error {
 	hadIdentity := settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != ""
 	err := settings.Clear(
