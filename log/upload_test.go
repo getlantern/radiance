@@ -84,7 +84,7 @@ func TestTeeUploadsOnlyWhileHandlerSet(t *testing.T) {
 func TestRootHandlerUploads(t *testing.T) {
 	t.Cleanup(func() { SetUploadHandler(nil) })
 	var local bytes.Buffer
-	logger := slog.New(newRootHandler(&local, slog.LevelInfo))
+	logger := slog.New(newRootHandler(&local, slog.LevelInfo, true))
 	sink := newRecordingHandler()
 	SetUploadHandler(sink)
 
@@ -96,13 +96,32 @@ func TestRootHandlerUploads(t *testing.T) {
 	assert.Contains(t, local.String(), "uploaded")
 }
 
+func TestUnredactedBuildRedactsOnlyUploads(t *testing.T) {
+	t.Cleanup(func() { SetUploadHandler(nil) })
+	var local bytes.Buffer
+	logger := slog.New(newRootHandler(&local, slog.LevelInfo, false))
+	sink := newRecordingHandler()
+	SetUploadHandler(sink)
+
+	logger.Info("request", "token", canary, "url", "https://api.staging.iantem.io/user?email="+canary)
+
+	assert.Contains(t, local.String(), "token="+canary)
+	assert.Contains(t, local.String(), "?email="+canary)
+
+	got := sink.got()
+	require.Len(t, got, 1)
+	attrs := recordAttrs(got[0])
+	assert.Equal(t, "[REDACTED]", attrs["token"].String())
+	assert.NotContains(t, attrs["url"].String(), canary)
+}
+
 type derefError struct{ msg string }
 
 func (e *derefError) Error() string { return e.msg }
 
 func TestUploadSurvivesNilPointerError(t *testing.T) {
 	t.Cleanup(func() { SetUploadHandler(nil) })
-	logger := slog.New(newRootHandler(&bytes.Buffer{}, slog.LevelInfo))
+	logger := slog.New(newRootHandler(&bytes.Buffer{}, slog.LevelInfo, true))
 	sink := newRecordingHandler()
 	SetUploadHandler(sink)
 

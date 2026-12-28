@@ -64,7 +64,7 @@ var (
 
 const blockOutboundTag = "block"
 
-var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", blockOutboundTag, ProxylessTag, ProxylessHedgeTag}
+var reservedTags = []string{AutoSelectTag, ManualSelectTag, PersonalProxiesTag, PersonalProxyTag, "direct", blockOutboundTag, ProxylessTag, ProxylessHedgeTag, ProxylessProbeTag}
 
 func ReservedTags() []string {
 	return slices.Clone(reservedTags)
@@ -413,7 +413,11 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	for i := range opts.Outbounds {
 		opts.Outbounds[i] = WithProxylessDefaults(opts.Outbounds[i], bOptions.ProxylessPerSiteSites)
 	}
-	// After the merge, so the hedge is never among the selectable tags.
+	// After the merge, so neither the probe outbound nor the hedge is among
+	// the selectable tags.
+	if probe, ok := ProxylessProbeOutbound(opts.Outbounds, opts.Endpoints); ok {
+		opts.Outbounds = append(opts.Outbounds, probe)
+	}
 	hedged := bOptions.Proxyless != nil && addProxylessHedge(&opts, bOptions.Proxyless)
 	if hedged {
 		slog.Info("Adding proxyless hedge", "enabled", bOptions.Proxyless.Enabled)
@@ -453,10 +457,10 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 	if initial == PersonalProxiesTag && len(helpers) == 0 {
 		initial = AutoSelectTag
 	}
-	// A user server saved under proxyless-hedge or proxyless, before those
-	// tags were reserved, isn't selectable any more, so a saved selection of
-	// it starts on auto-select rather than failing to connect.
-	if initial == ProxylessHedgeTag || initial == ProxylessTag {
+	// A user server saved under a proxyless tag, before those tags were
+	// reserved, isn't selectable any more, so a saved selection of it starts
+	// on auto-select rather than failing to connect.
+	if initial == ProxylessHedgeTag || initial == ProxylessTag || initial == ProxylessProbeTag {
 		initial = AutoSelectTag
 	}
 	mode := modeForServer(initial)
@@ -474,7 +478,8 @@ func buildOptions(bOptions BoxOptions) (O.Options, string, error) {
 		opts.Route.Rules = append(opts.Route.Rules, rejectIPv6Rule())
 	}
 
-	// Cloud's proxy exceptions must take precedence over IP geography.
+	// A generic direct rule would bypass Cloud's proxy exceptions and apply
+	// even in Manual mode or when the hostname is known.
 	configureChinaIPFallback(opts.Route, bOptions.BasePath, bOptions.DirectChinaIPs && hasTunInbound(opts.Inbounds))
 
 	// add mode selector outbounds and rules

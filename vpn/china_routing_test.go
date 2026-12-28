@@ -93,7 +93,7 @@ func TestChinaIPFallback(t *testing.T) {
 	assert.Equal(t, "https://example.org/ips.srs", rs.RemoteOptions.URL)
 
 	fixture := O.PlainRuleSet{Rules: []O.HeadlessRule{{
-		Type: C.RuleTypeDefault, DefaultOptions: O.DefaultHeadlessRule{IPCIDR: []string{"101.91.37.36/32", "175.6.84.111/32", "240e::/16"}},
+		Type: C.RuleTypeDefault, DefaultOptions: O.DefaultHeadlessRule{IPCIDR: []string{"101.91.37.36/31", "175.6.84.111/32", "240e::/16"}},
 	}}}
 	var data bytes.Buffer
 	require.NoError(t, srs.Write(&data, fixture, C.RuleSetVersionCurrent))
@@ -127,6 +127,7 @@ func TestChinaIPFallback(t *testing.T) {
 	updater.Start()
 	t.Cleanup(func() { assert.NoError(t, updater.Close()) })
 	require.Eventually(t, func() bool { return matches(inboundTag, "tcp", "101.91.37.36:8080", "") }, 2*time.Second, 10*time.Millisecond)
+	assert.True(t, matches(inboundTag, "tcp", "101.91.37.37:443", ""), "the earlier Cloud proxy exception overlaps the GeoIP list")
 	assert.True(t, matches(inboundTag, "udp", "175.6.84.111:10851", ""))
 	assert.False(t, matches(inboundTag, "tcp", "101.91.37.36:443", "google.cn"))
 	assert.False(t, matches(inboundTag, "tcp", "101.91.37.36:443", "example.com"))
