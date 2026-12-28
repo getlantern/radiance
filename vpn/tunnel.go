@@ -93,6 +93,14 @@ type tunnel struct {
 	// nonSelectableTags so an outbound dropped before the first reconcile is still
 	// torn down rather than left dialable.
 	initialNonSelectable []string
+	// selfCaptured reports whether the TUN has captured, and blocked, sockets
+	// sourced outside it this session. Nil when no diagnostics are attached.
+	// Set before the tunnel is published.
+	selfCaptured func() bool
+	// manageProbe is set when no server holds ProxylessProbeTag, so the tag is
+	// the probe outbound's to build and reconcile. A user server saved before
+	// the tag was reserved can hold it.
+	manageProbe bool
 	// detourTags are the outbounds managed servers dial through by detour
 	// (servers.Server.Detours), seeded at connect from initialServerDetours.
 	// loadOutboundsLocked adds a server's before the server, and
@@ -1187,6 +1195,9 @@ func (t *tunnel) updateNonSelectableOutbounds(list servers.ServerList) error {
 // caller must hold t.outboundMu.
 func (t *tunnel) updateNonSelectableOutboundsLocked(list servers.ServerList) error {
 	list = allowedServers(list)
+	if !t.manageProbe {
+		list.Servers = slices.DeleteFunc(slices.Clone(list.Servers), func(s *servers.Server) bool { return s.Tag == ProxylessProbeTag })
+	}
 	ctx := t.ctx
 	router := service.FromContext[adapter.Router](ctx)
 

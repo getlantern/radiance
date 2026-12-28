@@ -48,6 +48,7 @@ func attachSelfCaptureDiagnostics(t *tunnel) {
 	tracker := newSelfCaptureDiagnostics(t.ctx)
 	t.boxInstance.Router().AppendTracker(tracker)
 	t.closers = append(t.closers, tracker)
+	t.selfCaptured = tracker.blocked
 }
 
 func newSelfCaptureDiagnostics(ctx context.Context) *selfCaptureDiagnostics {
@@ -73,6 +74,13 @@ func (d *selfCaptureDiagnostics) RoutedPacketConnection(_ context.Context, conn 
 // RoutedFlow observes nothing: the block outbound takes no pre-matched flows.
 func (d *selfCaptureDiagnostics) RoutedFlow(context.Context, A.InboundContext, A.Rule, A.Outbound) tun.FlowTracker {
 	return nil
+}
+
+// blocked reports whether any flow sourced outside the TUN has been blocked.
+func (d *selfCaptureDiagnostics) blocked() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.total > 0
 }
 
 // Close logs the total blocked, including flows since the last report.

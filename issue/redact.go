@@ -16,14 +16,22 @@ var logField = regexp.MustCompile(`(^|[\s{(']|map\[)([A-Za-z0-9_.-]+)(=|: ?)("(?
 
 var urlSchemeSep = []byte("://")
 
+var curlRecord = []byte(`msg="` + logsafe.CurlMessage + `"`)
+
 // redactLog redacts secret fields and strips URL queries in log text, which other
-// processes and older builds write unredacted.
+// processes and older builds write unredacted. It drops curl records, which can
+// hold the device ID in a URL path and credentials in an encoded body, under no key.
 func redactLog(data []byte) []byte {
 	var out []byte
 	written, pos := 0, 0
 	for line := range bytes.Lines(data) {
 		next := pos + len(line)
-		if r := redactLine(line); r != nil {
+		var r []byte
+		drop := bytes.Contains(line, curlRecord)
+		if !drop {
+			r = redactLine(line)
+		}
+		if drop || r != nil {
 			if out == nil {
 				out = make([]byte, 0, len(data))
 			}
