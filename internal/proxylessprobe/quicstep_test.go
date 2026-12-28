@@ -3,9 +3,12 @@
 package proxylessprobe
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -15,6 +18,8 @@ import (
 	"time"
 
 	C "github.com/getlantern/common"
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/http3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -91,6 +96,11 @@ func fetchStepWithAuth(t *testing.T, proxied net.PacketConn, dropDirect bool, ti
 	port, certSrv := newH3ServerWithAuth(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("x", 200_000)))
 	}, auth)
+	return fetchStepFrom(t, port, certSrv, proxied, dropDirect, timeoutMs)
+}
+
+func fetchStepFrom(t *testing.T, port int, certSrv *httptest.Server, proxied net.PacketConn, dropDirect bool, timeoutMs int) (C.ProxylessProbeAttempt, *tapConn) {
+	t.Helper()
 	var direct *tapConn
 	path := &directPath{
 		proxied: func() (net.PacketConn, error) { return proxied, nil },
@@ -99,14 +109,19 @@ func fetchStepWithAuth(t *testing.T, proxied net.PacketConn, dropDirect bool, ti
 			return direct
 		},
 	}
+	attempt := fetchStepOver(t, port, certSrv, path, timeoutMs)
+	require.NotNil(t, direct)
+	return attempt, direct
+}
+
+func fetchStepOver(t *testing.T, port int, certSrv *httptest.Server, path *directPath, timeoutMs int) C.ProxylessProbeAttempt {
+	t.Helper()
 	tgt, ok := parseTarget("https://127.0.0.1:"+strconv.Itoa(port)+"/a",
 		C.ProxylessProbe{Network: C.ProxylessProbeNetworkQUIC, Bytes: 100_000, TimeoutMs: timeoutMs})
 	require.True(t, ok)
 	tgt.addr, _ = lookup(t.Context(), path, tgt.url, true)
 	pr := newProber(poolOf(t, certSrv.Certificate()))
-	attempt := pr.fetch(t.Context(), path, tgt, C.ProxylessProbeStrategyQUICStep)
-	require.NotNil(t, direct)
-	return attempt, direct
+	return pr.fetch(t.Context(), path, tgt, C.ProxylessProbeStrategyQUICStep)
 }
 
 func TestQUICStepMovesAfterTheHandshake(t *testing.T) {
@@ -177,6 +192,76 @@ func TestQUICStepRejectedBeforeTheMove(t *testing.T) {
 	attempt, direct := fetchStepWithAuth(t, listenTap(t, false), false, 5000, tls.RequireAnyClientCert)
 	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeReset, attempt.Outcome)
 	assert.Zero(t, direct.stats().sent)
+}
+
+func TestQUICStepClosedWhileSettling(t *testing.T) {
+	certSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(certSrv.Close)
+	ln, err := quic.ListenAddr("127.0.0.1:0", http3.ConfigureTLSConfig(&tls.Config{Certificates: certSrv.TLS.Certificates}), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		<-conn.HandshakeComplete()
+		time.Sleep(quicStepSettle / 2)
+		_ = conn.CloseWithError(0, "")
+	}()
+	attempt, direct := fetchStepFrom(t, ln.Addr().(*net.UDPAddr).Port, certSrv, listenTap(t, false), false, 5000)
+	assert.Equal(t, C.ProxylessProbeOutcomeHandshakeFailed, attempt.Outcome, "it never got to the direct path")
+	assert.Zero(t, direct.stats().sent)
+}
+
+// blockedConn blocks its writes until it is closed, as a socket whose buffer
+// stays full does.
+type blockedConn struct {
+	net.PacketConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *blockedConn) WriteTo([]byte, net.Addr) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockedConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
+}
+
+func TestQUICStepStopsAtItsTimeoutDespiteABlockedDirectSocket(t *testing.T) {
+	port, certSrv := newH3Server(t, hello)
+	path := &directPath{
+		proxied: func() (net.PacketConn, error) { return listenTap(t, false), nil },
+		wrapDirect: func(conn net.PacketConn) net.PacketConn {
+			blocked := &blockedConn{PacketConn: conn, closed: make(chan struct{})}
+			// Ends the test if the fetch waits for the write instead.
+			timer := time.AfterFunc(8*time.Second, func() { _ = blocked.Close() })
+			t.Cleanup(func() { timer.Stop() })
+			return blocked
+		},
+	}
+	attempt := fetchStepOver(t, port, certSrv, path, 1500)
+	assert.Equal(t, C.ProxylessProbeOutcomeStalled, attempt.Outcome)
+	assert.Less(t, attempt.DurationMs, 5000)
+}
+
+func TestQUICStepWithoutADirectSocketDoesNotWaitForTheProxy(t *testing.T) {
+	proxied := &stuckConn{tapConn: listenTap(t, false), released: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(proxied.released) })
+	defer release()
+	defer time.AfterFunc(5*time.Second, release).Stop()
+	path := &directPath{
+		proxied: func() (net.PacketConn, error) { return proxied, nil },
+		dialErr: errors.New("no socket"),
+	}
+	port, certSrv := newH3Server(t, hello)
+	attempt := fetchStepOver(t, port, certSrv, path, 5000)
+	assert.Equal(t, C.ProxylessProbeOutcomeConnectFailed, attempt.Outcome)
+	assert.Less(t, attempt.DurationMs, 3000)
 }
 
 // stuckConn blocks its writes and its close until it is released, as a proxy

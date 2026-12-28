@@ -11,6 +11,7 @@ import (
 	"time"
 
 	C "github.com/getlantern/common"
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/qlog"
 	"github.com/sagernet/quic-go/qlogwriter"
 	"github.com/sagernet/sing/common/pipe"
@@ -67,6 +68,25 @@ func (c *confirmation) RecordEvent(event qlogwriter.Event) {
 }
 
 func (c *confirmation) Close() error { return nil }
+
+// awaitMove waits until conn can leave the proxy, quicStepSettle after its
+// handshake is confirmed. It returns the attempt's outcome if conn or ctx ends
+// first, or "".
+func awaitMove(ctx context.Context, conn *quic.Conn, confirmed <-chan struct{}) string {
+	var settled <-chan time.Time
+	for {
+		select {
+		case <-confirmed:
+			confirmed, settled = nil, time.After(quicStepSettle)
+		case <-settled:
+			return ""
+		case <-conn.Context().Done():
+			return quicHandshakeOutcome(ctx, context.Cause(conn.Context()))
+		case <-ctx.Done():
+			return C.ProxylessProbeOutcomeHandshakeTimeout
+		}
+	}
+}
 
 type stepPacket struct {
 	data []byte
@@ -197,7 +217,7 @@ func listenStep(ctx context.Context, path Path, t target) (*stepConn, error) {
 	}
 	direct, err := path.ListenPacketStrategy(ctx, C.ProxylessProbeStrategyPlain, t.addr)
 	if err != nil {
-		_ = proxied.Close()
+		go proxied.Close() // As in closeProxied.
 		return nil, err
 	}
 	return newStepConn(proxied, direct, net.UDPAddrFromAddrPort(t.addr)), nil

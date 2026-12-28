@@ -32,6 +32,9 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	if strategy == C.ProxylessProbeStrategyQUICStep {
 		if step, err = listenStep(ctx, path, t); err == nil {
 			pc = step
+			// quic-go waits for a write in progress before it returns, and only
+			// closing the direct socket ends one there.
+			defer context.AfterFunc(ctx, func() { _ = step.Close() })()
 		}
 		config.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return confirmed }
 		// The proxy may carry smaller packets than the direct path, and no censor
@@ -56,15 +59,8 @@ func (pr *prober) fetchQUIC(ctx context.Context, path Path, t target, strategy s
 	}
 	defer conn.CloseWithError(0, "")
 	if step != nil {
-		select {
-		case <-confirmed.done:
-		case <-conn.Context().Done():
-			return download{outcome: quicHandshakeOutcome(ctx, context.Cause(conn.Context()))}
-		case <-ctx.Done():
-			return download{outcome: C.ProxylessProbeOutcomeHandshakeTimeout}
-		}
-		if !sleep(ctx, quicStepSettle) {
-			return download{outcome: C.ProxylessProbeOutcomeHandshakeTimeout}
+		if outcome := awaitMove(ctx, conn, confirmed.done); outcome != "" {
+			return download{outcome: outcome}
 		}
 		step.move()
 	}

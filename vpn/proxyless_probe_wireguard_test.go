@@ -1,4 +1,4 @@
-//go:build with_wireguard
+//go:build with_wireguard && with_gvisor
 
 package vpn
 
