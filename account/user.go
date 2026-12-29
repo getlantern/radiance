@@ -34,10 +34,11 @@ type UserData = protos.LoginResponse
 
 // NewUser creates a new user account
 func (a *Client) NewUser(ctx context.Context) (*UserData, error) {
-	return a.newUser(ctx, false)
+	return a.newUser(ctx, nil)
 }
 
-func (a *Client) newUser(ctx context.Context, keepNewer bool) (*UserData, error) {
+// newUser saves the anonymous account only if expected is nil or still matches the stored credentials.
+func (a *Client) newUser(ctx context.Context, expected *userIdentity) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "new_user")
 	defer span.End()
 
@@ -50,23 +51,43 @@ func (a *Client) newUser(ctx context.Context, keepNewer bool) (*UserData, error)
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	userData, err := a.storeData(ctx, userResp, keepNewer)
-	if err != nil {
-		return nil, err
-	}
-	return userData, nil
+	return a.storeData(ctx, userResp, expected)
+}
+
+// A userIdentity changes on token rotation even if the user ID stays the same.
+// Its zero value means no credentials are stored.
+type userIdentity struct {
+	id    int64
+	token string
+}
+
+// currentIdentity requires the client's read or write lock.
+func currentIdentity() userIdentity {
+	return userIdentity{settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)}
+}
+
+// identity returns a consistent snapshot of the stored credentials.
+func (a *Client) identity() userIdentity {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return currentIdentity()
 }
 
 // FetchUserData fetches user data from the server.
 func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "fetch_user_data")
 	defer span.End()
-	return a.fetchUserData(ctx)
+	return a.fetchUserData(ctx, a.identity())
 }
 
-// fetchUserData fetches the user's account data and stores it.
-func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
-	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
+// fetchUserData accepts a replacement token only while the request's credentials are still current.
+func (a *Client) fetchUserData(ctx context.Context, expected userIdentity) (*UserData, error) {
+	headers := make(map[string]string)
+	if expected.id != 0 && expected.token != "" {
+		headers[common.UserIDHeader] = strconv.FormatInt(expected.id, 10)
+		headers[common.ProTokenHeader] = expected.token
+	}
+	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, headers, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
 		return nil, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
@@ -75,7 +96,7 @@ func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
 	if err := json.Unmarshal(resp, &userResp); err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("error unmarshalling new user response: %w", err))
 	}
-	return a.storeData(ctx, userResp, false)
+	return a.storeData(ctx, userResp, &expected)
 }
 
 func normalizeLegacyUserLevel(level string) string {
@@ -86,9 +107,12 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
-// storeData stores the account in resp, unless keepNewer is set and an account is already
-// stored, in which case it returns the stored account.
-func (a *Client) storeData(ctx context.Context, resp UserDataResponse, keepNewer bool) (*UserData, error) {
+// errAccountChanged means a stale response was discarded because the stored credentials changed.
+var errAccountChanged = errors.New("account changed during request")
+
+// storeData checks expected and updates the account under one lock.
+// Passing nil skips the identity check.
+func (a *Client) storeData(ctx context.Context, resp UserDataResponse, expected *userIdentity) (*UserData, error) {
 	if resp.BaseResponse != nil && resp.ErrorId == notAuthorizedErrorID {
 		a.logger.Error("user data", "error", ErrNotAuthorized)
 		return nil, traces.RecordError(ctx, ErrNotAuthorized)
@@ -107,17 +131,8 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse, keepNewer
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	id, token := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)
-	if keepNewer && (id != 0 || token != "") {
-		stored := new(UserData)
-		if err := settings.GetStruct(settings.UserDataKey, stored); err != nil {
-			return nil, traces.RecordError(ctx, fmt.Errorf("reading the stored account: %w", err))
-		}
-		// A sign-up stores its identity before any account data.
-		if stored.LegacyID != id {
-			stored = &UserData{LegacyID: id, LegacyToken: token}
-		}
-		return stored, nil
+	if expected != nil && currentIdentity() != *expected {
+		return nil, errAccountChanged
 	}
 	if resp.Token == "" && resp.UserId != 0 && resp.UserId == settings.GetInt64(settings.UserIDKey) {
 		resp.Token = settings.GetString(settings.TokenKey)
@@ -352,44 +367,35 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	return a.resetToAnonymous(ctx)
 }
 
-// SignOutRejectedAccount signs out on this device only, for an account whose token the server
-// rejects: the logout request needs that token. It returns ErrAccountNotRejected and changes
-// nothing unless a fresh check is rejected too. Any other error can follow a cleared account.
-// An account signed in during the call is kept, and returned if the sign-out came first.
+// SignOutRejectedAccount signs out locally only after a fresh rejection of the same account.
+// It returns empty user data if sign-out succeeded but anonymous registration failed.
 func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "sign_out_rejected_account")
 	defer span.End()
-	id, token := settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)
-	rejected, err := a.userDataRejected(ctx)
-	if err != nil {
+	expected := a.identity()
+	if expected.id == 0 || expected.token == "" || settings.GetString(settings.EmailKey) == "" {
+		return nil, ErrAccountNotRejected
+	}
+	// A successful recheck can consume the only handoff of a rotated token.
+	_, err := a.fetchUserData(ctx, expected)
+	if err == nil {
+		return nil, ErrAccountNotRejected
+	}
+	if !errors.Is(err, ErrNotAuthorized) {
 		return nil, traces.RecordError(ctx, fmt.Errorf("%w: %w", ErrAccountNotRejected, err))
 	}
-	if !rejected {
-		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
-	}
-	signedOut, err := a.signOutIf(id, token)
-	if !signedOut {
-		return nil, traces.RecordError(ctx, ErrAccountNotRejected)
-	}
-	if err != nil {
+	if err := a.signOutIf(expected); err != nil {
 		return nil, traces.RecordError(ctx, err)
 	}
-	a.logger.Info("Signed out an account the server rejected")
-	return a.newUser(ctx, true)
-}
-
-// userDataRejected asks the server whether it rejects the stored user ID and token.
-// It stores nothing, so an accepted answer cannot replace a newer sign-in.
-func (a *Client) userDataRejected(ctx context.Context) (bool, error) {
-	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
+	user, err := a.newUser(ctx, &userIdentity{})
 	if err != nil {
-		return false, err
+		if errors.Is(err, errAccountChanged) || a.identity() != (userIdentity{}) {
+			return nil, ErrAccountNotRejected
+		}
+		a.logger.Warn("Anonymous registration failed after sign-out", "error", err)
+		return &UserData{}, nil
 	}
-	var userResp UserDataResponse
-	if err := json.Unmarshal(resp, &userResp); err != nil {
-		return false, err
-	}
-	return userResp.BaseResponse != nil && userResp.ErrorId == notAuthorizedErrorID, nil
+	return user, nil
 }
 
 func (a *Client) resetToAnonymous(ctx context.Context) (*UserData, error) {
@@ -633,7 +639,7 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		},
 	}
 	a.setData(login)
-	user, err := a.fetchUserData(ctx)
+	user, err := a.fetchUserData(ctx, a.identity())
 	if err != nil {
 		return nil, fmt.Errorf("error getting user data: %w", err)
 	}
@@ -686,7 +692,7 @@ func (auth DeviceLimitAuthorization) removalHeaders() (map[string]string, error)
 // ErrNotAuthorized indicates the server rejected the stored user ID and token. The cached account is kept.
 var ErrNotAuthorized = errors.New("account token not authorized")
 
-// ErrAccountNotRejected indicates SignOutRejectedAccount left the account alone.
+// ErrAccountNotRejected indicates the current account was not signed out.
 var ErrAccountNotRejected = errors.New("account token was not rejected")
 
 // notAuthorizedErrorID is the pro-server errorId for a rejected user ID and token.
@@ -940,33 +946,33 @@ func (a *Client) setDataLocked(data *UserData, preserveLoginFields bool) *UserDa
 func (a *Client) ClearUser() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.clearUserLocked()
+	if err := a.clearUserLocked(); err != nil {
+		a.logger.Warn("failed to clear user info", "error", err)
+	}
 }
 
-// signOutIf signs out only while the account is still the given one, so a newer sign-in survives.
-// A true result with an error means the account was cleared before the failure.
-func (a *Client) signOutIf(id int64, token string) (bool, error) {
+// signOutIf leaves newer credentials intact and returns ErrAccountNotRejected if the identity changed.
+func (a *Client) signOutIf(expected userIdentity) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if id != settings.GetInt64(settings.UserIDKey) || token != settings.GetString(settings.TokenKey) {
-		return false, nil
+	if currentIdentity() != expected {
+		return ErrAccountNotRejected
 	}
-	return true, a.signOutLocked()
+	return a.signOutLocked()
 }
 
-// signOutLocked clears the account, its salt and OAuth state. It requires a.mu.
+// signOutLocked requires a.mu.
 func (a *Client) signOutLocked() error {
-	a.clearUserLocked()
 	a.salt = nil
-	settings.Set(settings.OAuthLoginKey, false)
-	settings.Set(settings.OAuthProviderKey, "")
-	if err := writeSalt(nil, a.saltPath); err != nil {
-		return fmt.Errorf("writing salt after logout: %w", err)
-	}
-	return nil
+	return errors.Join(
+		a.clearUserLocked(),
+		settings.Clear(settings.OAuthLoginKey, settings.OAuthProviderKey),
+		writeSalt(nil, a.saltPath),
+	)
 }
 
-func (a *Client) clearUserLocked() {
+// clearUserLocked requires the client's write lock and leaves the salt and OAuth login flag intact.
+func (a *Client) clearUserLocked() error {
 	hadIdentity := settings.GetInt64(settings.UserIDKey) != 0 || settings.GetString(settings.TokenKey) != ""
 	err := settings.Clear(
 		settings.UserIDKey,
@@ -978,10 +984,8 @@ func (a *Client) clearUserLocked() {
 		settings.UserDataKey,
 		settings.PendingOAuthProviderKey,
 	)
-	if err != nil {
-		a.logger.Warn("failed to clear user info", "error", err)
-	}
 	if hadIdentity {
 		events.Emit(UserChangeEvent{})
 	}
+	return err
 }

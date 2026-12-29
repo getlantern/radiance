@@ -85,9 +85,13 @@ func TestAccountErrorsCrossIPCFromHandlers(t *testing.T) {
 	require.ErrorAs(t, err, &ipcErr)
 	require.Equal(t, http.StatusConflict, ipcErr.Status)
 
+	require.NoError(t, settings.Patch(settings.Settings{
+		settings.UserIDKey: 123, settings.TokenKey: "old", settings.EmailKey: "user@example.com",
+	}))
 	answer = `{"userId":123,"token":"token"}`
 	_, err = client.SignOutRejectedAccount(t.Context())
 	require.ErrorIs(t, err, account.ErrAccountNotRejected)
 	require.ErrorAs(t, err, &ipcErr)
 	require.Equal(t, http.StatusPreconditionFailed, ipcErr.Status)
+	require.Equal(t, "token", settings.GetString(settings.TokenKey))
 }

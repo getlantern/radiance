@@ -120,15 +120,17 @@ func TestSignOutRejectedAccount(t *testing.T) {
 		signedOut          bool
 		signInDuringCreate func(ac *Client)
 		wantID             int64
+		rotated            bool
 	}{
 		{name: "rejected", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456},
+		{name: "registration unavailable", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true},
 		{
-			name: "accepted",
+			name:    "accepted with a replacement token",
+			rotated: true,
 			userData: func(*Client) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
-					// The check stores nothing, so this replacement token is not adopted here.
 					writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{
-						UserId: 123, Token: "replacement-token", UserLevel: "free", Email: "user@example.com",
+						UserId: 123, Token: "replacement-token", UserLevel: "pro", Email: "user@example.com",
 					}})
 				}
 			},
@@ -152,9 +154,20 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			wantID: 789,
 		},
 		{
-			name:      "signed in during the anonymous sign-up",
-			userData:  func(*Client) http.HandlerFunc { return rejected },
-			signedOut: true,
+			name: "signed in during a successful recheck",
+			userData: func(ac *Client) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					ac.setData(&UserData{LegacyID: 789, LegacyToken: "fresh-token"})
+					writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{
+						UserId: 123, Token: "replacement-token",
+					}})
+				}
+			},
+			wantID: 789,
+		},
+		{
+			name:     "signed in during the anonymous sign-up",
+			userData: func(*Client) http.HandlerFunc { return rejected },
 			signInDuringCreate: signedIn(func(ac *Client) {
 				ac.setData(&UserData{
 					LegacyID: 789, LegacyToken: "fresh-token",
@@ -164,9 +177,8 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			wantID: 789,
 		},
 		{
-			name:      "signed up during the anonymous sign-up",
-			userData:  func(*Client) http.HandlerFunc { return rejected },
-			signedOut: true,
+			name:     "signed up during the anonymous sign-up",
+			userData: func(*Client) http.HandlerFunc { return rejected },
 			signInDuringCreate: signedIn(func(ac *Client) {
 				require.NoError(t, ac.storeIdentity(789, "fresh-token"))
 			}),
@@ -182,6 +194,10 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/user-data", tt.userData(ac))
 			mux.HandleFunc("/user-create", func(w http.ResponseWriter, _ *http.Request) {
+				if tt.wantID == 0 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
 				if tt.signInDuringCreate != nil {
 					tt.signInDuringCreate(ac)
 				}
@@ -200,24 +216,33 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			assert.Equal(t, tt.wantID, settings.GetInt64(settings.UserIDKey))
 			if !tt.signedOut {
 				require.ErrorIs(t, err, ErrAccountNotRejected)
+				require.Nil(t, got)
+				require.NoError(t, settings.Reload())
 				if tt.wantID == 123 {
-					assert.Equal(t, "old-token", settings.GetString(settings.TokenKey))
+					wantToken := "old-token"
+					if tt.rotated {
+						wantToken = "replacement-token"
+					}
+					assert.Equal(t, wantToken, settings.GetString(settings.TokenKey))
 					assert.Equal(t, "user@example.com", settings.GetString(settings.EmailKey))
 					assert.Equal(t, "jwt-token", settings.GetString(settings.JwtTokenKey))
 					assert.True(t, settings.IsPro())
+				} else {
+					assert.Equal(t, "fresh-token", settings.GetString(settings.TokenKey))
+					if tt.signInDuringCreate != nil {
+						assert.Equal(t, []byte("fresh-salt"), ac.getSaltCached())
+						assert.True(t, settings.GetBool(settings.OAuthLoginKey))
+					}
 				}
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, got.LegacyID)
-			if tt.signInDuringCreate != nil {
-				assert.Equal(t, "fresh-token", got.LegacyToken)
-				assert.Equal(t, "fresh-token", settings.GetString(settings.TokenKey))
-				assert.Equal(t, []byte("fresh-salt"), ac.getSaltCached())
-				assert.True(t, settings.GetBool(settings.OAuthLoginKey))
-				return
+			if tt.wantID == 0 {
+				assert.Empty(t, settings.GetString(settings.TokenKey))
+			} else {
+				assert.Equal(t, "anonymous-token", settings.GetString(settings.TokenKey))
 			}
-			assert.Equal(t, "anonymous-token", settings.GetString(settings.TokenKey))
 			assert.Empty(t, settings.GetString(settings.EmailKey))
 			assert.Empty(t, settings.GetString(settings.JwtTokenKey))
 			assert.False(t, settings.IsPro())
