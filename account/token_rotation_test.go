@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/getlantern/radiance/account/protos"
 	"github.com/getlantern/radiance/common"
@@ -121,8 +122,10 @@ func TestSignOutRejectedAccount(t *testing.T) {
 		signInDuringCreate func(ac *Client)
 		wantID             int64
 		rotated            bool
+		retryCleanup       bool
 	}{
 		{name: "rejected", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456},
+		{name: "retry after salt cleanup fails", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456, retryCleanup: true},
 		{name: "registration unavailable", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true},
 		{
 			name:    "accepted with a replacement token",
@@ -130,8 +133,17 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			userData: func(*Client) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
 					writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{
-						UserId: 123, Token: "replacement-token", UserLevel: "pro", Email: "user@example.com",
+						UserId: 123, Token: "replacement-token", Email: "other@example.com",
 					}})
+				}
+			},
+			wantID: 123,
+		},
+		{
+			name: "accepted without a replacement token",
+			userData: func(*Client) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					writeJSONResponse(w, UserDataResponse{LoginResponse_UserData: &protos.LoginResponse_UserData{UserId: 123}})
 				}
 			},
 			wantID: 123,
@@ -180,7 +192,7 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			name:     "signed up during the anonymous sign-up",
 			userData: func(*Client) http.HandlerFunc { return rejected },
 			signInDuringCreate: signedIn(func(ac *Client) {
-				require.NoError(t, ac.storeIdentity(789, "fresh-token"))
+				require.NoError(t, ac.storeIdentity(789, "fresh-token", nil))
 			}),
 			wantID: 789,
 		},
@@ -212,6 +224,16 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			defer server.Close()
 			ac.proURL, ac.authURL = server.URL, server.URL
 
+			if tt.retryCleanup {
+				require.NoError(t, settings.Set(settings.OAuthLoginKey, true))
+				saltPath := ac.saltPath
+				ac.saltPath = t.TempDir()
+				_, err := ac.SignOutRejectedAccount(t.Context())
+				require.Error(t, err)
+				require.Equal(t, userIdentity{123, "old-token"}, ac.identity())
+				require.True(t, settings.GetBool(settings.OAuthLoginKey))
+				ac.saltPath = saltPath
+			}
 			got, err := ac.SignOutRejectedAccount(context.Background())
 			assert.Equal(t, tt.wantID, settings.GetInt64(settings.UserIDKey))
 			if !tt.signedOut {
@@ -227,6 +249,10 @@ func TestSignOutRejectedAccount(t *testing.T) {
 					assert.Equal(t, "user@example.com", settings.GetString(settings.EmailKey))
 					assert.Equal(t, "jwt-token", settings.GetString(settings.JwtTokenKey))
 					assert.True(t, settings.IsPro())
+					cached.LegacyToken, cached.LegacyUserData.Token = wantToken, wantToken
+					var stored UserData
+					require.NoError(t, settings.GetStruct(settings.UserDataKey, &stored))
+					assert.True(t, proto.Equal(cached, &stored))
 				} else {
 					assert.Equal(t, "fresh-token", settings.GetString(settings.TokenKey))
 					if tt.signInDuringCreate != nil {
@@ -245,6 +271,7 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			}
 			assert.Empty(t, settings.GetString(settings.EmailKey))
 			assert.Empty(t, settings.GetString(settings.JwtTokenKey))
+			assert.False(t, settings.GetBool(settings.OAuthLoginKey))
 			assert.False(t, settings.IsPro())
 		})
 	}

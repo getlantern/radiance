@@ -165,8 +165,10 @@ func TestSignupSwitchesAccountBeforeRefresh(t *testing.T) {
 	}))
 	defer server.Close()
 	ac.authURL = server.URL
-	_, _, err := ac.SignUp(context.Background(), "new@example.com", "password")
+	_, _, err := ac.SignUp(context.Background(), "New@example.com", "password")
 	require.NoError(t, err)
+	require.NoError(t, settings.Reload())
+	assert.Equal(t, "new@example.com", settings.GetString(settings.EmailKey))
 	_, err = ac.FetchUserData(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "signup-jwt", settings.GetString(settings.JwtTokenKey))

@@ -166,7 +166,7 @@ func TestRestoreSubscription(t *testing.T) {
 
 func TestPlans(t *testing.T) {
 	ac, _ := newTestClient(t)
-	require.NoError(t, ac.storeIdentity(123, "token"))
+	require.NoError(t, ac.storeIdentity(123, "token", nil))
 	resp, err := ac.SubscriptionPlans(context.Background(), "store")
 	require.NoError(t, err)
 	assert.NotEmpty(t, resp)
@@ -191,7 +191,7 @@ func TestPlansWaitsForNewUser(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	require.NoError(t, ac.storeIdentity(123, "token"))
+	require.NoError(t, ac.storeIdentity(123, "token", nil))
 	select {
 	case r := <-done:
 		require.NoError(t, r.err)
