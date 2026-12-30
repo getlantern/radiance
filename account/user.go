@@ -232,9 +232,10 @@ func (a *Client) SignUp(ctx context.Context, email, password string) ([]byte, *p
 	if err := a.storeIdentity(signupData.LegacyID, signupData.ProToken); err != nil {
 		return nil, nil, traces.RecordError(ctx, fmt.Errorf("saving signup identity: %w", err))
 	}
-	jwtTokenErr := settings.Set(settings.JwtTokenKey, signupData.Token)
-	if jwtTokenErr != nil {
-		return nil, nil, traces.RecordError(ctx, fmt.Errorf("could not save JWT token: %w", jwtTokenErr))
+	if err := settings.Patch(settings.Settings{
+		settings.JwtTokenKey: signupData.Token, settings.EmailKey: lowerCaseEmail,
+	}); err != nil {
+		return nil, nil, traces.RecordError(ctx, fmt.Errorf("saving signup account: %w", err))
 	}
 
 	return salt, &signupData, nil
@@ -952,13 +953,20 @@ func (a *Client) ClearUser() {
 }
 
 // signOutIf leaves newer credentials intact and returns ErrAccountNotRejected if the identity changed.
+// It returns nil once the credentials are cleared in memory, even if saving that or the rest of
+// the cleanup failed.
 func (a *Client) signOutIf(expected userIdentity) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if currentIdentity() != expected {
 		return ErrAccountNotRejected
 	}
-	return a.signOutLocked()
+	err := a.signOutLocked()
+	if err != nil && currentIdentity() == (userIdentity{}) {
+		a.logger.Warn("Incomplete cleanup after sign-out", "error", err)
+		return nil
+	}
+	return err
 }
 
 // signOutLocked requires a.mu.

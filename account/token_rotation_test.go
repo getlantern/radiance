@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -121,9 +122,15 @@ func TestSignOutRejectedAccount(t *testing.T) {
 		signInDuringCreate func(ac *Client)
 		wantID             int64
 		rotated            bool
+		cleanupFails       bool
 	}{
 		{name: "rejected", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456},
 		{name: "registration unavailable", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true},
+		{
+			name:     "cleanup fails after the credentials are cleared",
+			userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456,
+			cleanupFails: true,
+		},
 		{
 			name:    "accepted with a replacement token",
 			rotated: true,
@@ -191,6 +198,9 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			cached.Token = "jwt-token"
 			cached.LegacyUserData.Email = "user@example.com"
 			ac.setData(cached)
+			if tt.cleanupFails {
+				ac.saltPath = filepath.Join(t.TempDir(), "missing", saltFileName)
+			}
 			mux := http.NewServeMux()
 			mux.HandleFunc("/user-data", tt.userData(ac))
 			mux.HandleFunc("/user-create", func(w http.ResponseWriter, _ *http.Request) {
