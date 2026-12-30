@@ -19,6 +19,7 @@ import (
 
 	"github.com/getlantern/radiance/backend"
 	"github.com/getlantern/radiance/common/settings"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/issue"
 	rlog "github.com/getlantern/radiance/log"
 )
@@ -191,13 +192,25 @@ func (c *Client) reportIssue(ctx context.Context, issueType issue.IssueType, des
 		slog.Warn("Reporting issue with possibly stale settings", "error", err)
 	}
 
-	var be *backend.LocalBackend
+	return c.localBackend().ReportIssue(ctx, issueType, description, email, additionalAttachments, attachments)
+}
+
+func (c *Client) localBackend() *backend.LocalBackend {
 	c.mu.RLock()
-	if c.localapi != nil {
-		be = c.localapi.be.Load()
+	defer c.mu.RUnlock()
+	if c.localapi == nil {
+		return nil
 	}
-	c.mu.RUnlock()
-	return be.ReportIssue(ctx, issueType, description, email, additionalAttachments, attachments)
+	return c.localapi.be.Load()
+}
+
+func (c *Client) localDataCapEstimate() (*datacap.Info, bool) {
+	be := c.localBackend()
+	if be == nil {
+		return nil, false
+	}
+	info, err := be.DataCapInfo(c.ctx)
+	return info, err == nil
 }
 
 // doLocal serves the request through the given in-process handler.

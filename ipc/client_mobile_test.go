@@ -17,6 +17,7 @@ import (
 	wire "github.com/getlantern/common/usermessage"
 
 	"github.com/getlantern/radiance/backend"
+	"github.com/getlantern/radiance/datacap"
 	"github.com/getlantern/radiance/events"
 	"github.com/getlantern/radiance/vpn"
 )
@@ -174,6 +175,37 @@ func TestConfigEventsLocalCallsDoNotOverlap(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("event call not made after the on-subscribe call returned")
 	}
+	cancel()
+	<-done
+}
+
+func TestDataCapStreamLocalSendsFallbackEstimate(t *testing.T) {
+	end := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	e, setUsed := dataCapEstimator(t, end)
+	client := newClient()
+	client.localOnly = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	infos := make(chan datacap.Info, 4)
+	done := make(chan struct{})
+	go func() {
+		_ = client.dataCapStream(ctx, func(info datacap.Info) { infos <- info }, func() (*datacap.Info, bool) { info, err := e.Info(); return info, err == nil })
+		close(done)
+	}()
+	next := func() datacap.Info {
+		t.Helper()
+		select {
+		case info := <-infos:
+			return info
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler not called")
+			return datacap.Info{}
+		}
+	}
+	require.Equal(t, "850000", next().Usage.BytesUsed)
+	setUsed(1000000)
+	e.Refresh()
+	require.True(t, next().Exhausted)
 	cancel()
 	<-done
 }

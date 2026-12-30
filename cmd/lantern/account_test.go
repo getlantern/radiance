@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/account"
+	"github.com/getlantern/radiance/datacap"
 )
 
 func TestPrintPasswordLoginResult(t *testing.T) {
@@ -36,4 +41,33 @@ func TestPrintPasswordLoginResult(t *testing.T) {
 		require.Contains(t, string(printed), `"success": true`)
 		require.NotContains(t, string(printed), "test-token")
 	})
+}
+
+func TestPrintDataUsage(t *testing.T) {
+	usage := func(end time.Time) *datacap.Info {
+		return &datacap.Info{Enabled: true, Usage: &datacap.Usage{
+			BytesAllotted: "100", BytesUsed: "90", AllotmentEndTime: end.Format(time.RFC3339),
+		}}
+	}
+	var out bytes.Buffer
+	require.NoError(t, printDataUsage(&out, nil, fmt.Errorf("read: %w", datacap.ErrUnavailable)))
+	require.Contains(t, out.String(), "unavailable")
+	require.Error(t, printDataUsage(&out, nil, errors.New("not ready")))
+
+	out.Reset()
+	require.NoError(t, printDataUsage(&out, usage(time.Now().Add(time.Hour)), nil))
+	require.Contains(t, out.String(), "Data used:")
+
+	out.Reset()
+	reset := usage(time.Now())
+	reset.Usage.AllotmentEndTime = ""
+	reset.Usage.BytesUsed = "0"
+	require.NoError(t, printDataUsage(&out, reset, nil))
+	require.Contains(t, out.String(), "Data used: 0.00 MB")
+	require.NotContains(t, out.String(), "Resets at:")
+
+	out.Reset()
+	require.NoError(t, printDataUsage(&out, usage(time.Now().Add(-time.Hour)), nil))
+	require.Contains(t, out.String(), "last allotment ended")
+	require.NotContains(t, out.String(), "Data used:")
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/getlantern/radiance/vpn"
 )
 
-func TestIsPrivateServer(t *testing.T) {
+func TestServerOrigin(t *testing.T) {
 	t.Setenv("RADIANCE_COUNTRY", "US")
 	dataDir := t.TempDir()
 	writeCachedConfig(t, dataDir, cachedConfig())
@@ -25,9 +25,15 @@ func TestIsPrivateServer(t *testing.T) {
 		},
 	}}}))
 
-	assert.True(t, r.isPrivateServer("user-out"))
-	assert.False(t, r.isPrivateServer("cached-out"), "a Lantern server")
-	assert.False(t, r.isPrivateServer("unknown"), "a tag the manager doesn't hold")
+	lantern, known := r.srvManager.ServerOrigin("user-out")
+	assert.False(t, lantern)
+	assert.True(t, known)
+	lantern, known = r.srvManager.ServerOrigin("cached-out")
+	assert.True(t, lantern)
+	assert.True(t, known)
+	lantern, known = r.srvManager.ServerOrigin("unknown")
+	assert.False(t, lantern)
+	assert.False(t, known)
 }
 
 func TestUsageStatsWithoutStore(t *testing.T) {

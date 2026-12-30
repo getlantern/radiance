@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ import (
 
 func TestUsageClassify(t *testing.T) {
 	ct := newConnTracker()
-	ct.isPrivate = func(tag string) bool { return tag == "mine" }
+	ct.origin = func(tag string) (bool, bool) { return tag != "mine", true }
 	tests := []struct {
 		tag, typ string
 		want     usageCategory
@@ -45,10 +46,14 @@ func TestUsageClassify(t *testing.T) {
 		{"lantern-srv", "shadowsocks", usageLantern},
 	}
 	for _, tt := range tests {
-		assert.Equal(t, tt.want, ct.classify(tt.tag, tt.typ), "%s/%s", tt.typ, tt.tag)
+		category, metered := ct.classify(tt.tag, tt.typ)
+		assert.Equal(t, tt.want == usageLantern, metered)
+		assert.Equal(t, tt.want, category, "%s/%s", tt.typ, tt.tag)
 	}
-	ct.isPrivate = nil
-	assert.Equal(t, usageLantern, ct.classify("mine", "shadowsocks"), "without a classifier, servers are Lantern's")
+	ct.origin = nil
+	category, metered := ct.classify("mine", "shadowsocks")
+	assert.False(t, metered)
+	assert.Equal(t, usageLantern, category, "without a classifier, servers are Lantern's")
 }
 
 // usageConn is a connection that reads and writes any amount at once.
@@ -149,6 +154,135 @@ func TestUsageUnreportedHedgedBytesGoToTheFallback(t *testing.T) {
 	transfer(t, c, 1, 1)
 	assert.Equal(t, UsageBytes{Up: 6, Down: 7}, stats.peek().Lantern, "past the wait, held bytes and new ones count under the fallback")
 }
+
+func TestUsageMetersOnlyManagedLanternServers(t *testing.T) {
+	ct, stats, _ := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	managed := map[string]bool{"srv-a": true}
+	ct.origin = func(tag string) (bool, bool) { return managed[tag], managed[tag] }
+	// A non-selectable server: Lantern's, but never sent client info.
+	infra := namedOutbound{tag: "infra", typ: "shadowsocks"}
+	ct.outbound.(stubOutboundManager).outbounds["infra"] = infra
+	srvA, _ := ct.outbound.Outbound("srv-a")
+
+	c := routeTCP(t, ct, context.Background(), srvA)
+	transfer(t, c, 1, 2)
+	transfer(t, routeTCP(t, ct, context.Background(), infra), 10, 20)
+	assert.Equal(t, UsageBytes{Up: 11, Down: 22}, stats.peek().Lantern)
+	assert.Equal(t, int64(3), metered.n.Load())
+
+	delete(managed, "srv-a")
+	transfer(t, c, 4, 0)
+	assert.Equal(t, int64(7), metered.n.Load(), "an open connection keeps its original classification")
+}
+
+func TestUsageMetersHedgedBytesByTheirPath(t *testing.T) {
+	ct, stats, hedge := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	ct.origin = func(tag string) (bool, bool) { return tag == "srv-a", true }
+
+	ctx := sblog.ContextWithNewID(context.Background())
+	c := routeTCP(t, ct, ctx, hedge)
+	transfer(t, c, 1, 2)
+	ct.FirstCommitted(ctx, ProxylessHedgeTag, ProxylessTag)
+	transfer(t, c, 100, 200)
+	assert.Zero(t, metered.n.Load(), "proxyless bytes, held or not")
+
+	c = routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge)
+	transfer(t, c, 5, 6)
+	assert.Zero(t, metered.n.Load(), "held until the path is known")
+	c.rec.createdAt = time.Now().Add(-usageHedgeWait)
+	transfer(t, c, 1, 1)
+	assert.Equal(t, int64(13), metered.n.Load(), "the fallback uses a managed Lantern proxy")
+}
+
+func TestUsageUnansweredHedgedBytesAreNotMetered(t *testing.T) {
+	ct, stats, hedge := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	ct.origin = func(string) (bool, bool) { return true, true }
+
+	closed := routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge)
+	transfer(t, closed, 5, 0)
+	require.NoError(t, closed.Close())
+	quiet := routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge)
+	transfer(t, quiet, 5, 0)
+	quiet.rec.createdAt = time.Now().Add(-usageHedgeWait)
+	ct.settleUsage(quiet.rec, false)
+
+	assert.Equal(t, UsageBytes{Up: 10}, stats.peek().Lantern)
+	assert.Zero(t, metered.n.Load())
+
+	transfer(t, quiet, 0, 7)
+	assert.Equal(t, int64(12), metered.n.Load(), "a late reply meters the upload before it")
+	assert.Zero(t, metered.idle.Load())
+}
+
+func TestUsageMetersQuietBytesAsIdle(t *testing.T) {
+	ct, stats, hedge := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	ct.origin = func(string) (bool, bool) { return true, true }
+	ct.tp = newThroughputTracker(ct, 0)
+
+	c := routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge)
+	transfer(t, c, 5, 6)
+	ct.tp.sample(time.Now().Add(usageHedgeWait))
+	assert.Equal(t, int64(11), metered.n.Load())
+	assert.Equal(t, int64(11), metered.idle.Load(), "the connection has no traffic now")
+
+	c = routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge)
+	transfer(t, c, 5, 6)
+	require.NoError(t, c.Close())
+	assert.Equal(t, int64(22), metered.idle.Load(), "nor does a closing one")
+}
+
+func TestUsageHeldTrafficIsReported(t *testing.T) {
+	ct, stats, hedge := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	ct.origin = func(string) (bool, bool) { return true, true }
+
+	transfer(t, routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge), 5, 6)
+	assert.Zero(t, metered.n.Load())
+	assert.Equal(t, int64(2), metered.adds.Load(), "a due reading can start while the bytes are held")
+
+	ct.origin = func(string) (bool, bool) { return false, true }
+	transfer(t, routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge), 5, 6)
+	assert.Equal(t, int64(2), metered.adds.Load(), "a private server's traffic isn't reported")
+}
+
+func TestUsageHedgeSwitchedOffHoldsNothing(t *testing.T) {
+	ct, stats, _ := newUsageTracker(t)
+	var metered sumCounter
+	stats.SetLanternCounter(&metered)
+	ct.origin = func(string) (bool, bool) { return true, true }
+	hedge := &switchableOutbound{namedOutbound: namedOutbound{tag: ProxylessHedgeTag, typ: lbC.TypeHedge}}
+	ct.outbound.(stubOutboundManager).outbounds[ProxylessHedgeTag] = hedge
+
+	transfer(t, routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge), 5, 0)
+	assert.Equal(t, int64(5), metered.n.Load(), "an upload with no reply went to the Lantern server")
+
+	ctx := sblog.ContextWithNewID(context.Background())
+	c := routeTCP(t, ct, ctx, hedge)
+	hedge.SetEnabled(true)
+	ct.FirstCommitted(ctx, ProxylessHedgeTag, ProxylessTag)
+	transfer(t, c, 3, 4)
+	assert.Equal(t, int64(5), metered.n.Load(), "the hedge switched on before the dial and went proxyless")
+
+	transfer(t, routeTCP(t, ct, sblog.ContextWithNewID(context.Background()), hedge), 5, 0)
+	assert.Equal(t, int64(5), metered.n.Load())
+}
+
+type switchableOutbound struct {
+	namedOutbound
+	enabled bool
+}
+
+func (o *switchableOutbound) SetEnabled(enabled bool) { o.enabled = enabled }
+func (o *switchableOutbound) Enabled() bool           { return o.enabled }
 
 func TestUsageCloseSettlesHeldBytes(t *testing.T) {
 	ct, stats, hedge := newUsageTracker(t)
@@ -440,7 +574,7 @@ func TestTunnelWiresUsageAndHedgeReports(t *testing.T) {
 	tun := &tunnel{
 		dataPath:    t.TempDir(),
 		initialMode: AutoSelectTag,
-		usage:       &usageSink{stats: stats, isPrivate: func(tag string) bool { return tag == "mine" }},
+		usage:       &usageSink{stats: stats, origin: func(tag string) (bool, bool) { return tag != "mine", true }},
 	}
 	t.Cleanup(func() { assert.NoError(t, tun.close()) })
 	require.NoError(t, tun.init(t.Context(), options, nil))
@@ -448,17 +582,20 @@ func TestTunnelWiresUsageAndHedgeReports(t *testing.T) {
 	assert.Same(t, &tun.hedgeReports, service.FromContext[lbA.HedgeObserver](tun.ctx), "hedges find the observer")
 	assert.Same(t, tun.connTracker, tun.hedgeReports.tracker.Load())
 	assert.Same(t, stats, tun.connTracker.usage)
-	assert.Equal(t, usagePrivate, tun.connTracker.classify("mine", "shadowsocks"))
+	category, metered := tun.connTracker.classify("mine", "shadowsocks")
+	assert.Equal(t, usagePrivate, category)
+	assert.False(t, metered)
 }
 
 func TestVPNClientGivesTunnelsUsage(t *testing.T) {
 	c := NewVPNClient(t.TempDir(), nil, nil)
 	stats := NewUsageStats(filepath.Join(t.TempDir(), "usage-stats.json"))
-	c.SetUsageStats(stats, func(string) bool { return true })
+	c.SetUsageStats(stats, func(string) (bool, bool) { return true, true })
 	tun := c.newTunnel(BoxOptions{}, AutoSelectTag)
 	require.NotNil(t, tun.usage)
 	assert.Same(t, stats, tun.usage.stats)
-	assert.True(t, tun.usage.isPrivate("any"))
+	lantern, known := tun.usage.origin("any")
+	assert.True(t, lantern && known)
 }
 
 func TestUsageStatsIdleSaveSkipsTheDisk(t *testing.T) {
@@ -879,4 +1016,23 @@ func TestUsageStatsRepairLeavesALinkedFileAlone(t *testing.T) {
 	info, err := os.Stat(target)
 	require.NoError(t, err)
 	assert.Equal(t, otherUsageMode(), info.Mode().Perm())
+}
+
+type sumCounter struct{ n, idle, adds atomic.Int64 }
+
+func (c *sumCounter) Sample()         {}
+func (c *sumCounter) Add(n int64)     { c.n.Add(n); c.adds.Add(1) }
+func (c *sumCounter) AddIdle(n int64) { c.n.Add(n); c.idle.Add(n) }
+
+func TestUsageMetersOnlyLanternBytes(t *testing.T) {
+	ct, stats, _ := newUsageTracker(t)
+	c := &sumCounter{}
+	stats.SetLanternCounter(c)
+	ct.origin = func(string) (bool, bool) { return true, true }
+	direct, _ := ct.outbound.Outbound("direct")
+	srvA, _ := ct.outbound.Outbound("srv-a")
+
+	transfer(t, routeTCP(t, ct, context.Background(), direct), 1, 10)
+	transfer(t, routeTCP(t, ct, context.Background(), srvA), 100, 1000)
+	assert.Equal(t, int64(1100), c.n.Load(), "sent and received bytes to Lantern's servers, nothing else")
 }

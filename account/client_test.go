@@ -124,7 +124,7 @@ func TestSendRequestOmitsDeviceIDAndQuery(t *testing.T) {
 	require.NoError(t, settings.Set(settings.DeviceIDKey, deviceID))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "unavailable: "+r.URL.Path, http.StatusServiceUnavailable)
 	}))
 	defer srv.Close()
 
@@ -134,7 +134,7 @@ func TestSendRequestOmitsDeviceIDAndQuery(t *testing.T) {
 		logger:     slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 	_, err := a.sendRequest(context.Background(), http.MethodGet, srv.URL+"/datacap/"+deviceID, nil, nil, nil)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "unavailable: /datacap/[device-id]")
 	assert.NotContains(t, buf.String(), deviceID)
 	assert.Contains(t, buf.String(), "path=/datacap/[device-id]")
 

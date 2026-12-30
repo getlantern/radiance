@@ -74,7 +74,12 @@ func (a *autoSelectedTunnel) AnnouncedAutoSelectedServer() string {
 
 func openStream(t *testing.T, b *backend.LocalBackend, endpoint string) *bufio.Reader {
 	t.Helper()
-	srv := httptest.NewServer(newLocalAPI(b, false))
+	return openStreamHandler(t, newLocalAPI(b, false), endpoint)
+}
+
+func openStreamHandler(t *testing.T, handler http.Handler, endpoint string) *bufio.Reader {
+	t.Helper()
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
