@@ -1,6 +1,9 @@
 package vpn
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -18,8 +21,12 @@ import (
 	lbC "github.com/getlantern/lantern-box/constant"
 	lbO "github.com/getlantern/lantern-box/option"
 
+	lbA "github.com/getlantern/lantern-box/adapter"
 	rlog "github.com/getlantern/radiance/log"
 	"github.com/getlantern/radiance/servers"
+	M "github.com/sagernet/sing/common/metadata"
+	"sync/atomic"
+	"time"
 )
 
 func ruleSetOutbound() O.Outbound {
@@ -258,6 +265,14 @@ func TestProxylessProbePathNeedsTheTag(t *testing.T) {
 	unwrapped, ok := common.Cast[*outline.Outbound](live)
 	require.True(t, ok)
 	assert.Same(t, unwrapped, path.Identity())
+	assert.Nil(t, path.proxy(), "direct-out isn't a Lantern proxy")
+	tun.updateInjectionLocked("direct-out", true, true)
+	tun.selectionHistory.Store("direct-out", &lbA.TagHistory{LastSuccessDelayMs: 1})
+	if proxy := path.proxy(); assert.NotNil(t, proxy) {
+		assert.Equal(t, "direct-out", proxy.Tag())
+	}
+	tun.updateInjectionLocked("direct-out", false, true)
+	assert.Nil(t, path.proxy())
 
 	tun.manageProbe = false
 	_, ok = c.ProxylessProbePath()
@@ -296,4 +311,153 @@ func TestNetworkID(t *testing.T) {
 	assert.Equal(t, "rmnet0", networkID(iface("rmnet0", "2001:db8::1/64")), "an IPv6-only network is still known")
 	assert.Empty(t, networkID(iface("wlan0")), "an interface without addresses tells nothing")
 	assert.Empty(t, networkID(nil))
+}
+
+// udpProxy is a proxy on the networks it lists.
+type udpProxy struct {
+	adapter.Outbound
+	tag, kind string
+	networks  []string
+	err       error
+	// release, if set, holds each dial until it is closed.
+	release chan struct{}
+	dialed  M.Socksaddr
+	dialCtx context.Context
+	conn    net.PacketConn
+	opened  chan struct{}
+}
+
+func (p *udpProxy) Tag() string       { return p.tag }
+func (p *udpProxy) Type() string      { return p.kind }
+func (p *udpProxy) Network() []string { return p.networks }
+
+func (p *udpProxy) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	p.dialed, p.dialCtx = destination, ctx
+	if p.release != nil {
+		<-p.release
+		defer close(p.opened)
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	var err error
+	p.conn, err = net.ListenPacket("udp", "127.0.0.1:0")
+	return p.conn, err
+}
+
+func pathThrough(proxy adapter.Outbound) *ProxylessProbePath {
+	return &ProxylessProbePath{proxy: func() adapter.Outbound { return proxy }, dialing: new(atomic.Bool)}
+}
+
+// pathAfter is path through another proxy.
+func pathAfter(path *ProxylessProbePath, proxy adapter.Outbound) *ProxylessProbePath {
+	return &ProxylessProbePath{proxy: func() adapter.Outbound { return proxy }, dialing: path.dialing}
+}
+
+func TestProxylessProbePathListenPacketProxied(t *testing.T) {
+	destination := netip.MustParseAddrPort("192.0.2.1:443")
+	_, err := pathThrough(nil).ListenPacketProxied(t.Context(), destination)
+	assert.ErrorIs(t, err, outline.ErrUnsupportedStrategy)
+
+	proxy := &udpProxy{}
+	conn, err := pathThrough(proxy).ListenPacketProxied(t.Context(), destination)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	assert.Equal(t, destination, proxy.dialed.AddrPort())
+	assert.True(t, lbA.IsProbe(proxy.dialCtx), "the proxy is sent no client info")
+
+	proxy.err = errors.New("proxy down")
+	_, err = pathThrough(proxy).ListenPacketProxied(t.Context(), destination)
+	assert.ErrorIs(t, err, proxy.err)
+	assert.NotErrorIs(t, err, outline.ErrUnsupportedStrategy)
+}
+
+func TestProxylessProbePathCanceledProxiedDial(t *testing.T) {
+	proxy := &udpProxy{release: make(chan struct{}), opened: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	path, destination := pathThrough(proxy), netip.MustParseAddrPort("192.0.2.1:443")
+	_, err := path.ListenPacketProxied(ctx, destination)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = path.ListenPacketProxied(t.Context(), destination)
+	assert.ErrorContains(t, err, "earlier dial", "dials that never end don't pile up")
+	assert.NotErrorIs(t, err, outline.ErrUnsupportedStrategy)
+	close(proxy.release)
+	<-proxy.opened
+	assert.NoError(t, proxy.dialCtx.Err(), "canceling the dial could close a tunnel the user is on")
+	assert.Eventually(t, func() bool {
+		_, err := proxy.conn.WriteTo([]byte("x"), proxy.conn.LocalAddr())
+		return errors.Is(err, net.ErrClosed)
+	}, 2*time.Second, 10*time.Millisecond, "a socket opened too late is closed")
+
+	conn, err := pathAfter(path, &udpProxy{}).ListenPacketProxied(t.Context(), destination)
+	require.NoError(t, err, "an ended dial allows the next")
+	require.NoError(t, conn.Close())
+}
+
+// fakeGroup is an auto group that would fail a test by carrying anything.
+type fakeGroup struct {
+	adapter.Outbound
+	now  string
+	tags []string
+}
+
+func (g *fakeGroup) Now() string   { return g.now }
+func (g *fakeGroup) All() []string { return g.tags }
+
+type fakeOutbounds struct {
+	adapter.OutboundManager
+	outbounds map[string]adapter.Outbound
+}
+
+func (m *fakeOutbounds) Outbound(tag string) (adapter.Outbound, bool) {
+	out, ok := m.outbounds[tag]
+	return out, ok
+}
+
+func TestWorkingUDPProxy(t *testing.T) {
+	both := []string{"tcp", "udp"}
+	group := &fakeGroup{}
+	mgr := &fakeOutbounds{outbounds: map[string]adapter.Outbound{AutoSelectTag: group}}
+	tun := &tunnel{outboundMgr: mgr, selectionHistory: lbA.NewAutoSelectHistoryStorage()}
+	add := func(tag, kind string, networks []string, lantern bool, h *lbA.TagHistory) {
+		group.tags = append(group.tags, tag)
+		mgr.outbounds[tag] = &udpProxy{tag: tag, kind: kind, networks: networks}
+		if lantern {
+			tun.lanternTags.Store(tag, struct{}{})
+		}
+		if h != nil {
+			tun.selectionHistory.Store(tag, h)
+		}
+	}
+	pick := func() string {
+		if out := tun.workingUDPProxy(); out != nil {
+			return out.Tag()
+		}
+		return ""
+	}
+	assert.Empty(t, pick(), "an empty group")
+
+	add("own-direct", "direct", both, false, &lbA.TagHistory{LastSuccessDelayMs: 1})
+	add("tcp-only", "samizdat", []string{"tcp"}, true, &lbA.TagHistory{LastSuccessDelayMs: 1})
+	add("volunteer", lbC.TypeUnbounded, both, true, &lbA.TagHistory{LastSuccessDelayMs: 1})
+	add("untested", "hysteria2", both, true, nil)
+	add("failing", "hysteria2", both, true, &lbA.TagHistory{LastSuccessDelayMs: 1, ConsecutiveFailures: 1})
+	add("demoted", "hysteria2", both, true, &lbA.TagHistory{LastSuccessDelayMs: 1, HardDemoted: true})
+	for _, now := range append([]string{""}, group.tags...) {
+		group.now = now
+		assert.Empty(t, pick(), "none is a working Lantern proxy with UDP, selected or not: %q", now)
+	}
+
+	add("slow", "hysteria2", both, true, &lbA.TagHistory{LastSuccessDelayMs: 300})
+	add("fast", "shadowsocks", both, true, &lbA.TagHistory{LastSuccessDelayMs: 100})
+	add("medium", "hysteria2", both, true, &lbA.TagHistory{LastSuccessDelayMs: 200})
+	group.now = "tcp-only"
+	assert.Equal(t, "fast", pick())
+	group.now = "slow"
+	assert.Equal(t, "slow", pick(), "the user's own selection")
+
+	tun.outboundMu.Lock()
+	assert.Empty(t, pick(), "the outbounds are being updated")
+	tun.outboundMu.Unlock()
 }
