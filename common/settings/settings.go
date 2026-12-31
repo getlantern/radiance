@@ -65,6 +65,8 @@ const (
 	PendingOAuthProviderKey _key = "pending_oauth_provider"
 	// SkipDeviceRecoveryKey disables device recovery after logout until a new identity is saved.
 	SkipDeviceRecoveryKey _key = "skip_device_recovery" // bool
+	// PendingRejectedSignOutKey allows registration retries despite salt cleanup errors until a new identity is saved.
+	PendingRejectedSignOutKey _key = "pending_rejected_sign_out"
 
 	// VPN related keys.
 	SmartRoutingKey      _key = "smart_routing"       // bool

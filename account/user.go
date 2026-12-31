@@ -60,10 +60,9 @@ type userRequest struct {
 }
 
 type anonymousCreation struct {
-	afterRejection bool
-	done           chan struct{}
-	data           *UserData
-	err            error
+	done chan struct{}
+	data *UserData
+	err  error
 }
 
 func (a *Client) beginUserRequest() userRequest {
@@ -122,7 +121,7 @@ func (a *Client) startAnonymousCreation(ctx context.Context, req userRequest) er
 	}
 	if err := a.clearSaltLocked(); err != nil {
 		// A rejected token cannot be used to retry logout.
-		if !req.anonymous.afterRejection {
+		if !settings.GetBool(settings.PendingRejectedSignOutKey) {
 			return err
 		}
 		a.logger.Warn("Incomplete cleanup after sign-out", "error", err)
@@ -958,6 +957,7 @@ func (a *Client) storeIdentityLocked(id int64, token string) (bool, error) {
 	updates := settings.Settings{}
 	if id != 0 && token != "" && settings.GetBool(settings.SkipDeviceRecoveryKey) {
 		updates[settings.SkipDeviceRecoveryKey] = false
+		updates[settings.PendingRejectedSignOutKey] = false
 	}
 	// The cached response can lag behind signup or OAuth, so compare the active identity.
 	if id != 0 && id != previousID {
@@ -1079,9 +1079,10 @@ func (a *Client) signOutIf(expected userRequest, rejected bool) (userRequest, er
 	}
 	// Clear credentials and disable recovery together so a config fetch cannot sign the user back in.
 	if err := a.clearUserLocked(settings.Settings{
-		settings.SkipDeviceRecoveryKey: true,
-		settings.OAuthLoginKey:         false,
-		settings.OAuthProviderKey:      "",
+		settings.SkipDeviceRecoveryKey:     true,
+		settings.PendingRejectedSignOutKey: rejected,
+		settings.OAuthLoginKey:             false,
+		settings.OAuthProviderKey:          "",
 	}); err != nil {
 		if !rejected || currentIdentity() != (userIdentity{}) {
 			return userRequest{}, errors.Join(fmt.Errorf("saving logout state: %w", err), a.clearSaltLocked())
@@ -1092,7 +1093,6 @@ func (a *Client) signOutIf(expected userRequest, rejected bool) (userRequest, er
 	if req.anonymous == nil || req.userIdentity != (userIdentity{}) {
 		return userRequest{}, errAccountChanged
 	}
-	req.anonymous.afterRejection = rejected
 	return req, nil
 }
 
