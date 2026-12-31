@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,6 +128,10 @@ func TestSignOutRejectedAccount(t *testing.T) {
 		{name: "rejected", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456},
 		{name: "registration unavailable", userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true},
 		{
+			name:     "retry after cleanup and registration fail",
+			userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, cleanupFails: true,
+		},
+		{
 			name:     "cleanup fails after the credentials are cleared",
 			userData: func(*Client) http.HandlerFunc { return rejected }, signedOut: true, wantID: 456,
 			cleanupFails: true,
@@ -147,6 +152,17 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			name: "server error",
 			userData: func(*Client) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusBadGateway) }
+			},
+			wantID: 123,
+		},
+		{
+			name:    "token rotated while the old token was rejected",
+			rotated: true,
+			userData: func(ac *Client) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					assert.NoError(t, ac.storeIdentity(123, "replacement-token"))
+					rejected(w, r)
+				}
 			},
 			wantID: 123,
 		},
@@ -201,10 +217,12 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			if tt.cleanupFails {
 				ac.saltPath = filepath.Join(t.TempDir(), "missing", saltFileName)
 			}
+			var failed atomic.Bool
 			mux := http.NewServeMux()
 			mux.HandleFunc("/user-data", tt.userData(ac))
-			mux.HandleFunc("/user-create", func(w http.ResponseWriter, _ *http.Request) {
-				if tt.wantID == 0 {
+			mux.HandleFunc("/user-create", func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "true", r.Header.Get(skipDeviceRecoveryHeader))
+				if tt.wantID == 0 && !failed.Swap(true) {
 					http.Error(w, "unavailable", http.StatusServiceUnavailable)
 					return
 				}
@@ -248,11 +266,19 @@ func TestSignOutRejectedAccount(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, got.LegacyID)
+			require.NoError(t, settings.Reload())
+			assert.Equal(t, tt.wantID == 0, settings.GetBool(settings.SkipDeviceRecoveryKey))
 			if tt.wantID == 0 {
 				assert.Empty(t, settings.GetString(settings.TokenKey))
+				assert.True(t, settings.GetBool(settings.PendingRejectedSignOutKey))
+				retry, err := ac.FetchUserData(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, int64(456), retry.LegacyID)
+				assert.False(t, settings.GetBool(settings.SkipDeviceRecoveryKey))
 			} else {
 				assert.Equal(t, "anonymous-token", settings.GetString(settings.TokenKey))
 			}
+			assert.False(t, settings.GetBool(settings.PendingRejectedSignOutKey))
 			assert.Empty(t, settings.GetString(settings.EmailKey))
 			assert.Empty(t, settings.GetString(settings.JwtTokenKey))
 			assert.False(t, settings.IsPro())
