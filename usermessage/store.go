@@ -33,10 +33,12 @@ type persistedState struct {
 	Order   []string              `json:"order,omitempty"`
 }
 
+// A userState shares immutable pending and fallback messages across snapshots.
 type userState struct {
-	Seen    []string                  `json:"seen,omitempty"`
-	Pending *wire.ResolvedUserMessage `json:"pending,omitempty"`
-	Locale  string                    `json:"locale,omitempty"`
+	Seen     []string                  `json:"seen,omitempty"`
+	Pending  *wire.ResolvedUserMessage `json:"pending,omitempty"`
+	Fallback *wire.ResolvedUserMessage `json:"fallback,omitempty"`
+	Locale   string                    `json:"locale,omitempty"`
 }
 
 type store struct {
@@ -95,19 +97,31 @@ func (s *store) resetInvalidState(data []byte, reason string) {
 	slog.Warn("Quarantined invalid user-message state", "reason", reason)
 }
 
-// seen returns a copy so callers cannot mutate persisted state without a commit.
-func (s *store) seen(userID string) []string {
+// fetchContext pairs a copy of the account's seen IDs with its immutable pending card.
+func (s *store) fetchContext(client ClientContext) (ClientContext, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := s.state.Users[userID]
+	client.cachedCard = nil
+	state := s.state.Users[client.UserID]
 	if state == nil {
-		return nil
+		return client, nil
 	}
-	return slices.Clone(state.Seen)
+	if state.Pending != nil && state.Pending.Card != nil {
+		client.cachedCard = state.Pending
+	}
+	return client, slices.Clone(state.Seen)
 }
 
-// current returns a copy of the pending message, clearing expired or differently targeted locale content.
-func (s *store) current(userID, locale string, now time.Time) (*wire.ResolvedUserMessage, error) {
+func (u *userState) promoteFallback(locale string, now time.Time) {
+	u.Pending = nil
+	if u.Locale == locale && u.Fallback != nil && now.Before(u.Fallback.ExpiresAt) {
+		u.Pending = u.Fallback
+	}
+	u.Fallback = nil
+}
+
+// current returns a copy of the eligible message for locale, preferring a live card over its fallback.
+func (s *store) current(userID, locale string, now time.Time, imageCardEligible bool) (*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.state.Users[userID]
@@ -116,17 +130,32 @@ func (s *store) current(userID, locale string, now time.Time) (*wire.ResolvedUse
 	}
 	if state.Locale != locale || !now.Before(state.Pending.ExpiresAt) {
 		next := cloneState(s.state)
-		next.Users[userID].Pending = nil
+		updated := next.Users[userID]
+		updated.promoteFallback(locale, now)
 		if err := s.commitLocked(next); err != nil {
 			return nil, err
 		}
+		state = updated
+	}
+	message, fallback := state.Pending, state.Fallback
+	if fallback != nil && !now.Before(fallback.ExpiresAt) {
+		fallback = nil
+	}
+	if message != nil && message.Surface == wire.SurfaceImageCard && !imageCardEligible {
+		message, fallback = fallback, nil
+	}
+	if message == nil {
 		return nil, nil
 	}
-	return cloneMessage(state.Pending), nil
+	return &Message{
+		ResolvedUserMessage: *cloneMessage(message),
+		AccountID:           userID,
+		FallbackMessage:     cloneMessage(fallback),
+	}, nil
 }
 
-// offer reports whether pending state changed, preserving valid content for the same requested locale.
-func (s *store) offer(userID, locale string, message *wire.ResolvedUserMessage, now time.Time) (bool, error) {
+// offer reports whether the message or its fallback changed, preserving a live message for the same locale.
+func (s *store) offer(userID, locale string, message, fallback *wire.ResolvedUserMessage, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneState(s.state)
@@ -134,7 +163,21 @@ func (s *store) offer(userID, locale string, message *wire.ResolvedUserMessage, 
 	stale := state != nil && state.Pending != nil &&
 		(state.Locale != locale || !now.Before(state.Pending.ExpiresAt))
 	if stale {
-		state.Pending = nil
+		state.promoteFallback(locale, now)
+	}
+	if message != nil && !now.Before(message.ExpiresAt) {
+		message, fallback = fallback, nil
+	}
+	if state != nil && state.Pending != nil && state.Pending.Surface == wire.SurfaceImageCard &&
+		(state.Fallback == nil || !now.Before(state.Fallback.ExpiresAt)) {
+		candidate := fallback
+		if message != nil && message.Surface == wire.SurfaceSnackbar {
+			candidate = message
+		}
+		if candidate != nil && now.Before(candidate.ExpiresAt) && !slices.Contains(state.Seen, candidate.DisplayID) {
+			state.Fallback = cloneMessage(candidate)
+			return true, s.commitLocked(next)
+		}
 	}
 	if message == nil || !now.Before(message.ExpiresAt) ||
 		(state != nil && (slices.Contains(state.Seen, message.DisplayID) || state.Pending != nil)) {
@@ -148,6 +191,9 @@ func (s *store) offer(userID, locale string, message *wire.ResolvedUserMessage, 
 		next.Users[userID] = state
 	}
 	state.Pending = cloneMessage(message)
+	if fallback != nil && now.Before(fallback.ExpiresAt) && !slices.Contains(state.Seen, fallback.DisplayID) {
+		state.Fallback = cloneMessage(fallback)
+	}
 	state.Locale = locale
 	touch(&next, userID)
 	if err := s.commitLocked(next); err != nil {
@@ -156,7 +202,7 @@ func (s *store) offer(userID, locale string, message *wire.ResolvedUserMessage, 
 	return true, nil
 }
 
-// acknowledge is idempotent for seen IDs and otherwise accepts only the current unexpired pending ID.
+// acknowledge records a live display ID once. Acknowledging the snackbar leaves its card pending.
 func (s *store) acknowledge(userID, displayID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -167,19 +213,18 @@ func (s *store) acknowledge(userID, displayID string, now time.Time) error {
 	if slices.Contains(state.Seen, displayID) {
 		return nil
 	}
-	if state.Pending == nil || state.Pending.DisplayID != displayID || !now.Before(state.Pending.ExpiresAt) {
-		if state.Pending != nil && !now.Before(state.Pending.ExpiresAt) {
-			next := cloneState(s.state)
-			next.Users[userID].Pending = nil
-			if err := s.commitLocked(next); err != nil {
-				return err
-			}
-		}
+	matches := func(m *wire.ResolvedUserMessage) bool {
+		return m != nil && m.DisplayID == displayID && now.Before(m.ExpiresAt)
+	}
+	if !matches(state.Pending) && !matches(state.Fallback) {
 		return ErrMessageNotPending
 	}
 	next := cloneState(s.state)
 	state = next.Users[userID]
-	state.Pending = nil
+	if state.Pending != nil && state.Pending.DisplayID == displayID {
+		state.Pending = nil
+	}
+	state.Fallback = nil
 	state.Seen = append(state.Seen, displayID)
 	if len(state.Seen) > wire.MaxSeenDisplayIDs {
 		state.Seen = slices.Clone(state.Seen[len(state.Seen)-wire.MaxSeenDisplayIDs:])
@@ -226,9 +271,10 @@ func cloneState(state persistedState) persistedState {
 	}
 	for userID, current := range state.Users {
 		clone.Users[userID] = &userState{
-			Seen:    slices.Clone(current.Seen),
-			Pending: cloneMessage(current.Pending),
-			Locale:  current.Locale,
+			Seen:     slices.Clone(current.Seen),
+			Pending:  current.Pending,
+			Fallback: current.Fallback,
+			Locale:   current.Locale,
 		}
 	}
 	return clone
@@ -250,8 +296,16 @@ func (s *store) sanitize() {
 			seen = seen[len(seen)-wire.MaxSeenDisplayIDs:]
 		}
 		state.Seen = seen
-		if state.Pending != nil && (state.Locale == "" || state.Pending.Validate() != nil) {
+		if state.Locale == "" {
 			state.Pending = nil
+		}
+		if state.Fallback != nil && (state.Pending == nil || state.Pending.Surface != wire.SurfaceImageCard ||
+			state.Fallback.Surface != wire.SurfaceSnackbar || state.Fallback.Validate() != nil ||
+			slices.Contains(state.Seen, state.Fallback.DisplayID)) {
+			state.Fallback = nil
+		}
+		if state.Pending != nil && state.Pending.Validate() != nil {
+			state.Pending, state.Fallback = state.Fallback, nil
 		}
 		validUsers[userID] = state
 	}
@@ -295,6 +349,11 @@ func cloneMessage(message *wire.ResolvedUserMessage) *wire.ResolvedUserMessage {
 		return nil
 	}
 	clone := *message
+	if message.Card != nil {
+		card := *message.Card
+		card.Image = slices.Clone(card.Image)
+		clone.Card = &card
+	}
 	if message.Action != nil {
 		action := *message.Action
 		clone.Action = &action

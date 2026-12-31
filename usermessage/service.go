@@ -44,6 +44,8 @@ type Options struct {
 	DataDir         string
 	Fetcher         Fetcher
 	ContextProvider func() ClientContext
+	// ImageCardEligible reports whether a card can be shown now. A nil callback disables cards.
+	ImageCardEligible func() bool
 	// Logger receives service diagnostics. New uses a service-scoped default
 	// logger when Logger is nil.
 	Logger *slog.Logger
@@ -62,18 +64,20 @@ type AvailableEvent struct {
 // Message is a pending message scoped to its account for local presentation and acknowledgment.
 type Message struct {
 	wire.ResolvedUserMessage
-	AccountID string `json:"account_id"`
+	AccountID       string                    `json:"account_id"`
+	FallbackMessage *wire.ResolvedUserMessage `json:"fallback_message,omitempty"`
 }
 
 // Service owns polling, per-account presentation state, and display acknowledgment.
 type Service struct {
-	fetcher         Fetcher
-	contextProvider func() ClientContext
-	clock           clock
-	jitter          func(time.Duration) time.Duration
-	logger          *slog.Logger
-	store           *store
-	wake            chan struct{}
+	fetcher           Fetcher
+	contextProvider   func() ClientContext
+	imageCardEligible func() bool
+	clock             clock
+	jitter            func(time.Duration) time.Duration
+	logger            *slog.Logger
+	store             *store
+	wake              chan struct{}
 
 	mu      sync.Mutex
 	started bool
@@ -112,15 +116,19 @@ func newService(opts Options, deps dependencies) (*Service, error) {
 	if logger == nil {
 		logger = slog.Default().With("service", "user_messages")
 	}
+	if opts.ImageCardEligible == nil {
+		opts.ImageCardEligible = func() bool { return false }
+	}
 	return &Service{
-		fetcher:         opts.Fetcher,
-		contextProvider: opts.ContextProvider,
-		clock:           deps.clock,
-		jitter:          deps.jitter,
-		logger:          logger,
-		store:           state,
-		wake:            make(chan struct{}, 1),
-		active:          true,
+		imageCardEligible: opts.ImageCardEligible,
+		fetcher:           opts.Fetcher,
+		contextProvider:   opts.ContextProvider,
+		clock:             deps.clock,
+		jitter:            deps.jitter,
+		logger:            logger,
+		store:             state,
+		wake:              make(chan struct{}, 1),
+		active:            true,
 	}, nil
 }
 
@@ -142,14 +150,15 @@ func (s *Service) Current() (*Message, error) {
 	if clientContext.UserID == "" {
 		return nil, nil
 	}
-	message, err := s.store.current(clientContext.UserID, clientContext.Locale, s.clock.Now())
+	eligible := s.imageCardEligible()
+	message, err := s.store.current(clientContext.UserID, clientContext.Locale, s.clock.Now(), eligible)
 	if err != nil || message == nil {
 		return nil, err
 	}
-	if s.contextProvider() != clientContext {
+	if s.contextProvider() != clientContext || s.imageCardEligible() != eligible {
 		return nil, nil
 	}
-	return &Message{ResolvedUserMessage: *message, AccountID: clientContext.UserID}, nil
+	return message, nil
 }
 
 // Refresh requests an immediate fetch. Concurrent requests are coalesced.
@@ -221,8 +230,8 @@ func (s *Service) run(ctx context.Context) {
 			continue
 		}
 		credentialsDeferred = false
-		seen := s.store.seen(clientContext.UserID)
-		response, err := s.fetcher.Fetch(requestContext, clientContext, seen)
+		fetchClient, seen := s.store.fetchContext(clientContext)
+		response, err := s.fetcher.Fetch(requestContext, fetchClient, seen)
 		s.endRequest()
 		if errors.Is(err, context.Canceled) {
 			s.consumeRefresh()
@@ -232,13 +241,18 @@ func (s *Service) run(ctx context.Context) {
 		if err == nil {
 			pollOnly := response
 			pollOnly.Message = nil
+			pollOnly.FallbackMessage = nil
 			err = pollOnly.Validate()
 			if err != nil {
 				err = errInvalidResponse
 			}
+			fallback := response.FallbackMessage
+			if fallback != nil && (response.Message == nil || response.Message.Surface != wire.SurfaceImageCard || fallback.Surface != wire.SurfaceSnackbar || fallback.Validate() != nil) {
+				response.FallbackMessage = nil
+			}
 			if response.Message != nil && response.Message.Validate() != nil {
 				s.logger.Warn("User-message response discarded", "category", "invalid_message")
-				response.Message = nil
+				response.Message, response.FallbackMessage = response.FallbackMessage, nil
 			}
 		}
 		if err != nil {
@@ -252,7 +266,7 @@ func (s *Service) run(ctx context.Context) {
 			delay = 0
 			continue
 		}
-		changed, err := s.store.offer(clientContext.UserID, clientContext.Locale, response.Message, s.clock.Now())
+		changed, err := s.store.offer(clientContext.UserID, clientContext.Locale, response.Message, response.FallbackMessage, s.clock.Now())
 		if err != nil {
 			failures = 0
 			delay = localStateRetryInterval
