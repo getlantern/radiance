@@ -1,6 +1,8 @@
 package issue
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/getlantern/radiance/internal/logsafe"
 	"github.com/getlantern/radiance/log"
 )
 
@@ -109,12 +112,23 @@ func TestRedactLog(t *testing.T) {
 		{
 			name: "curl headers",
 			in: []string{
-				`level=DEBUG msg="CURL command" curl="curl -X GET -H 'Accept: */*' -H 'X-Lantern-Pro-Token: ` + canary +
+				`level=DEBUG msg="request" curl="curl -X GET -H 'Accept: */*' -H 'X-Lantern-Pro-Token: ` + canary +
 					`' -H 'Authorization: Bearer ` + canary + `' 'https://df.iantem.io/api/v1/user'"`,
 			},
 			kept: []string{
 				`-H 'Accept: */*' -H 'X-Lantern-Pro-Token: [REDACTED]' -H 'Authorization: [REDACTED]' 'https://df.iantem.io/api/v1/user'`,
 			},
+		},
+		{
+			name: "curl records",
+			in: []string{
+				`level=INFO msg="before"`,
+				`level=DEBUG msg="CURL command" curl="echo 'ChB` + canary + `' | base64 -d | curl -X POST --data-binary @- 'https://api.staging.iantem.io/users/logout'"`,
+				`level=DEBUG msg="CURL command" curl="curl -X GET 'https://api.staging.iantem.io/datacap/` + canary + `'"`,
+				`level=INFO msg="after"`,
+			},
+			gone: []string{"CURL command"},
+			kept: []string{"level=INFO msg=\"before\"\nlevel=INFO msg=\"after\"\n"},
 		},
 		{
 			name: "url queries",
@@ -135,6 +149,15 @@ func TestRedactLog(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRedactLogDropsLoggedCurlRecords(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logger.Debug(logsafe.CurlMessage, "curl", "curl -X GET 'https://api.staging.iantem.io/datacap/"+canary+"'")
+	require.Contains(t, buf.String(), canary)
+
+	assert.Empty(t, string(redactLog(buf.Bytes())))
 }
 
 func TestRedactJSON(t *testing.T) {

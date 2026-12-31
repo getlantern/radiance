@@ -238,7 +238,10 @@ func TestSelfCaptureDiagnosticsRateLimit(t *testing.T) {
 	require.NoError(t, err)
 	foreign := A.InboundContext{Inbound: inboundTag, Source: M.ParseSocksaddr("192.168.3.24:1")}
 
+	tracker.observe(foreign, otherOutbound)
+	assert.False(t, tracker.blocked(), "nothing blocked yet")
 	tracker.observe(foreign, blockOutbound)
+	assert.True(t, tracker.blocked())
 	tracker.observe(foreign, blockOutbound)
 	tracker.observe(A.InboundContext{Inbound: inboundTag, Source: M.ParseSocksaddr("10.10.1.1:1")}, blockOutbound)
 	tracker.observe(A.InboundContext{Inbound: tunnelProxyInboundTag, Source: M.ParseSocksaddr("192.168.3.24:2")}, blockOutbound)

@@ -34,16 +34,36 @@ type UserDataResponse struct {
 type SignupResponse = protos.SignupResponse
 type UserData = protos.LoginResponse
 
+// A userIdentity changes on token rotation even if the user ID stays the same.
+// Its zero value means no credentials are stored.
+type userIdentity struct {
+	id    int64
+	token string
+}
+
+// currentIdentity requires the client's read or write lock.
+func currentIdentity() userIdentity {
+	return userIdentity{settings.GetInt64(settings.UserIDKey), settings.GetString(settings.TokenKey)}
+}
+
+// identity returns a consistent snapshot of the stored credentials.
+func (a *Client) identity() userIdentity {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return currentIdentity()
+}
+
 type userRequest struct {
-	id         int64
+	userIdentity
 	generation uint64
 	anonymous  *anonymousCreation
 }
 
 type anonymousCreation struct {
-	done chan struct{}
-	data *UserData
-	err  error
+	afterRejection bool
+	done           chan struct{}
+	data           *UserData
+	err            error
 }
 
 func (a *Client) beginUserRequest() userRequest {
@@ -53,7 +73,7 @@ func (a *Client) beginUserRequest() userRequest {
 }
 
 func (a *Client) userRequestLocked() userRequest {
-	req := userRequest{id: settings.GetInt64(settings.UserIDKey), generation: a.userGeneration}
+	req := userRequest{userIdentity: currentIdentity(), generation: a.userGeneration}
 	if settings.GetBool(settings.SkipDeviceRecoveryKey) {
 		if a.anonymous == nil {
 			a.anonymous = &anonymousCreation{}
@@ -65,7 +85,7 @@ func (a *Client) userRequestLocked() userRequest {
 
 func (a *Client) currentUserLocked(req userRequest) bool {
 	// The user ID can return to zero while a pre-logout request is in flight.
-	return req.generation == a.userGeneration && req.id == settings.GetInt64(settings.UserIDKey)
+	return req.generation == a.userGeneration && req.userIdentity == currentIdentity()
 }
 
 // NewUser recovers the device's account or creates an anonymous one.
@@ -98,11 +118,14 @@ func (a *Client) startAnonymousCreation(ctx context.Context, req userRequest) er
 		return nil
 	}
 	if !a.currentUserLocked(req) || a.anonymous != req.anonymous {
-		return errors.New("account changed during anonymous creation")
+		return errAccountChanged
 	}
-	// A failed cleanup must be retried before any caller can save an anonymous account.
 	if err := a.clearSaltLocked(); err != nil {
-		return err
+		// A rejected token cannot be used to retry logout.
+		if !req.anonymous.afterRejection {
+			return err
+		}
+		a.logger.Warn("Incomplete cleanup after sign-out", "error", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -157,16 +180,20 @@ func (a *Client) createUser(ctx context.Context, req userRequest) (*UserData, er
 func (a *Client) FetchUserData(ctx context.Context) (*UserData, error) {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "fetch_user_data")
 	defer span.End()
-	return a.fetchUserData(ctx)
+	return a.fetchUserData(ctx, a.beginUserRequest())
 }
 
-// fetchUserData fetches the user's account data and stores it.
-func (a *Client) fetchUserData(ctx context.Context) (*UserData, error) {
-	req := a.beginUserRequest()
+// fetchUserData accepts a replacement token only while the request's credentials are still current.
+func (a *Client) fetchUserData(ctx context.Context, req userRequest) (*UserData, error) {
 	if req.id == 0 && req.anonymous != nil {
 		return a.newUser(ctx, req)
 	}
-	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, nil, nil)
+	headers := make(map[string]string)
+	if req.id != 0 && req.token != "" {
+		headers[common.UserIDHeader] = strconv.FormatInt(req.id, 10)
+		headers[common.ProTokenHeader] = req.token
+	}
+	resp, err := a.sendProRequest(ctx, "GET", "/user-data", nil, headers, nil)
 	if err != nil {
 		a.logger.Error("user data", "error", err)
 		return nil, traces.RecordError(ctx, fmt.Errorf("getting user data: %w", err))
@@ -186,7 +213,15 @@ func normalizeLegacyUserLevel(level string) string {
 	return level
 }
 
+// errAccountChanged means a stale response was discarded because the stored credentials changed.
+var errAccountChanged = errors.New("account changed during request")
+
+// storeData checks the request and updates the account under one lock.
 func (a *Client) storeData(ctx context.Context, resp UserDataResponse, req userRequest) (*UserData, error) {
+	if resp.BaseResponse != nil && resp.ErrorId == notAuthorizedErrorID {
+		a.logger.Error("user data", "error", ErrNotAuthorized)
+		return nil, traces.RecordError(ctx, ErrNotAuthorized)
+	}
 	if resp.BaseResponse != nil && resp.Error != "" {
 		err := fmt.Errorf("received bad response: %s", resp.Error)
 		a.logger.Error("user data", "error", err)
@@ -202,10 +237,10 @@ func (a *Client) storeData(ctx context.Context, resp UserDataResponse, req userR
 	defer a.mu.Unlock()
 
 	if !a.currentUserLocked(req) {
-		return nil, traces.RecordError(ctx, errors.New("account changed during user data request"))
+		return nil, errAccountChanged
 	}
 	if resp.Token == "" && resp.UserId != 0 && resp.UserId == req.id {
-		resp.Token = settings.GetString(settings.TokenKey)
+		resp.Token = req.token
 	}
 	login := &UserData{
 		LegacyID:       resp.UserId,
@@ -302,9 +337,10 @@ func (a *Client) SignUp(ctx context.Context, email, password string) ([]byte, *p
 	if err := a.storeIdentity(signupData.LegacyID, signupData.ProToken); err != nil {
 		return nil, nil, traces.RecordError(ctx, fmt.Errorf("saving signup identity: %w", err))
 	}
-	jwtTokenErr := settings.Set(settings.JwtTokenKey, signupData.Token)
-	if jwtTokenErr != nil {
-		return nil, nil, traces.RecordError(ctx, fmt.Errorf("could not save JWT token: %w", jwtTokenErr))
+	if err := settings.Patch(settings.Settings{
+		settings.JwtTokenKey: signupData.Token, settings.EmailKey: lowerCaseEmail,
+	}); err != nil {
+		return nil, nil, traces.RecordError(ctx, fmt.Errorf("saving signup account: %w", err))
 	}
 
 	return salt, &signupData, nil
@@ -432,7 +468,7 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 		Email:        email,
 		DeviceId:     settings.GetString(settings.DeviceIDKey),
 		LegacyUserID: req.id,
-		LegacyToken:  settings.GetString(settings.TokenKey),
+		LegacyToken:  req.token,
 		Token:        settings.GetString(settings.JwtTokenKey),
 	}
 	a.mu.Unlock()
@@ -446,25 +482,46 @@ func (a *Client) Logout(ctx context.Context, email string) (*UserData, error) {
 	if err != nil {
 		return nil, traces.RecordError(ctx, fmt.Errorf("logging out: %w", err))
 	}
-	a.mu.Lock()
-	if !a.currentUserLocked(req) {
-		a.mu.Unlock()
-		return nil, traces.RecordError(ctx, errors.New("account changed during logout"))
-	}
-	// Clear credentials and disable recovery together so a config fetch cannot sign the user back in.
-	clearErr := a.clearUserLocked(settings.Settings{
-		settings.SkipDeviceRecoveryKey: true,
-		settings.OAuthLoginKey:         false,
-		settings.OAuthProviderKey:      "",
-	})
-	if clearErr != nil {
-		err := errors.Join(fmt.Errorf("saving logout state: %w", clearErr), a.clearSaltLocked())
-		a.mu.Unlock()
+	req, err = a.signOutIf(req, false)
+	if err != nil {
 		return nil, traces.RecordError(ctx, err)
 	}
-	req = a.userRequestLocked()
-	a.mu.Unlock()
 	return a.newUser(ctx, req)
+}
+
+// SignOutRejectedAccount signs out locally only after a fresh rejection of the same account.
+// It returns empty user data if sign-out succeeded but anonymous registration failed.
+func (a *Client) SignOutRejectedAccount(ctx context.Context) (*UserData, error) {
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "sign_out_rejected_account")
+	defer span.End()
+	expected := a.beginUserRequest()
+	if expected.id == 0 || expected.token == "" || settings.GetString(settings.EmailKey) == "" {
+		return nil, ErrAccountNotRejected
+	}
+	// A successful recheck can consume the only handoff of a rotated token.
+	_, err := a.fetchUserData(ctx, expected)
+	if err == nil {
+		return nil, ErrAccountNotRejected
+	}
+	if !errors.Is(err, ErrNotAuthorized) {
+		return nil, traces.RecordError(ctx, fmt.Errorf("%w: %w", ErrAccountNotRejected, err))
+	}
+	req, err := a.signOutIf(expected, true)
+	if errors.Is(err, errAccountChanged) {
+		return nil, ErrAccountNotRejected
+	}
+	if err != nil {
+		return nil, traces.RecordError(ctx, err)
+	}
+	user, err := a.newUser(ctx, req)
+	if err != nil {
+		if errors.Is(err, errAccountChanged) || a.identity() != (userIdentity{}) {
+			return nil, ErrAccountNotRejected
+		}
+		a.logger.Warn("Anonymous registration failed after sign-out", "error", err)
+		return &UserData{}, nil
+	}
+	return user, nil
 }
 
 // StartRecoveryByEmail initializes the account recovery process for the provided email.
@@ -698,7 +755,7 @@ func (a *Client) OAuthLoginCallback(ctx context.Context, oAuthToken string) (*Us
 		},
 	}
 	a.setData(login)
-	user, err := a.fetchUserData(ctx)
+	user, err := a.fetchUserData(ctx, a.beginUserRequest())
 	if err != nil {
 		return nil, fmt.Errorf("error getting user data: %w", err)
 	}
@@ -747,6 +804,15 @@ func (auth DeviceLimitAuthorization) removalHeaders() (map[string]string, error)
 		common.ProTokenHeader: token,
 	}, nil
 }
+
+// ErrNotAuthorized indicates the server rejected the stored user ID and token. The cached account is kept.
+var ErrNotAuthorized = errors.New("account token not authorized")
+
+// ErrAccountNotRejected indicates the current account was not signed out.
+var ErrAccountNotRejected = errors.New("account token was not rejected")
+
+// notAuthorizedErrorID is the pro-server errorId for a rejected user ID and token.
+const notAuthorizedErrorID = "not-authorized"
 
 // ErrInvalidToken indicates missing, invalid, or conflicting device-limit credentials.
 var ErrInvalidToken = errors.New("invalid device-limit credentials")
@@ -1004,6 +1070,33 @@ func (a *Client) ClearUser() {
 	}
 }
 
+// signOutIf reserves anonymous registration under the same lock that clears the account.
+func (a *Client) signOutIf(expected userRequest, rejected bool) (userRequest, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.currentUserLocked(expected) {
+		return userRequest{}, errAccountChanged
+	}
+	// Clear credentials and disable recovery together so a config fetch cannot sign the user back in.
+	if err := a.clearUserLocked(settings.Settings{
+		settings.SkipDeviceRecoveryKey: true,
+		settings.OAuthLoginKey:         false,
+		settings.OAuthProviderKey:      "",
+	}); err != nil {
+		if !rejected || currentIdentity() != (userIdentity{}) {
+			return userRequest{}, errors.Join(fmt.Errorf("saving logout state: %w", err), a.clearSaltLocked())
+		}
+		a.logger.Warn("Incomplete cleanup after sign-out", "error", err)
+	}
+	req := a.userRequestLocked()
+	if req.anonymous == nil || req.userIdentity != (userIdentity{}) {
+		return userRequest{}, errAccountChanged
+	}
+	req.anonymous.afterRejection = rejected
+	return req, nil
+}
+
+// clearUserLocked requires the client's write lock and leaves salt cleanup to the caller.
 func (a *Client) clearUserLocked(updates settings.Settings) error {
 	a.userGeneration++
 	a.anonymous = nil
