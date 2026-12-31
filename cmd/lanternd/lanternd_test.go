@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/alexflint/go-arg"
+	wire "github.com/getlantern/common/usermessage"
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/radiance/common"
@@ -123,6 +124,7 @@ func TestStagingServiceRunConfigSelectsStagingAccountEndpoints(t *testing.T) {
 	require.NoError(t, configureDaemonEnvironment(parsed.environment))
 	options := daemonBackendOptions(parsed.dataPath, parsed.logPath, parsed.logLevel)
 	require.Equal(t, userMessageCapabilities(), options.UserMessageCapabilities)
+	require.Contains(t, options.UserMessageCapabilities.Surfaces, wire.SurfaceImageCard)
 	require.True(t, common.Stage())
 	require.Equal(t, common.StageBaseURL, common.GetBaseURL())
 	require.Equal(t, common.StageProServerURL, common.GetProServerURL())

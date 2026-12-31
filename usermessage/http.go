@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,7 +19,8 @@ import (
 	"github.com/getlantern/radiance/common"
 )
 
-const maxResponseBytes = 32 * 1024
+// A full-size base64 image still needs room for the original 32 KiB message envelope.
+const maxResponseBytes = (wire.MaxCardImageBytes+2)/3*4 + 32*1024
 
 var errCredentialsUnavailable = errors.New("user-message credentials are unavailable")
 
@@ -29,6 +31,7 @@ type ClientContext struct {
 	Locale     string
 	Platform   string
 	AppVersion string
+	cachedCard *wire.ResolvedUserMessage
 }
 
 func (c ClientContext) valid() bool {
@@ -48,7 +51,7 @@ func (err *httpStatusError) Error() string {
 	return fmt.Sprintf("unexpected status %d", err.statusCode)
 }
 
-// Fetcher resolves at most one message for a client context.
+// Fetcher resolves a message and its optional fallback for a client context.
 type Fetcher interface {
 	Fetch(context.Context, ClientContext, []string) (wire.UserMessageResponse, error)
 }
@@ -94,6 +97,9 @@ func (f *HTTPFetcher) Fetch(
 		Capabilities:   f.capabilities,
 		SeenDisplayIDs: seenDisplayIDs,
 	}
+	if clientContext.cachedCard != nil && slices.Contains(f.capabilities.Surfaces, wire.SurfaceImageCard) {
+		request.CachedCardDeliveryID = clientContext.cachedCard.DeliveryID
+	}
 	if err := request.Validate(); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("validate user-message request: %w", err)
 	}
@@ -135,6 +141,10 @@ func (f *HTTPFetcher) Fetch(
 	var response wire.UserMessageResponse
 	if err := json.Unmarshal(data, &response); err != nil {
 		return wire.UserMessageResponse{}, fmt.Errorf("decode user-message response: %w", err)
+	}
+	if m := response.Message; m != nil && m.Surface == wire.SurfaceImageCard && m.Card != nil &&
+		len(m.Card.Image) == 0 && request.CachedCardDeliveryID != "" && m.DeliveryID == request.CachedCardDeliveryID {
+		m.Card.Image = slices.Clone(clientContext.cachedCard.Card.Image)
 	}
 	return response, nil
 }

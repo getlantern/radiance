@@ -1,8 +1,12 @@
 package usermessage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -153,5 +157,66 @@ func testMessage(displayID string, expiresAt time.Time) *wire.ResolvedUserMessag
 		Locale:     "fa-IR",
 		Body:       "A safe localized message",
 		ExpiresAt:  expiresAt,
+	}
+}
+
+// A PNG truncated here exposes its dimensions but contains no image data.
+const pngSignatureAndIHDRBytes = 33
+
+func testImageCard(t *testing.T, expires time.Time) *wire.ResolvedUserMessage {
+	t.Helper()
+	var raster bytes.Buffer
+	require.NoError(t, png.Encode(&raster, image.NewGray(image.Rect(0, 0, 16, 9))))
+	m := testMessage("card:1", expires)
+	m.Surface = wire.SurfaceImageCard
+	m.Card = &wire.ImageCard{Title: "Community", Width: 16, Height: 9, Image: raster.Bytes()}
+	return m
+}
+
+func TestImageCacheIsPerAccount(t *testing.T) {
+	message := testImageCard(t, time.Now().Add(time.Hour))
+	hints := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.NotContains(t, string(data), "eligible")
+		assert.NotContains(t, string(data), "action_mode")
+		var request wire.UserMessageRequest
+		if !assert.NoError(t, json.Unmarshal(data, &request)) {
+			return
+		}
+		hints <- request.CachedCardDeliveryID
+		result := cloneMessage(message)
+		if request.CachedCardDeliveryID == message.DeliveryID {
+			result.Card.Image = nil
+		}
+		writeWireResponse(t, w, wire.UserMessageResponse{Message: result, PollIntervalSeconds: 300})
+	}))
+	defer server.Close()
+	caps := testCapabilities()
+	caps.Surfaces = append(caps.Surfaces, wire.SurfaceImageCard)
+	f := NewHTTPFetcher(server.Client(), server.URL, caps)
+	dir := t.TempDir()
+	for i, wantHint := range []string{"", message.DeliveryID, "", message.DeliveryID} {
+		store, err := newStore(dir)
+		require.NoError(t, err)
+		client := testClientContext()
+		if i == 2 {
+			client.UserID = "456"
+		}
+		request, seen := store.fetchContext(client)
+		resp, err := f.Fetch(t.Context(), request, seen)
+		require.NoError(t, err)
+		require.Equal(t, wantHint, <-hints)
+		require.NoError(t, resp.Validate())
+		require.Equal(t, message.Card.Image, resp.Message.Card.Image)
+		_, err = store.offer(client.UserID, client.Locale, resp.Message, nil, time.Now())
+		require.NoError(t, err)
+		resp.Message.Card.Image[0] = 0
+		if request.cachedCard != nil {
+			require.Equal(t, message.Card.Image, request.cachedCard.Card.Image)
+		}
 	}
 }
